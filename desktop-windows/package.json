@@ -7,7 +7,7 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "package:win": "electron-packager . SysNest --platform=win32 --arch=x64 --out=dist-win --overwrite --asar=false --ignore=^/release-out --ignore=^/dist-win"
+    "package:win": "electron-packager . SysNest --platform=win32 --arch=x64 --out=dist-win --overwrite --asar=false --ignore=/release-out --ignore=/dist-win"
   },
   "devDependencies": {
     "@electron/packager": "^18.4.4",
