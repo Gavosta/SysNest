@@ -2,6 +2,9 @@ name: Release Windows & Android APK
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -15,8 +18,26 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release-meta:
+    name: Déterminer la version de release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Calculer le tag
+        id: meta
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+
   build-android-apk:
     name: Compiler APK Mobile Android
+    needs: prepare-release-meta
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le dépôt
@@ -28,7 +49,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Configurer Android SDK & Gradle
+      - name: Configurer Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configurer Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
@@ -38,7 +62,7 @@ jobs:
         run: |
           gradle assembleDebug
           mkdir -p ../release-artifacts
-          cp app/build/outputs/apk/debug/app-debug.apk ../release-artifacts/SysNest-Mobile-${{ github.ref_name || inputs.tag }}.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../release-artifacts/SysNest-Mobile-${{ needs.prepare-release-meta.outputs.tag }}.apk
 
       - name: Exporter l'artefact APK
         uses: actions/upload-artifact@v4
@@ -48,6 +72,7 @@ jobs:
 
   build-windows-app:
     name: Compiler Application Windows (.exe)
+    needs: prepare-release-meta
     runs-on: windows-latest
     steps:
       - name: Récupérer le dépôt
@@ -60,7 +85,7 @@ jobs:
 
       - name: Installer dépendances et builder l'interface SysNest
         run: |
-          npm ci
+          npm install
           npm run build
 
       - name: Installer dépendances Electron et générer l'installeur Windows
@@ -83,7 +108,7 @@ jobs:
 
   publish-github-release:
     name: Publier la Release GitHub
-    needs: [build-android-apk, build-windows-app]
+    needs: [prepare-release-meta, build-android-apk, build-windows-app]
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le dépôt
@@ -104,8 +129,8 @@ jobs:
       - name: Publier la Release GitHub avec notes détaillées
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name || inputs.tag }}
-          name: "SysNest ${{ github.ref_name || inputs.tag }} (Windows & Android APK)"
+          tag_name: ${{ needs.prepare-release-meta.outputs.tag }}
+          name: "SysNest ${{ needs.prepare-release-meta.outputs.tag }} (Windows & Android APK)"
           body_path: RELEASE_NOTES.md
           files: |
             dist-release/*
