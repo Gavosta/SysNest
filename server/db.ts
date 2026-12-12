@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = path.resolve(process.env.SYSNEST_DATA_DIR || path.join(process.cwd(), 'data'));
 export const CLOUD_DIR = path.resolve(DATA_DIR, 'cloud');
 export const MEDIA_DIR = path.resolve(DATA_DIR, 'media');
 const DB_PATH = path.resolve(DATA_DIR, 'sysnest.db');

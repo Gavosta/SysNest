@@ -1,5 +1,6 @@
 const { app, BrowserWindow, shell } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const http = require('http');
 
@@ -7,7 +8,7 @@ const PORT = process.env.HUB_PORT || '3000';
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
 let serverProcess = null;
 
-function waitForServer(retries = 30) {
+function waitForServer(retries = 35) {
   return new Promise((resolve, reject) => {
     const attempt = (left) => {
       const req = http.get(`${SERVER_URL}/api/auth/status`, (res) => {
@@ -27,6 +28,27 @@ function startLocalServer() {
   const rootDir = app.isPackaged
     ? path.join(process.resourcesPath, 'app-server')
     : path.resolve(__dirname, '..');
+
+  const tsxCli = path.join(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const serverEntry = path.join(rootDir, 'server.ts');
+
+  const persistentDataDir = path.join(app.getPath('userData'), 'data');
+
+  if (fs.existsSync(tsxCli) && fs.existsSync(serverEntry)) {
+    serverProcess = spawn(process.execPath, [tsxCli, serverEntry], {
+      cwd: rootDir,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        NODE_ENV: 'production',
+        HUB_PORT: PORT,
+        SYSNEST_DATA_DIR: persistentDataDir,
+      },
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    return;
+  }
 
   const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   serverProcess = spawn(npxCmd, ['tsx', 'server.ts'], {
