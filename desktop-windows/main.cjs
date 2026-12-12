@@ -25,18 +25,13 @@ function waitForServer(retries = 35) {
 }
 
 function startLocalServer() {
-  const rootDir = app.isPackaged
-    ? path.join(process.resourcesPath, 'app-server')
-    : path.resolve(__dirname, '..');
-
-  const tsxCli = path.join(rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  const serverEntry = path.join(rootDir, 'server.ts');
-
+  const bundledDir = path.join(__dirname, 'app-server');
+  const bundledServer = path.join(bundledDir, 'server.cjs');
   const persistentDataDir = path.join(app.getPath('userData'), 'data');
 
-  if (fs.existsSync(tsxCli) && fs.existsSync(serverEntry)) {
-    serverProcess = spawn(process.execPath, [tsxCli, serverEntry], {
-      cwd: rootDir,
+  if (fs.existsSync(bundledServer)) {
+    serverProcess = spawn(process.execPath, [bundledServer], {
+      cwd: bundledDir,
       env: {
         ...process.env,
         ELECTRON_RUN_AS_NODE: '1',
@@ -50,13 +45,16 @@ function startLocalServer() {
     return;
   }
 
+  // Fallback for running desktop-windows directly in dev repo
+  const repoRoot = path.resolve(__dirname, '..');
   const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   serverProcess = spawn(npxCmd, ['tsx', 'server.ts'], {
-    cwd: rootDir,
+    cwd: repoRoot,
     env: {
       ...process.env,
       NODE_ENV: 'production',
       HUB_PORT: PORT,
+      SYSNEST_DATA_DIR: persistentDataDir,
     },
     stdio: 'ignore',
     windowsHide: true,

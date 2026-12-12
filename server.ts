@@ -7,7 +7,6 @@ import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import { db, CLOUD_DIR, MEDIA_DIR } from './server/db.ts';
 import {
   hashPassword,
@@ -1040,6 +1039,7 @@ async function startServer(): Promise<void> {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
