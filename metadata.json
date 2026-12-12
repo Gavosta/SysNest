@@ -1,0 +1,6 @@
+{
+  "name": "DomusHub",
+  "description": "Serveur domestique unifié Windows et Mobile avec tableau de bord analytique, cloud personnel, streaming vidéo, musique, caméras, domotique Tapo/TP-Link/Alexa et accès Tailscale Funnel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

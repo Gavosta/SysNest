@@ -1,0 +1,48 @@
+{
+  "name": "sysnest-windows",
+  "version": "1.0.0",
+  "description": "Application Windows SysNest — Serveur domestique local, Cloud, Streaming, Domotique et Tailscale Funnel",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis portable"
+  },
+  "build": {
+    "appId": "com.sysnest.windows",
+    "productName": "SysNest",
+    "directories": {
+      "output": "dist-win"
+    },
+    "files": [
+      "main.cjs"
+    ],
+    "extraResources": [
+      {
+        "from": "..",
+        "to": "app-server",
+        "filter": [
+          "dist/**/*",
+          "server.ts",
+          "server/**/*",
+          "src/types.ts",
+          "package.json"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "artifactName": "SysNest-Windows-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SysNest</string>
+    <string name="server_url_hint">https://sysnest-windows.tailnet-home.ts.net</string>
+</resources>
