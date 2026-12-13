@@ -95,9 +95,11 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   }, [devices]);
 
   // Live stream state per camera
-  const [liveEnabledIds, setLiveEnabledIds] = useState<Record<number, boolean>>({});
+  const [livePausedIds, setLivePausedIds] = useState<Record<number, boolean>>({});
+  const [visibleCameraIds, setVisibleCameraIds] = useState<Set<number>>(() => new Set());
   const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
+  const cameraViewportRefs = useRef(new Map<number, HTMLDivElement>());
   const [recordingState, setRecordingState] = useState<CameraRecordingState>({
     disks: [],
     storageMount: '',
@@ -181,29 +183,48 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   }, [isAdmin, loadRecordingState, hasActiveRecordings]);
 
   useEffect(() => {
-    setLiveEnabledIds((current) => {
-      let changed = false;
-      const next = { ...current };
-      cameras.forEach((camera) => {
-        if (!(camera.id in next)) {
-          next[camera.id] = true;
-          changed = true;
-        }
+    if (!('IntersectionObserver' in window)) {
+      setVisibleCameraIds(new Set(cameras.slice(0, 4).map((camera) => camera.id)));
+      return;
+    }
+
+    const observer = new IntersectionObserver((entries) => {
+      const visibleIds = new Set<number>();
+      entries.forEach((entry) => {
+        const id = Number((entry.target as HTMLElement).dataset.cameraId);
+        if (entry.isIntersecting && Number.isSafeInteger(id)) visibleIds.add(id);
       });
-      return changed ? next : current;
-    });
-    setLiveLoadingIds((current) => {
-      let changed = false;
-      const next = { ...current };
-      cameras.forEach((camera) => {
-        if (!(camera.id in next)) {
-          next[camera.id] = true;
-          changed = true;
-        }
+
+      if (visibleIds.size > 0) {
+        setLiveLoadingIds((current) => {
+          const next = { ...current };
+          visibleIds.forEach((id) => {
+            if (!livePausedIds[id]) next[id] = true;
+          });
+          return next;
+        });
+        setLiveErrorIds((current) => {
+          const next = { ...current };
+          visibleIds.forEach((id) => delete next[id]);
+          return next;
+        });
+      }
+
+      setVisibleCameraIds((current) => {
+        const next = new Set(current);
+        entries.forEach((entry) => {
+          const id = Number((entry.target as HTMLElement).dataset.cameraId);
+          if (!Number.isSafeInteger(id)) return;
+          if (entry.isIntersecting) next.add(id);
+          else next.delete(id);
+        });
+        return next.size === current.size && [...next].every((id) => current.has(id)) ? current : next;
       });
-      return changed ? next : current;
-    });
-  }, [cameras]);
+    }, { rootMargin: '180px 0px', threshold: 0.01 });
+
+    cameraViewportRefs.current.forEach((element) => observer.observe(element));
+    return () => observer.disconnect();
+  }, [cameras, livePausedIds]);
 
   async function handleScanCameras() {
     setScanning(true);
@@ -321,7 +342,11 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       delete next[editingCam.id];
       return next;
     });
-    setLiveEnabledIds((prev) => ({ ...prev, [editingCam.id]: true }));
+    setLivePausedIds((current) => {
+      const next = { ...current };
+      delete next[editingCam.id];
+      return next;
+    });
     setLiveLoadingIds((current) => ({ ...current, [editingCam.id]: true }));
     setEditingCam(null);
   }
@@ -725,7 +750,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {cameras.map((cam) => {
-            const isLive = Boolean(liveEnabledIds[cam.id]);
+            const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id];
             const imgSrc = isLive
               ? `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}`
               : cam.snapshotUrl;
@@ -745,7 +770,14 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                 }`}
               >
                 {/* Camera Video / Snapshot Viewport */}
-                <div className="relative aspect-video bg-slate-950 overflow-hidden">
+                <div
+                  ref={(element) => {
+                    if (element) cameraViewportRefs.current.set(cam.id, element);
+                    else cameraViewportRefs.current.delete(cam.id);
+                  }}
+                  data-camera-id={cam.id}
+                  className="relative aspect-video bg-slate-950 overflow-hidden"
+                >
                   <label className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 px-2 py-1 bg-slate-950/75 border border-white/20 rounded-md text-[11px] font-medium text-white cursor-pointer">
                     <input
                       type="checkbox"
@@ -766,6 +798,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                     <img
                       src={imgSrc}
                       alt={cam.name}
+                      loading="lazy"
                       referrerPolicy="no-referrer"
                       onLoad={() => setLiveLoadingIds((current) => (
                         current[cam.id] ? { ...current, [cam.id]: false } : current
@@ -840,7 +873,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                             return next;
                           });
                           setLiveLoadingIds((current) => ({ ...current, [cam.id]: !isLive }));
-                          setLiveEnabledIds((prev) => ({ ...prev, [cam.id]: !prev[cam.id] }));
+                          setLivePausedIds((prev) => ({ ...prev, [cam.id]: isLive }));
                         }}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           isLive

@@ -1985,7 +1985,7 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, (req, res) 
     return;
   }
 
-  let frameBuffer = Buffer.alloc(0);
+  let frameBuffer: Buffer = Buffer.alloc(0);
   let sentFirstFrame = false;
   let closed = false;
   let responseBlocked = false;
@@ -2009,7 +2009,7 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, (req, res) 
 
   child.stdout.on('data', (chunk: Buffer) => {
     if (closed) return;
-    frameBuffer = Buffer.concat([frameBuffer, chunk]);
+    frameBuffer = frameBuffer.length === 0 ? chunk : Buffer.concat([frameBuffer, chunk]);
 
     while (!closed) {
       const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
