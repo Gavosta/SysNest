@@ -221,9 +221,11 @@ function logActivity(actor: string, clientType: string, category: string, messag
 }
 
 function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
+  const storedName = String(r.name_override || r.name);
+  const model = String(r.model || '');
   return {
     id: Number(r.id),
-    name: String(r.name),
+    name: storedName.includes('\uFFFD') ? (model && !model.includes('\uFFFD') ? model : 'Appareil réseau') : storedName,
     brand: r.brand as DeviceBrand,
     category: r.category as DeviceCategory,
     room: String(r.room),
@@ -246,7 +248,7 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
     qosPriority: (r.qos_priority as QosPriority) || 'normal',
     source: ((r.source as DeviceSource) || 'manual'),
     externalId: String(r.external_id || ''),
-    model: String(r.model || ''),
+    model,
     authUser: String(r.auth_user || ''),
     hasAuthPass: Boolean(r.auth_pass),
     updatedAt: String(r.updated_at),
@@ -1196,7 +1198,10 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
-  const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 80) : String(existing.name);
+  const nameWasProvided = typeof req.body?.name === 'string' && req.body.name.trim().length > 0;
+  const name = nameWasProvided
+    ? req.body.name.trim().slice(0, 80)
+    : String(existing.name_override || existing.name);
   const room = typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim().slice(0, 50) : String(existing.room);
   const ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : String(existing.ip_address);
   const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : String(existing.stream_url || '');
@@ -1227,7 +1232,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   }
 
   if (
-    (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number') &&
+    (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number' || typeof req.body?.colorTemp === 'number') &&
     (existing.brand === 'tapo' || existing.brand === 'tplink')
   ) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
@@ -1245,6 +1250,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       patch: {
         isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
         brightness: typeof req.body?.brightness === 'number' ? brightness : undefined,
+        colorTemp: typeof req.body?.colorTemp === 'number' ? colorTemp : undefined,
       },
     });
     if (!result.applied) {
@@ -1255,11 +1261,12 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
 
   db.prepare(`
     UPDATE devices
-    SET name = ?, room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+    SET name = ?, name_override = CASE WHEN ? THEN ? ELSE name_override END,
+        room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
         is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
         ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
     WHERE id = ?
-  `).run(name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
+  `).run(name, nameWasProvided ? 1 : 0, name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   broadcastEvent('device:updated', updated);
@@ -1347,12 +1354,15 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
 // ==================== REAL LAN WIFI SCAN & TP-LINK TAPO SYNC ====================
 app.get('/api/integrations', requireAuth, (_req, res) => {
   const cfg = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
+  const homeAssistant = db.prepare('SELECT * FROM home_assistant_config WHERE id = 1').get() as Record<string, unknown> | undefined;
   const netInfo = getLocalNetworkInfo();
   res.json({
     tapoEmail: String(cfg?.tapo_email || ''),
     hasTapoPassword: Boolean(cfg?.tapo_password),
     cameraDefaultUser: String(cfg?.camera_default_user || ''),
     hasCameraDefaultPass: Boolean(cfg?.camera_default_pass),
+    homeAssistantUrl: String(homeAssistant?.base_url || ''),
+    hasHomeAssistantToken: Boolean(homeAssistant?.access_token),
     lastLanScanAt: cfg?.last_lan_scan_at ? String(cfg.last_lan_scan_at) : null,
     lastTapoSyncAt: cfg?.last_tapo_sync_at ? String(cfg.last_tapo_sync_at) : null,
     isCloudSandbox: netInfo.isCloudSandbox,
@@ -1372,15 +1382,209 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
   const cameraDefaultPass = typeof req.body?.cameraDefaultPass === 'string' && req.body.cameraDefaultPass.length > 0
     ? req.body.cameraDefaultPass.slice(0, 128)
     : String(current.camera_default_pass || '');
+  const homeAssistantCurrent = db.prepare('SELECT * FROM home_assistant_config WHERE id = 1').get() as Record<string, unknown> | undefined;
+  let homeAssistantUrl = typeof req.body?.homeAssistantUrl === 'string'
+    ? req.body.homeAssistantUrl.trim().slice(0, 255)
+    : String(homeAssistantCurrent?.base_url || '');
+  const homeAssistantToken = req.body?.clearHomeAssistant
+    ? ''
+    : typeof req.body?.homeAssistantToken === 'string' && req.body.homeAssistantToken.length > 0
+      ? req.body.homeAssistantToken.trim().slice(0, 2048)
+      : String(homeAssistantCurrent?.access_token || '');
+
+  if (homeAssistantUrl) {
+    try {
+      const parsed = new URL(homeAssistantUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        throw new Error('URL must be HTTP(S), without credentials, query, or fragment.');
+      }
+      homeAssistantUrl = parsed.toString().replace(/\/+$/, '');
+    } catch {
+      res.status(400).json({ error: 'Adresse Home Assistant invalide.' });
+      return;
+    }
+    if (!homeAssistantToken) {
+      res.status(400).json({ error: 'Saisissez un jeton d’accès longue durée Home Assistant.' });
+      return;
+    }
+  } else if (homeAssistantToken) {
+    res.status(400).json({ error: 'Saisissez l’adresse de Home Assistant avec le jeton.' });
+    return;
+  }
 
   db.prepare(`
     UPDATE integrations_config
     SET tapo_email = ?, tapo_password = ?, camera_default_user = ?, camera_default_pass = ?, updated_at = datetime('now')
     WHERE id = 1
   `).run(tapoEmail, tapoPassword, cameraDefaultUser, cameraDefaultPass);
+  db.prepare(`
+    INSERT INTO home_assistant_config (id, base_url, access_token, updated_at)
+    VALUES (1, ?, ?, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      base_url = excluded.base_url,
+      access_token = excluded.access_token,
+      updated_at = datetime('now')
+  `).run(homeAssistantUrl, homeAssistantToken);
 
-  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', 'Paramètres TP-Link Tapo & Caméras mis à jour.');
-  res.json({ ok: true, tapoEmail, hasTapoPassword: Boolean(tapoPassword), cameraDefaultUser, hasCameraDefaultPass: Boolean(cameraDefaultPass) });
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', 'Paramètres domotiques mis à jour.');
+  res.json({
+    ok: true,
+    tapoEmail,
+    hasTapoPassword: Boolean(tapoPassword),
+    cameraDefaultUser,
+    hasCameraDefaultPass: Boolean(cameraDefaultPass),
+    homeAssistantUrl,
+    hasHomeAssistantToken: Boolean(homeAssistantToken),
+  });
+});
+
+app.get('/api/integrations/home-assistant/players', requireAuth, async (_req, res) => {
+  const config = db.prepare('SELECT base_url, access_token FROM home_assistant_config WHERE id = 1').get() as
+    | { base_url: string; access_token: string }
+    | undefined;
+  if (!config?.base_url || !config.access_token) {
+    res.status(400).json({ error: 'Configurez l’adresse et le jeton Home Assistant.' });
+    return;
+  }
+
+  try {
+    const response = await fetch(`${config.base_url}/api/states`, {
+      headers: { Authorization: `Bearer ${config.access_token}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      res.status(502).json({ error: `Home Assistant a répondu avec le statut ${response.status}.` });
+      return;
+    }
+
+    const states = await response.json() as Array<{
+      entity_id?: unknown;
+      state?: unknown;
+      attributes?: {
+        friendly_name?: unknown;
+        volume_level?: unknown;
+        supported_features?: unknown;
+      };
+    }>;
+    const players = states
+      .filter((entity) => typeof entity.entity_id === 'string' && entity.entity_id.startsWith('media_player.'))
+      .map((entity) => {
+        const attributes = entity.attributes || {};
+        const volume = typeof attributes.volume_level === 'number' ? attributes.volume_level : null;
+        return {
+          entityId: entity.entity_id as string,
+          name: typeof attributes.friendly_name === 'string' ? attributes.friendly_name : String(entity.entity_id),
+          state: typeof entity.state === 'string' ? entity.state : 'unknown',
+          volumeLevel: volume,
+          canSetVolume: (Number(attributes.supported_features) & 4) !== 0,
+        };
+      });
+    res.json(players);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Erreur de connexion Home Assistant.';
+    res.status(502).json({ error: `Connexion Home Assistant impossible : ${message}` });
+  }
+});
+
+app.get('/api/integrations/home-assistant/wifi-traffic', requireAuth, async (_req, res) => {
+  const config = db.prepare('SELECT base_url, access_token FROM home_assistant_config WHERE id = 1').get() as
+    | { base_url: string; access_token: string }
+    | undefined;
+  if (!config?.base_url || !config.access_token) {
+    res.status(400).json({ error: 'Configurez d’abord Home Assistant dans Domotique.' });
+    return;
+  }
+
+  try {
+    const response = await fetch(`${config.base_url}/api/states`, {
+      headers: { Authorization: `Bearer ${config.access_token}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      res.status(502).json({ error: `Home Assistant a répondu avec le statut ${response.status}.` });
+      return;
+    }
+
+    const states = await response.json() as Array<{
+      entity_id?: unknown;
+      attributes?: { devices?: unknown };
+    }>;
+    const busiestSensor = states.find((entity) =>
+      typeof entity.entity_id === 'string' &&
+      entity.entity_id.startsWith('sensor.') &&
+      entity.entity_id.includes('busiest_wifi_device') &&
+      Array.isArray(entity.attributes?.devices)
+    );
+    if (!busiestSensor || !Array.isArray(busiestSensor.attributes?.devices)) {
+      res.status(424).json({
+        error: 'Capteur Wi-Fi du Bell Giga Hub introuvable. Installez l’intégration Bell Giga Hub dans Home Assistant et actualisez.',
+      });
+      return;
+    }
+
+    const devices = busiestSensor.attributes.devices.flatMap((entry) => {
+      if (!entry || typeof entry !== 'object') return [];
+      const row = entry as Record<string, unknown>;
+      if (typeof row.ip !== 'string' || !row.ip) return [];
+      return [{
+        name: typeof row.name === 'string' && row.name ? row.name : row.ip,
+        ip: row.ip,
+        mac: typeof row.mac === 'string' ? row.mac : '',
+        band: typeof row.band === 'string' ? row.band : null,
+        downloadMbps: typeof row.download_mbps === 'number' ? row.download_mbps : null,
+        uploadMbps: typeof row.upload_mbps === 'number' ? row.upload_mbps : null,
+        downloadedGb: typeof row.downloaded_gb === 'number' ? row.downloaded_gb : null,
+        uploadedGb: typeof row.uploaded_gb === 'number' ? row.uploaded_gb : null,
+        signalDbm: typeof row.signal_dbm === 'number' ? row.signal_dbm : null,
+      }];
+    }).sort((a, b) => ((b.downloadMbps || 0) + (b.uploadMbps || 0)) - ((a.downloadMbps || 0) + (a.uploadMbps || 0)));
+
+    res.json({
+      source: String(busiestSensor.entity_id),
+      updatedAt: new Date().toISOString(),
+      devices,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Erreur de connexion Home Assistant.';
+    res.status(502).json({ error: `Lecture du trafic Wi-Fi impossible : ${message}` });
+  }
+});
+
+app.post('/api/integrations/home-assistant/players/:entityId/volume', requireAuth, async (req, res) => {
+  const entityId = String(req.params.entityId || '');
+  const volumeLevel = req.body?.volumeLevel;
+  if (!/^media_player\.[a-z0-9_]+$/.test(entityId) || typeof volumeLevel !== 'number' || !Number.isFinite(volumeLevel) || volumeLevel < 0 || volumeLevel > 1) {
+    res.status(400).json({ error: 'Lecteur ou niveau de volume invalide.' });
+    return;
+  }
+
+  const config = db.prepare('SELECT base_url, access_token FROM home_assistant_config WHERE id = 1').get() as
+    | { base_url: string; access_token: string }
+    | undefined;
+  if (!config?.base_url || !config.access_token) {
+    res.status(400).json({ error: 'Configurez l’adresse et le jeton Home Assistant.' });
+    return;
+  }
+
+  try {
+    const response = await fetch(`${config.base_url}/api/services/media_player/volume_set`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ entity_id: entityId, volume_level: volumeLevel }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      res.status(502).json({ error: `Home Assistant a refusé la commande (statut ${response.status}).` });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Erreur de connexion Home Assistant.';
+    res.status(502).json({ error: `Commande Home Assistant impossible : ${message}` });
+  }
 });
 
 app.post('/api/network/scan', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -2673,7 +2877,8 @@ app.get('/api/system/backup', requireAuth, requireAdmin, (_req, res) => {
     .get() as Record<string, unknown> | undefined;
   const devices = db
     .prepare(
-      `SELECT name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness,
+      `SELECT COALESCE(NULLIF(name_override, ''), name) AS name,
+              brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness,
               color_temp, signal_dbm, wifi_band, bandwidth_mbps, stream_url, snapshot_url, motion_enabled,
               ptz_pan, ptz_tilt, night_mode, qos_priority, source, external_id, model, auth_user
        FROM devices`

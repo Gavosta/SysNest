@@ -61,10 +61,38 @@ export interface IntegrationsStatus {
   hasTapoPassword: boolean;
   cameraDefaultUser: string;
   hasCameraDefaultPass: boolean;
+  homeAssistantUrl: string;
+  hasHomeAssistantToken: boolean;
   lastLanScanAt: string | null;
   lastTapoSyncAt: string | null;
   isCloudSandbox: boolean;
   localSubnets: Array<{ name: string; address: string; cidr: string }>;
+}
+
+export interface HomeAssistantMediaPlayer {
+  entityId: string;
+  name: string;
+  state: string;
+  volumeLevel: number | null;
+  canSetVolume: boolean;
+}
+
+export interface WifiTrafficDevice {
+  name: string;
+  ip: string;
+  mac: string;
+  band: string | null;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  downloadedGb: number | null;
+  uploadedGb: number | null;
+  signalDbm: number | null;
+}
+
+export interface WifiTrafficSummary {
+  source: string;
+  updatedAt: string;
+  devices: WifiTrafficDevice[];
 }
 
 export interface NetworkScanSummary {

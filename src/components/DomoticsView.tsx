@@ -6,7 +6,6 @@ import {
   Router,
   Speaker,
   Plus,
-  Play,
   Trash2,
   X,
   Radio,
@@ -14,6 +13,7 @@ import {
   KeyRound,
   AlertCircle,
   CheckCircle2,
+  RefreshCw,
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import type {
@@ -21,10 +21,11 @@ import type {
   DeviceBrand,
   DeviceCategory,
   DeviceSource,
+  HomeAssistantMediaPlayer,
   HomeDevice,
   IntegrationsStatus,
   NetworkScanSummary,
-  QosPriority,
+  WifiTrafficSummary,
 } from '../types';
 
 interface DomoticsViewProps {
@@ -43,7 +44,6 @@ interface DomoticsViewProps {
   }) => Promise<void>;
   onDeleteDevice: (id: number) => Promise<void>;
   onBulkDeleteDevices: (ids: number[]) => Promise<void>;
-  onRunRoutine: (id: number) => Promise<void>;
   onScanNetwork: () => Promise<NetworkScanSummary>;
   onSyncTapo: (email: string, password: string) => Promise<{
     ok: boolean;
@@ -58,7 +58,13 @@ interface DomoticsViewProps {
     tapoPassword?: string;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
+    homeAssistantUrl?: string;
+    homeAssistantToken?: string;
+    clearHomeAssistant?: boolean;
   }) => Promise<void>;
+  onLoadHomeAssistantPlayers: () => Promise<HomeAssistantMediaPlayer[]>;
+  onLoadHomeAssistantWifiTraffic: () => Promise<WifiTrafficSummary>;
+  onSetHomeAssistantVolume: (entityId: string, volumeLevel: number) => Promise<void>;
 }
 
 type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
@@ -77,6 +83,12 @@ function formatSourceLabel(source: DeviceSource, model: string): string {
   return model ? `${base} · ${model}` : base;
 }
 
+function formatMbps(value: number | null): string {
+  return value === null
+    ? '—'
+    : `${new Intl.NumberFormat('fr-CA', { maximumFractionDigits: 2 }).format(value)} Mbps`;
+}
+
 export const DomoticsView: React.FC<DomoticsViewProps> = ({
   devices,
   routines,
@@ -85,17 +97,22 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onCreateDevice,
   onDeleteDevice,
   onBulkDeleteDevices,
-  onRunRoutine,
   onScanNetwork,
   onSyncTapo,
   onSaveIntegrations,
+  onLoadHomeAssistantPlayers,
+  onLoadHomeAssistantWifiTraffic,
+  onSetHomeAssistantVolume,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<number[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showTapoModal, setShowTapoModal] = useState(false);
-  const [runningRoutineId, setRunningRoutineId] = useState<number | null>(null);
+  const [showHomeAssistantModal, setShowHomeAssistantModal] = useState(false);
+  const [editingDeviceId, setEditingDeviceId] = useState<number | null>(null);
+  const [editingDeviceName, setEditingDeviceName] = useState('');
+  const [renameError, setRenameError] = useState('');
 
   // Discovery & Tapo sync state
   const [scanning, setScanning] = useState(false);
@@ -106,6 +123,14 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [camDefUser, setCamDefUser] = useState(integrations?.cameraDefaultUser || '');
   const [camDefPass, setCamDefPass] = useState('');
   const [syncingTapo, setSyncingTapo] = useState(false);
+  const [homeAssistantUrl, setHomeAssistantUrl] = useState(integrations?.homeAssistantUrl || '');
+  const [homeAssistantToken, setHomeAssistantToken] = useState('');
+  const [homeAssistantPlayers, setHomeAssistantPlayers] = useState<HomeAssistantMediaPlayer[]>([]);
+  const [loadingHomeAssistantPlayers, setLoadingHomeAssistantPlayers] = useState(false);
+  const [homeAssistantError, setHomeAssistantError] = useState('');
+  const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
+  const [loadingWifiTraffic, setLoadingWifiTraffic] = useState(false);
+  const [wifiTrafficError, setWifiTrafficError] = useState('');
 
   // Add Device form state
   const [newName, setNewName] = useState('');
@@ -120,6 +145,26 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     const valid = new Set(devices.map((d) => d.id));
     setSelectedDeviceIds((prev) => prev.filter((id) => valid.has(id)));
   }, [devices]);
+
+  useEffect(() => {
+    if (!integrations?.hasHomeAssistantToken) return;
+    let active = true;
+    setLoadingWifiTraffic(true);
+    setWifiTrafficError('');
+    onLoadHomeAssistantWifiTraffic()
+      .then((summary) => {
+        if (active) setWifiTraffic(summary);
+      })
+      .catch((err) => {
+        if (active) setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de charger le trafic Wi-Fi.');
+      })
+      .finally(() => {
+        if (active) setLoadingWifiTraffic(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [integrations?.hasHomeAssistantToken, onLoadHomeAssistantWifiTraffic]);
 
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) =>
@@ -222,6 +267,82 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     }
   }
 
+  async function handleRefreshHomeAssistantPlayers() {
+    setLoadingHomeAssistantPlayers(true);
+    setHomeAssistantError('');
+    try {
+      setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
+    } catch (err) {
+      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de charger les lecteurs Home Assistant.');
+    } finally {
+      setLoadingHomeAssistantPlayers(false);
+    }
+  }
+
+  async function handleRefreshWifiTraffic() {
+    setLoadingWifiTraffic(true);
+    setWifiTrafficError('');
+    try {
+      setWifiTraffic(await onLoadHomeAssistantWifiTraffic());
+    } catch (err) {
+      setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de charger le trafic Wi-Fi.');
+    } finally {
+      setLoadingWifiTraffic(false);
+    }
+  }
+
+  async function handleSetHomeAssistantPlayerVolume(entityId: string, volumeLevel: number) {
+    setHomeAssistantError('');
+    try {
+      await onSetHomeAssistantVolume(entityId, volumeLevel);
+    } catch (err) {
+      const commandError = err instanceof Error ? err.message : 'Commande volume refusée.';
+      try {
+        setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
+        setHomeAssistantError(commandError);
+      } catch (refreshErr) {
+        const refreshError = refreshErr instanceof Error ? refreshErr.message : 'État Home Assistant indisponible.';
+        setHomeAssistantError(`${commandError} ${refreshError}`);
+      }
+    }
+  }
+
+  async function handleHomeAssistantSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLoadingHomeAssistantPlayers(true);
+    setHomeAssistantError('');
+    setHomeAssistantError('');
+    try {
+      await onSaveIntegrations({
+        homeAssistantUrl: homeAssistantUrl.trim(),
+        homeAssistantToken,
+      });
+      setHomeAssistantToken('');
+      setShowHomeAssistantModal(false);
+      setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
+    } catch (err) {
+      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de configurer Home Assistant.');
+    } finally {
+      setLoadingHomeAssistantPlayers(false);
+    }
+  }
+
+  async function handleDisconnectHomeAssistant() {
+    setLoadingHomeAssistantPlayers(true);
+    setHomeAssistantError('');
+    try {
+      await onSaveIntegrations({ homeAssistantUrl: '', clearHomeAssistant: true });
+      setHomeAssistantUrl('');
+      setHomeAssistantToken('');
+      setHomeAssistantPlayers([]);
+      setShowHomeAssistantModal(false);
+    } catch (err) {
+      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de déconnecter Home Assistant.');
+    } finally {
+      setLoadingHomeAssistantPlayers(false);
+    }
+  }
+
   async function handleAddSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!newName.trim()) return;
@@ -238,12 +359,31 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setShowAddModal(false);
   }
 
-  async function triggerRoutine(id: number) {
-    setRunningRoutineId(id);
+  async function handleSaveDeviceName(id: number) {
+    const name = editingDeviceName.trim();
+    if (!name) {
+      setRenameError('Le nom ne peut pas être vide.');
+      return;
+    }
     try {
-      await onRunRoutine(id);
-    } finally {
-      setRunningRoutineId(null);
+      await onUpdateDevice(id, { name });
+      setEditingDeviceId(null);
+      setEditingDeviceName('');
+      setRenameError('');
+    } catch (err) {
+      setRenameError(err instanceof Error ? err.message : 'Impossible de renommer cet appareil.');
+    }
+  }
+
+  async function handleDeviceControl(id: number, patch: Partial<HomeDevice>) {
+    setSyncMessage(null);
+    try {
+      await onUpdateDevice(id, patch);
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'La commande de l’appareil a échoué.',
+      });
     }
   }
 
@@ -464,7 +604,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => onUpdateDevice(d.id, { isOn: !d.isOn })}
+                        onClick={() => void handleDeviceControl(d.id, { isOn: !d.isOn })}
                         aria-label={`Basculer ${d.name}`}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           d.isOn
@@ -489,7 +629,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           min={5}
                           max={100}
                           value={d.brightness}
-                          onChange={(e) => onUpdateDevice(d.id, { brightness: Number(e.target.value), isOn: true })}
+                          onChange={(e) => void handleDeviceControl(d.id, { brightness: Number(e.target.value), isOn: true })}
                           className="w-full accent-sky-700 cursor-pointer"
                         />
                       </div>
@@ -504,7 +644,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           max={6500}
                           step={100}
                           value={d.colorTemp}
-                          onChange={(e) => onUpdateDevice(d.id, { colorTemp: Number(e.target.value) })}
+                          onChange={(e) => void handleDeviceControl(d.id, { colorTemp: Number(e.target.value) })}
                           className="w-full accent-amber-600 cursor-pointer"
                         />
                       </div>
@@ -539,85 +679,111 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Enceintes Amazon Alexa
+                  Lecteurs Alexa via Home Assistant
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Supervision Echo locale &amp; volume
+                  {integrations?.homeAssistantUrl || 'Home Assistant non configuré'}
                 </p>
               </div>
-              <Speaker className="w-4 h-4 text-slate-400" />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHomeAssistantUrl(integrations?.homeAssistantUrl || '');
+                    setHomeAssistantError('');
+                    setShowHomeAssistantModal(true);
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer"
+                >
+                  Configurer
+                </button>
+                <button
+                  type="button"
+                  disabled={!integrations?.hasHomeAssistantToken || loadingHomeAssistantPlayers}
+                  onClick={handleRefreshHomeAssistantPlayers}
+                  className="px-2.5 py-1.5 text-xs font-medium bg-sky-700 text-white rounded-md disabled:opacity-50 cursor-pointer"
+                >
+                  {loadingHomeAssistantPlayers ? 'Chargement…' : 'Actualiser'}
+                </button>
+              </div>
             </div>
 
+            {homeAssistantError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{homeAssistantError}</p>
+            )}
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {alexaDevices.length === 0 ? (
-                <div className="py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
-                  Aucune enceinte Alexa détectée.
+              {homeAssistantPlayers.length === 0 ? (
+                <div className="py-5 text-xs text-slate-500 dark:text-slate-400">
+                  {integrations?.hasHomeAssistantToken
+                    ? 'Aucun lecteur media_player trouvé. Vérifiez que Home Assistant expose vos Echo via une intégration compatible.'
+                    : 'Configurez l’URL et un jeton longue durée Home Assistant pour charger vos Echo.'}
                 </div>
               ) : (
-                alexaDevices.map((echo) => (
-                  <div key={echo.id} className="py-3.5 space-y-2.5">
+                homeAssistantPlayers.map((player) => (
+                  <div key={player.entityId} className="py-3.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <input
-                          type="checkbox"
-                          aria-label={`Sélectionner ${echo.name}`}
-                          checked={selectedDeviceIds.includes(echo.id)}
-                          onChange={() => toggleDeviceSelected(echo.id)}
-                          className="mt-1 rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{echo.name}</div>
-                          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                            {echo.room} · {echo.ipAddress} · {echo.wifiBand}
-                          </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{player.name}</div>
+                        <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                          {player.entityId} · {player.state}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateDevice(echo.id, { isOn: !echo.isOn })}
-                        className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer shrink-0 ${
-                          echo.isOn
-                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {echo.isOn ? 'En ligne' : 'Muet'}
-                      </button>
+                      <Speaker className="w-4 h-4 text-slate-400 shrink-0" />
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 pl-1">
                       <span className="text-xs text-slate-500 dark:text-slate-400 w-14">Volume</span>
                       <input
                         type="range"
                         min={0}
                         max={100}
-                        value={echo.brightness}
-                        onChange={(e) => onUpdateDevice(echo.id, { brightness: Number(e.target.value) })}
-                        className="flex-1 accent-sky-700 cursor-pointer"
+                        disabled={!player.canSetVolume || player.volumeLevel === null}
+                        value={Math.round((player.volumeLevel || 0) * 100)}
+                        aria-label={`Volume ${player.name}`}
+                        onChange={(e) => {
+                          const volumeLevel = Number(e.target.value) / 100;
+                          setHomeAssistantPlayers((current) =>
+                            current.map((item) => item.entityId === player.entityId ? { ...item, volumeLevel } : item)
+                          );
+                        }}
+                        onPointerUp={(e) => {
+                          void handleSetHomeAssistantPlayerVolume(player.entityId, Number(e.currentTarget.value) / 100);
+                        }}
+                        onKeyUp={(e) => {
+                          if (e.key.startsWith('Arrow')) {
+                            void handleSetHomeAssistantPlayerVolume(player.entityId, Number(e.currentTarget.value) / 100);
+                          }
+                        }}
+                        className="flex-1 accent-sky-700 cursor-pointer disabled:opacity-50"
                       />
                       <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 w-9 text-right">
-                        {echo.brightness}%
+                        {player.volumeLevel === null ? '—' : `${Math.round(player.volumeLevel * 100)}%`}
                       </span>
                     </div>
                   </div>
                 ))
               )}
             </div>
+            {alexaDevices.length > 0 && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {alexaDevices.length} Echo(s) détecté(s) sur le réseau. Les commandes apparaissent ici quand Home Assistant les expose.
+              </p>
+            )}
           </div>
 
           <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Routines Alexa &amp; Automatisations
+                Routines locales SysNest
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Déclenchez vos scénarios depuis Windows ou Mobile pour piloter Tapo et caméras
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Ces routines modifient uniquement l’état enregistré dans SysNest et ne déclenchent pas Alexa.
               </p>
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {routines.length === 0 ? (
                 <div className="py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
-                  Aucune routine Alexa enregistrée.
+                  Aucune routine locale enregistrée.
                 </div>
               ) : (
                 routines.map((rt) => (
@@ -633,15 +799,6 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         {rt.actionsSummary}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={runningRoutineId === rt.id}
-                      onClick={() => triggerRoutine(rt.id)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      {runningRoutineId === rt.id ? 'Exécution...' : 'Exécuter'}
-                    </button>
                   </div>
                 ))
               )}
@@ -650,7 +807,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         </section>
       )}
 
-      {/* TP-Link Router & Wi-Fi Local Clients Table */}
+      {/* Wi-Fi devices */}
       {(filter === 'all' || filter === 'network') && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
           <div className="flex items-center justify-between mb-4">
@@ -658,13 +815,110 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               <Router className="w-4 h-4 text-slate-500" />
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Routeur TP-Link &amp; Appareils Wi-Fi locaux
+                  Appareils Wi-Fi locaux
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Adresses IP locales, adresses MAC détectées, origine et priorité QoS
+                  Adresses IP/MAC détectées; vous pouvez renommer les appareils.
                 </p>
               </div>
             </div>
+          </div>
+
+          <div className="mb-5 rounded-lg border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-900 dark:bg-sky-950/20">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Utilisation de la bande passante
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                  Classe les appareils par débit Wi-Fi entrant et sortant.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshWifiTraffic()}
+                disabled={!integrations?.hasHomeAssistantToken || loadingWifiTraffic}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-sky-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingWifiTraffic ? 'animate-spin' : ''}`} />
+                Actualiser
+              </button>
+            </div>
+            {!integrations?.hasHomeAssistantToken ? (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Configurez Home Assistant, puis ajoutez l’intégration Bell Giga Hub depuis le Marketplace avec le lien{' '}
+                <a
+                  href="https://github.com/miskopisko/ha-gigahub"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-sky-700 underline dark:text-sky-300"
+                >
+                  github.com/miskopisko/ha-gigahub
+                </a>
+                . Elle demande l’adresse du routeur (souvent 192.168.2.1) et son mot de passe administrateur.
+              </p>
+            ) : wifiTrafficError ? (
+              <p role="alert" className="text-xs text-amber-800 dark:text-amber-300">
+                {wifiTrafficError} Ajoutez l’intégration depuis le Marketplace Home Assistant avec le lien{' '}
+                <a
+                  href="https://github.com/miskopisko/ha-gigahub"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium underline"
+                >
+                  github.com/miskopisko/ha-gigahub
+                </a>
+                , puis actualisez.
+              </p>
+            ) : wifiTraffic?.devices.length ? (
+              <>
+                <div className="mb-3 rounded-md bg-white/80 px-3 py-2 dark:bg-slate-900/70">
+                  <div className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Appareil le plus actif
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {wifiTraffic.devices[0].name}
+                    </span>
+                    <span className="font-mono text-xs text-slate-600 dark:text-slate-400">
+                      {wifiTraffic.devices[0].ip}
+                    </span>
+                    <span className="text-xs text-slate-700 dark:text-slate-300">
+                      ↓ {formatMbps(wifiTraffic.devices[0].downloadMbps)} · ↑ {formatMbps(wifiTraffic.devices[0].uploadMbps)}
+                    </span>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-sky-200 text-slate-500 dark:border-sky-900 dark:text-slate-400">
+                        <th className="py-2 pr-3">Appareil</th>
+                        <th className="py-2 pr-3">Adresse IP</th>
+                        <th className="py-2 pr-3 text-right">Téléchargement</th>
+                        <th className="py-2 text-right">Envoi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-sky-100 dark:divide-sky-900/60">
+                      {wifiTraffic.devices.map((device) => (
+                        <tr key={device.mac || device.ip}>
+                          <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200">{device.name}</td>
+                          <td className="py-2 pr-3 font-mono text-slate-600 dark:text-slate-400">{device.ip}</td>
+                          <td className="py-2 pr-3 text-right tabular-nums text-slate-700 dark:text-slate-300">{formatMbps(device.downloadMbps)}</td>
+                          <td className="py-2 text-right tabular-nums text-slate-700 dark:text-slate-300">{formatMbps(device.uploadMbps)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  Débits moyens sur 5 minutes · actualisé à {new Date(wifiTraffic.updatedAt).toLocaleTimeString('fr-CA')}. Les appareils sur les pods Wi-Fi Bell ne transmettent pas leurs débits.
+                </p>
+              </>
+            ) : (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                {loadingWifiTraffic ? 'Chargement des appareils et de leur débit…' : 'Aucun client Wi-Fi avec une adresse IP disponible.'}
+              </p>
+            )}
           </div>
 
           <div className="overflow-x-auto">
@@ -699,14 +953,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <th className="py-2.5 pr-4">Source</th>
                   <th className="py-2.5 pr-4 text-right">Signal</th>
                   <th className="py-2.5 pr-4">État</th>
-                  <th className="py-2.5 pr-3 text-right">Priorité QoS</th>
                   <th className="py-2.5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                 {networkDevices.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={8} className="py-8 text-center text-slate-500 dark:text-slate-400">
                       Aucun équipement réseau détecté pour ce filtre.
                     </td>
                   </tr>
@@ -732,7 +985,45 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           />
                         </td>
                         <td className="py-2.5 pr-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          {dev.name}
+                          {editingDeviceId === dev.id ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                autoFocus
+                                maxLength={80}
+                                value={editingDeviceName}
+                                aria-label={`Nouveau nom pour ${dev.name}`}
+                                onChange={(e) => setEditingDeviceName(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void handleSaveDeviceName(dev.id);
+                                  if (e.key === 'Escape') setEditingDeviceId(null);
+                                }}
+                                className="w-40 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded"
+                              />
+                              <button type="button" onClick={() => void handleSaveDeviceName(dev.id)} className="text-sky-700 dark:text-sky-300 cursor-pointer">
+                                Enregistrer
+                              </button>
+                              <button type="button" onClick={() => setEditingDeviceId(null)} className="text-slate-500 cursor-pointer">
+                                Annuler
+                              </button>
+                              {renameError && <span role="alert" className="text-red-600">{renameError}</span>}
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <span>{dev.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDeviceId(dev.id);
+                                  setEditingDeviceName(dev.name);
+                                  setRenameError('');
+                                }}
+                                aria-label={`Renommer ${dev.name}`}
+                                className="text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+                              >
+                                Renommer
+                              </button>
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           {dev.ipAddress}
@@ -758,18 +1049,6 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           >
                             {dev.status === 'online' ? 'Connecté' : dev.status === 'standby' ? 'Restreint' : 'Hors ligne'}
                           </span>
-                        </td>
-                        <td className="py-2.5 pr-3 text-right whitespace-nowrap">
-                          <select
-                            aria-label={`Priorité QoS pour ${dev.name}`}
-                            value={dev.qosPriority}
-                            onChange={(e) => onUpdateDevice(dev.id, { qosPriority: e.target.value as QosPriority })}
-                            className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200 cursor-pointer"
-                          >
-                            <option value="high">Prioritaire</option>
-                            <option value="normal">Normal</option>
-                            <option value="blocked">Bloqué</option>
-                          </select>
                         </td>
                         <td className="py-2.5 text-right whitespace-nowrap">
                           <button
@@ -878,6 +1157,88 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 >
                   {syncingTapo ? 'Synchronisation...' : 'Synchroniser mes appareils'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {showHomeAssistantModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Connecter Home Assistant
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowHomeAssistantModal(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Entrez l’adresse de votre serveur Home Assistant et un jeton d’accès longue durée (Profil → Sécurité). Le jeton est conservé côté serveur; utilisez une intégration Home Assistant qui expose vos Echo comme lecteurs media_player.
+            </p>
+            {homeAssistantError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{homeAssistantError}</p>
+            )}
+            <form onSubmit={handleHomeAssistantSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  URL Home Assistant
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={homeAssistantUrl}
+                  onChange={(e) => setHomeAssistantUrl(e.target.value)}
+                  placeholder="http://homeassistant.local:8123"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Jeton d’accès longue durée {integrations?.hasHomeAssistantToken ? '(laisser vide pour conserver)' : ''}
+                </label>
+                <input
+                  type="password"
+                  required={!integrations?.hasHomeAssistantToken}
+                  value={homeAssistantToken}
+                  onChange={(e) => setHomeAssistantToken(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="flex justify-between gap-2 pt-2">
+                {integrations?.hasHomeAssistantToken ? (
+                  <button
+                    type="button"
+                    disabled={loadingHomeAssistantPlayers}
+                    onClick={handleDisconnectHomeAssistant}
+                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 rounded-lg disabled:opacity-50 cursor-pointer"
+                  >
+                    Déconnecter
+                  </button>
+                ) : <span />}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowHomeAssistantModal(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={loadingHomeAssistantPlayers}
+                    className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {loadingHomeAssistantPlayers ? 'Connexion…' : 'Enregistrer et tester'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

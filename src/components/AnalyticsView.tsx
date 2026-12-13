@@ -10,7 +10,7 @@ interface AnalyticsViewProps {
   logs: ActivityLog[];
   connectedClients: ConnectedClient[];
   onNavigate: (
-    tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'music' | 'cloud' | 'containers' | 'tailscale' | 'users'
+    tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'cloud' | 'containers' | 'tailscale' | 'users'
   ) => void;
   onRefreshLogs: () => Promise<void>;
 }

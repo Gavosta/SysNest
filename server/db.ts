@@ -31,6 +31,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
+    name_override TEXT NOT NULL DEFAULT '',
     brand TEXT NOT NULL CHECK(brand IN ('tapo', 'tplink', 'alexa', 'camera', 'wifi_client')),
     category TEXT NOT NULL CHECK(category IN ('plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client')),
     room TEXT NOT NULL,
@@ -67,6 +68,13 @@ db.exec(`
     camera_default_pass TEXT NOT NULL DEFAULT '',
     last_lan_scan_at TEXT,
     last_tapo_sync_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS home_assistant_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    base_url TEXT NOT NULL DEFAULT '',
+    access_token TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -216,6 +224,9 @@ try {
   if (!existingNames.has('source')) {
     db.exec("ALTER TABLE devices ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'");
   }
+  if (!existingNames.has('name_override')) {
+    db.exec("ALTER TABLE devices ADD COLUMN name_override TEXT NOT NULL DEFAULT ''");
+  }
   if (!existingNames.has('external_id')) {
     db.exec("ALTER TABLE devices ADD COLUMN external_id TEXT NOT NULL DEFAULT ''");
   }
@@ -320,6 +331,25 @@ function purgeSeededDemoDataOnce(): void {
   } catch {
     // Ignore file cleanup errors
   }
+}
+
+function purgeKnownDemoDevicesOnce(): void {
+  const alreadyPurged = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'demo_devices_purged_v1'")
+    .get() as { value: string } | undefined;
+  if (alreadyPurged?.value === '1') return;
+
+  const purgeTxn = db.transaction(() => {
+    db.prepare(
+      `DELETE FROM devices
+       WHERE source = 'demo'
+          OR (name = 'Station Windows Server' AND ip_address = '192.168.1.10')
+          OR (name = 'Smartphone Pixel / Mobile' AND ip_address = '192.168.1.24')
+          OR (name = 'TV Salon 4K OLED' AND ip_address = '192.168.1.31')`
+    ).run();
+    db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_devices_purged_v1', '1')").run();
+  });
+  purgeTxn();
 }
 
 export function getOrCreateSessionSecret(): string {
@@ -432,5 +462,6 @@ function backupOnUpdateOrInterval(): void {
 
 ensureCoreDefaults();
 purgeSeededDemoDataOnce();
+purgeKnownDemoDevicesOnce();
 getOrCreateSessionSecret();
 backupOnUpdateOrInterval();

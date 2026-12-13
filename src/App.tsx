@@ -4,7 +4,6 @@ import {
   Cpu,
   Camera,
   Film,
-  Music,
   Cloud,
   Box,
   Globe,
@@ -21,7 +20,6 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { DomoticsView } from './components/DomoticsView';
 import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
-import { MusicView } from './components/MusicView';
 import { CloudView } from './components/CloudView';
 import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
@@ -39,6 +37,7 @@ import type {
   DashboardAnalytics,
   DeviceBrand,
   DeviceCategory,
+  HomeAssistantMediaPlayer,
   HomeDevice,
   IntegrationsStatus,
   MediaItem,
@@ -46,6 +45,7 @@ import type {
   PlaybackSyncState,
   TailscaleConfig,
   TailscaleConnectionInfo,
+  WifiTrafficSummary,
 } from './types';
 
 type TabId =
@@ -53,7 +53,6 @@ type TabId =
   | 'domotics'
   | 'cameras'
   | 'streaming'
-  | 'music'
   | 'cloud'
   | 'containers'
   | 'tailscale'
@@ -64,7 +63,6 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: Rea
   { id: 'domotics', label: 'Domotique & Wi-Fi', shortLabel: 'Maison', icon: Cpu },
   { id: 'cameras', label: 'Caméras IP', shortLabel: 'Caméras', icon: Camera },
   { id: 'streaming', label: 'Serveur Streaming', shortLabel: 'Vidéo', icon: Film },
-  { id: 'music', label: 'Musique Locale', shortLabel: 'Musique', icon: Music },
   { id: 'cloud', label: 'Cloud Personnel', shortLabel: 'Cloud', icon: Cloud },
   { id: 'containers', label: 'Container HTTPS', shortLabel: 'Container', icon: Box },
   { id: 'tailscale', label: 'Tailscale & Releases', shortLabel: 'Tailscale', icon: Globe },
@@ -396,6 +394,9 @@ export default function App() {
     tapoPassword?: string;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
+    homeAssistantUrl?: string;
+    homeAssistantToken?: string;
+    clearHomeAssistant?: boolean;
   }) => {
     if (!token) return;
     await apiFetch('/api/integrations', token, {
@@ -406,11 +407,22 @@ export default function App() {
     setIntegrations(integ);
   };
 
-  const handleRunRoutine = async (id: number) => {
-    if (!token) return;
-    await apiFetch(`/api/routines/${id}/run`, token, { method: 'POST' });
-    const devs = await apiFetch<HomeDevice[]>('/api/devices', token);
-    setDevices(devs);
+  const handleLoadHomeAssistantPlayers = async (): Promise<HomeAssistantMediaPlayer[]> => {
+    if (!token) throw new Error('Non authentifié');
+    return apiFetch<HomeAssistantMediaPlayer[]>('/api/integrations/home-assistant/players', token);
+  };
+
+  const handleLoadHomeAssistantWifiTraffic = useCallback(async (): Promise<WifiTrafficSummary> => {
+    if (!token) throw new Error('Non authentifié');
+    return apiFetch<WifiTrafficSummary>('/api/integrations/home-assistant/wifi-traffic', token);
+  }, [token]);
+
+  const handleSetHomeAssistantVolume = async (entityId: string, volumeLevel: number) => {
+    if (!token) throw new Error('Non authentifié');
+    await apiFetch(`/api/integrations/home-assistant/players/${encodeURIComponent(entityId)}/volume`, token, {
+      method: 'POST',
+      body: JSON.stringify({ volumeLevel }),
+    });
   };
 
   const handleSyncPlayback = useCallback(
@@ -587,10 +599,12 @@ export default function App() {
               onCreateDevice={handleCreateDevice}
               onDeleteDevice={handleDeleteDevice}
               onBulkDeleteDevices={handleBulkDeleteDevices}
-              onRunRoutine={handleRunRoutine}
               onScanNetwork={handleScanNetwork}
               onSyncTapo={handleSyncTapo}
               onSaveIntegrations={handleSaveIntegrations}
+              onLoadHomeAssistantPlayers={handleLoadHomeAssistantPlayers}
+              onLoadHomeAssistantWifiTraffic={handleLoadHomeAssistantWifiTraffic}
+              onSetHomeAssistantVolume={handleSetHomeAssistantVolume}
             />
           )}
           {activeTab === 'cameras' && (
@@ -610,16 +624,6 @@ export default function App() {
           {activeTab === 'streaming' && (
             <StreamingView
               token={token}
-              mediaItems={mediaItems}
-              playback={playback}
-              onSyncPlayback={handleSyncPlayback}
-              onMediaRefresh={() => loadMedia(token)}
-            />
-          )}
-          {activeTab === 'music' && (
-            <MusicView
-              token={token}
-              currentUserId={user.id}
               mediaItems={mediaItems}
               playback={playback}
               onSyncPlayback={handleSyncPlayback}

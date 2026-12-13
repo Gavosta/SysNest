@@ -5,6 +5,7 @@ import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
+import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
 import { cloudLogin, loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
@@ -69,6 +70,11 @@ export function normalizeMac(raw: string): string {
   const hex = raw.replace(/[^a-fA-F0-9]/g, '').toUpperCase();
   if (hex.length !== 12) return raw.toUpperCase();
   return hex.match(/.{2}/g)!.join(':');
+}
+
+function usableDeviceName(name: string, fallback: string): string {
+  const clean = name.replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return clean && !clean.includes('\uFFFD') ? clean.slice(0, 80) : fallback;
 }
 
 function getOui(mac: string): string {
@@ -223,7 +229,7 @@ async function discoverKasaUdp(broadcastTargets: string[]): Promise<DiscoveredHa
 
         const mac = normalizeMac(String(info.mic_mac || info.mac || rinfo.address));
         const model = String(info.model || 'TP-Link Kasa');
-        const alias = String(info.alias || model);
+        const alias = usableDeviceName(String(info.alias || ''), model);
         const typeStr = String(info.mic_type || info.type || '').toLowerCase();
         const isBulb = typeStr.includes('bulb') || model.startsWith('KL') || model.startsWith('LB');
         const isOn = Boolean(info.relay_state === 1 || (info.light_state as { on_off?: number } | undefined)?.on_off === 1);
@@ -765,10 +771,10 @@ export async function scanLocalNetwork(): Promise<{
             externalId: `tplink-${mac}`,
             model: ssdp?.modelName || 'Routeur TP-Link',
           });
-        } else {
+        } else if (lowerHint.includes('tapo')) {
           mergeDevice({
             key: mac,
-            name: ssdp?.friendlyName || `Appareil Tapo / TP-Link (${ip})`,
+            name: usableDeviceName(ssdp?.friendlyName || '', `Appareil Tapo (${ip})`),
             brand: 'tapo',
             category: 'plug',
             room: 'Wi-Fi Local',
@@ -783,7 +789,27 @@ export async function scanLocalNetwork(): Promise<{
             snapshotUrl: '',
             source: 'lan_scan',
             externalId: `tapo-${mac}`,
-            model: ssdp?.modelName || 'TP-Link Tapo',
+            model: usableDeviceName(ssdp?.modelName || '', 'TP-Link Tapo'),
+          });
+        } else {
+          mergeDevice({
+            key: mac,
+            name: usableDeviceName(ssdp?.friendlyName || '', `Appareil TP-Link (${ip})`),
+            brand: 'wifi_client',
+            category: 'client',
+            room: 'Wi-Fi Local',
+            ipAddress: ip,
+            macAddress: mac,
+            wifiBand: '2.4 GHz',
+            isOn: true,
+            powerWatts: 0,
+            brightness: 100,
+            signalDbm: -50,
+            streamUrl: '',
+            snapshotUrl: '',
+            source: 'lan_scan',
+            externalId: `lan-${mac}`,
+            model: usableDeviceName(ssdp?.modelName || '', 'Appareil TP-Link'),
           });
         }
         return;
@@ -905,9 +931,11 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     const brand: DeviceBrand = isCamera ? 'camera' : 'tapo';
     const category: DeviceCategory = isCamera ? 'camera' : isBulb ? 'bulb' : isSensor ? 'sensor' : 'plug';
 
+    const alias = typeof d.alias === 'string' ? d.alias.trim() : '';
+
     mapped.push({
       key: mac,
-      name: d.alias || `${model} (${mac.slice(-5)})`,
+      name: usableDeviceName(alias, `${model} (${mac.slice(-5)})`),
       brand,
       category,
       room: 'Compte Tapo',
@@ -946,15 +974,25 @@ export async function controlPhysicalDevice(opts: {
       const resp = await sendKasaTcpCommand(ipAddress, {
         system: { set_relay_state: { state: patch.isOn ? 1 : 0 } },
       });
-      return { applied: Boolean(resp), detail: resp ? 'Kasa LAN' : 'Hôte Kasa injoignable' };
+      const system = resp?.system as Record<string, unknown> | undefined;
+      const result = system?.set_relay_state as Record<string, unknown> | undefined;
+      const applied = Number(result?.err_code) === 0;
+      return { applied, detail: applied ? 'Kasa LAN' : resp ? 'Commande refusée par l’appareil Kasa' : 'Hôte Kasa injoignable' };
     }
-    if (typeof patch.brightness === 'number' && category === 'bulb') {
+    if ((typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') && category === 'bulb') {
       const resp = await sendKasaTcpCommand(ipAddress, {
         'smartlife.iot.smartbulb.lightingservice': {
-          transition_light_state: { on_off: 1, brightness: patch.brightness },
+          transition_light_state: {
+            on_off: 1,
+            ...(typeof patch.brightness === 'number' ? { brightness: patch.brightness } : {}),
+            ...(typeof patch.colorTemp === 'number' ? { color_temp: patch.colorTemp } : {}),
+          },
         },
       });
-      return { applied: Boolean(resp) };
+      const service = resp?.['smartlife.iot.smartbulb.lightingservice'] as Record<string, unknown> | undefined;
+      const result = service?.transition_light_state as Record<string, unknown> | undefined;
+      const applied = Number(result?.err_code) === 0;
+      return { applied, detail: applied ? 'Kasa LAN' : resp ? 'Commande refusée par l’ampoule Kasa' : 'Hôte Kasa injoignable' };
     }
   }
 
@@ -970,6 +1008,9 @@ export async function controlPhysicalDevice(opts: {
         if (typeof patch.brightness === 'number' && category === 'bulb') {
           await dev.setBrightness(patch.brightness);
         }
+        if (typeof patch.colorTemp === 'number' && category === 'bulb') {
+          await dev.setColour(patch.colorTemp < 3000 ? 'warmwhite' : patch.colorTemp < 5000 ? 'white' : 'daylightwhite');
+        }
         return { applied: true, detail: 'Tapo KLAP local' };
       } catch {
         // Fallback to cloud control below
@@ -980,13 +1021,22 @@ export async function controlPhysicalDevice(opts: {
       try {
         const cloud = await cloudLogin(tapoEmail, tapoPassword);
         const list = await cloud.listDevices();
-        const found = list.find((d) => d.deviceId === externalId);
+        const normalizedMac = normalizeMac(externalId.replace(/^tapo-/i, ''));
+        const found = list.find((d) =>
+          d.deviceId === externalId ||
+          (normalizedMac.includes(':') && normalizeMac(d.deviceMac || '') === normalizedMac) ||
+          d.ip === ipAddress
+        );
         if (found) {
+          if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') {
+            return { applied: false, detail: 'Le réglage de luminosité/couleur exige une connexion locale au Tapo.' };
+          }
           const handle = cloud.getTapoDevice(found);
           if (patch.isOn === true) await handle.turnOn();
           else if (patch.isOn === false) await handle.turnOff();
           return { applied: true, detail: 'Tapo Cloud' };
         }
+        return { applied: false, detail: 'Appareil non trouvé dans le compte TP-Link. Relancez la synchronisation Tapo.' };
       } catch {
         return { applied: false, detail: 'Tapo Cloud indisponible' };
       }
@@ -1066,7 +1116,7 @@ export async function grabCameraLiveJpeg(opts: {
     const authedRtsp = injectRtspCredentials(streamUrl, authUser, authPass);
     try {
       const { stdout } = await execFileAsync(
-        'ffmpeg',
+        ffmpegPath || 'ffmpeg',
         ['-y', '-rtsp_transport', 'tcp', '-i', authedRtsp, '-frames:v', '1', '-q:v', '4', '-f', 'image2', 'pipe:1'],
         { encoding: 'buffer', timeout: 4500, maxBuffer: 5 * 1024 * 1024 }
       );
