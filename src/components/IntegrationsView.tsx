@@ -13,6 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../lib/api';
+import type { PlayOnMonitoring, StreamBridgeIntegrationStatus, StreamBridgeUsage } from '../types';
 
 interface IntegrationsViewProps {
   token: string;
@@ -49,25 +50,13 @@ interface PlayOnDirectoryListing {
   }>;
 }
 
-interface StreamBridgeUsage {
-  trackCount: number;
-  playlistCount: number;
-  providerCount: number;
-  isPlaying: boolean;
-  uptimeSec: number;
-  reportedAt: string;
-}
-
-interface StreamBridgeIntegrationStatus {
-  configured: boolean;
-  hasReport: boolean;
-}
-
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => {
   const [config, setConfig] = useState<PlayOnConfig | null>(null);
   const [playOnUrl, setPlayOnUrl] = useState('');
   const [playOnKey, setPlayOnKey] = useState('');
   const [playOnStatus, setPlayOnStatus] = useState<PlayOnStatus | null>(null);
+  const [playOnMonitoring, setPlayOnMonitoring] = useState<PlayOnMonitoring | null>(null);
+  const [playOnMonitoringError, setPlayOnMonitoringError] = useState('');
   const [directory, setDirectory] = useState<PlayOnDirectoryListing | null>(null);
   const [selectedRoot, setSelectedRoot] = useState('');
   const [usage, setUsage] = useState<StreamBridgeUsage | null>(null);
@@ -87,23 +76,37 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
     setDirectory(listing);
   }, [token]);
 
+  const loadPlayOnMonitoring = useCallback(async () => {
+    try {
+      const monitoring = await apiFetch<PlayOnMonitoring>('/api/integrations/playon/monitoring', token);
+      setPlayOnMonitoring(monitoring);
+      setPlayOnMonitoringError('');
+    } catch (cause) {
+      setPlayOnMonitoring(null);
+      setPlayOnMonitoringError(cause instanceof Error ? cause.message : 'Surveillance PlayOn impossible.');
+    }
+  }, [token]);
+
   const loadPlayOnConfig = useCallback(async () => {
     const saved = await apiFetch<PlayOnConfig>('/api/integrations/playon/config', token);
     setConfig(saved);
     setPlayOnUrl(saved.baseUrl);
     if (!saved.configured) {
       setPlayOnStatus(null);
+      setPlayOnMonitoring(null);
+      setPlayOnMonitoringError('');
       setDirectory(null);
       return;
     }
     const status = await apiFetch<PlayOnStatus>('/api/integrations/playon/status', token);
     setPlayOnStatus(status);
+    await loadPlayOnMonitoring();
     if (status.roots.length > 0) {
       const currentRoot = status.roots[0].path;
       setSelectedRoot(currentRoot);
       await loadPlayOnDirectory(currentRoot);
     }
-  }, [token, loadPlayOnDirectory]);
+  }, [token, loadPlayOnDirectory, loadPlayOnMonitoring]);
 
   const loadStreamBridgeUsage = useCallback(async () => {
     const [integration, report] = await Promise.all([
@@ -127,6 +130,12 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
       cancelled = true;
     };
   }, [loadPlayOnConfig, loadStreamBridgeUsage]);
+
+  useEffect(() => {
+    if (!config?.configured) return;
+    const timer = window.setInterval(() => void loadPlayOnMonitoring(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [config?.configured, loadPlayOnMonitoring]);
 
   async function savePlayOnConfig(event: React.FormEvent) {
     event.preventDefault();
@@ -159,6 +168,8 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
       setPlayOnUrl('');
       setPlayOnKey('');
       setPlayOnStatus(null);
+      setPlayOnMonitoring(null);
+      setPlayOnMonitoringError('');
       setDirectory(null);
       setMessage('Connexion PlayOn supprimée.');
     } catch (cause) {
@@ -337,7 +348,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Bibliothèque PlayOn</h2>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Les fichiers et dossiers sont limités aux imports et répertoires médias enregistrés dans PlayOn. Les commandes Windows et les autres dossiers ne sont jamais accessibles par ce pont.
+          La clé donne accès à la bibliothèque autorisée et, en lecture seule, aux utilisateurs connectés, lectures en cours et métriques du serveur PlayOn. Les commandes Windows et les autres dossiers ne sont jamais accessibles par ce pont.
         </p>
         <form onSubmit={savePlayOnConfig} className="grid gap-3 md:grid-cols-[1fr_1fr_auto]">
           <label className="text-xs text-slate-600 dark:text-slate-300">
@@ -384,6 +395,107 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
             <RefreshCw className="h-3.5 w-3.5" /> Actualiser
           </button>
         </div>
+
+        {playOnStatus?.online && (
+          <div className="space-y-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">Surveillance PlayOn</h3>
+              {playOnMonitoring && (
+                <span className="text-[11px] text-slate-500">
+                  Vérification des mises à jour : {new Date(playOnMonitoring.updateCheckedAt).toLocaleTimeString('fr-CA')}
+                </span>
+              )}
+            </div>
+            {playOnMonitoringError ? (
+              <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                Surveillance indisponible : {playOnMonitoringError}. Vérifiez que PlayOn est à jour et que la clé SysNest est valide.
+              </p>
+            ) : playOnMonitoring ? (
+              <>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                  {[
+                    ['Dernier redémarrage', new Date(playOnMonitoring.startedAtIso).toLocaleString('fr-CA'), `En ligne depuis ${Math.floor(playOnMonitoring.uptimeSeconds / 3600)} h`],
+                    ['Téléchargement', `${formatBytes(playOnMonitoring.downloadBytesPerSec)}/s`, `Total : ${formatBytes(playOnMonitoring.totalDownloadBytes)}`],
+                    ['Téléversement', `${formatBytes(playOnMonitoring.uploadBytesPerSec)}/s`, `Total : ${formatBytes(playOnMonitoring.totalUploadBytes)}`],
+                    ['Mises à jour', playOnMonitoring.updateSource === 'github'
+                      ? playOnMonitoring.hasUpdate ? `Disponible · v${playOnMonitoring.latestVersion}` : `À jour · v${playOnMonitoring.currentVersion}`
+                      : `v${playOnMonitoring.currentVersion} · vérification en ligne indisponible`,
+                    playOnMonitoring.updateSource === 'github' && playOnMonitoring.hasUpdate ? 'Une nouvelle version est disponible.' : `PlayOn ${playOnMonitoring.serverName}`],
+                    ['Flux actifs', String(playOnMonitoring.activeStreams), `${playOnMonitoring.connectedUsers.length} utilisateur(s) connecté(s)`],
+                  ].map(([label, value, detail]) => (
+                    <div key={label} className="min-w-0 rounded-lg bg-slate-50 p-3 dark:bg-slate-950">
+                      <p className="text-[11px] text-slate-500">{label}</p>
+                      <p className="mt-1 break-words text-xs font-semibold text-slate-800 dark:text-slate-200">{value}</p>
+                      <p className="mt-1 break-words text-[11px] text-slate-500">{detail}</p>
+                    </div>
+                  ))}
+                </div>
+                {playOnMonitoring.updateSource === 'github' && playOnMonitoring.hasUpdate && (
+                  <a href={playOnMonitoring.releaseUrl} target="_blank" rel="noreferrer" className="inline-block text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">
+                    Voir la mise à jour PlayOn
+                  </a>
+                )}
+
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                    <p className="mb-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300">Utilisateurs connectés et lecture</p>
+                    {playOnMonitoring.connectedUsers.length > 0 ? (
+                      <div className="space-y-2">
+                        {playOnMonitoring.connectedUsers.map((user, index) => (
+                          <div key={`${user.displayName}-${user.deviceName}-${user.lastSeenAt}-${index}`} className="rounded-md bg-slate-50 px-3 py-2 dark:bg-slate-950">
+                            <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                              {user.displayName} <span className="font-normal text-slate-500">· {user.deviceName} ({user.deviceType})</span>
+                            </p>
+                            <p className="mt-1 text-[11px] text-slate-500">
+                              {user.isPlaying ? `En lecture : ${user.currentMediaTitle || 'média inconnu'}` : 'Connecté · aucune lecture en cours'}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">Aucun utilisateur connecté.</p>
+                    )}
+                  </div>
+
+                  <div className="space-y-3 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Mémoire et disques</p>
+                    {playOnMonitoring.ram ? (
+                      <div>
+                        <div className="flex justify-between gap-2 text-xs">
+                          <span className="text-slate-700 dark:text-slate-300">RAM utilisée</span>
+                          <span className="text-slate-500">{formatBytes(playOnMonitoring.ram.usedBytes)} / {formatBytes(playOnMonitoring.ram.totalBytes)} · {playOnMonitoring.ram.usedPercent.toFixed(1)} %</span>
+                        </div>
+                        <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div className="h-full rounded-full bg-sky-600" style={{ width: `${Math.min(100, Math.max(0, playOnMonitoring.ram.usedPercent))}%` }} />
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500">Libre : {formatBytes(playOnMonitoring.ram.freeBytes)}</p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">Données RAM indisponibles.</p>
+                    )}
+                    {playOnMonitoring.storageDisks?.length ? (
+                      playOnMonitoring.storageDisks.map((disk) => (
+                        <div key={disk.id}>
+                          <div className="flex justify-between gap-2 text-xs">
+                            <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{disk.mountLabel}</span>
+                            <span className="shrink-0 text-slate-500">{formatBytes(disk.usedBytes)} / {formatBytes(disk.totalBytes)} · libre {formatBytes(disk.freeBytes)}</span>
+                          </div>
+                          <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                            <div className="h-full rounded-full bg-emerald-600" style={{ width: `${Math.min(100, Math.max(0, disk.usedPercent))}%` }} />
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-xs text-slate-500">Aucun disque détecté.</p>
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-slate-500">Chargement des métriques PlayOn…</p>
+            )}
+          </div>
+        )}
 
         {playOnStatus?.roots.length ? (
           <div className="space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">

@@ -104,6 +104,112 @@ interface PlayOnIntegrationConfig {
   token: string;
 }
 
+interface PlayOnMonitoringPayload {
+  serverName: string;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  updateCheckedAt: string;
+  updateSource: 'github' | 'local';
+  releaseUrl: string;
+  startedAt: number;
+  startedAtIso: string;
+  uptimeSeconds: number;
+  downloadBytesPerSec: number;
+  uploadBytesPerSec: number;
+  totalDownloadBytes: number;
+  totalUploadBytes: number;
+  connectedUsers: Array<{
+    displayName: string;
+    deviceName: string;
+    deviceType: string;
+    lastSeenAt: number;
+    isPlaying: boolean;
+    currentMediaTitle?: string;
+  }>;
+  activeStreams: number;
+  ram?: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  };
+  storageDisks?: Array<{
+    id: string;
+    mountLabel: string;
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  }>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isPlayOnMonitoringPayload(value: unknown): value is PlayOnMonitoringPayload {
+  if (
+    !isRecord(value) ||
+    typeof value.serverName !== 'string' ||
+    typeof value.currentVersion !== 'string' ||
+    typeof value.latestVersion !== 'string' ||
+    typeof value.hasUpdate !== 'boolean' ||
+    typeof value.updateCheckedAt !== 'string' ||
+    (value.updateSource !== 'github' && value.updateSource !== 'local') ||
+    typeof value.releaseUrl !== 'string' ||
+    typeof value.startedAtIso !== 'string' ||
+    !isFiniteNumber(value.startedAt) ||
+    !isFiniteNumber(value.uptimeSeconds) ||
+    !isFiniteNumber(value.downloadBytesPerSec) ||
+    !isFiniteNumber(value.uploadBytesPerSec) ||
+    !isFiniteNumber(value.totalDownloadBytes) ||
+    !isFiniteNumber(value.totalUploadBytes) ||
+    !isFiniteNumber(value.activeStreams) ||
+    !Array.isArray(value.connectedUsers) ||
+    !value.connectedUsers.every(
+      (user) =>
+        isRecord(user) &&
+        typeof user.displayName === 'string' &&
+        typeof user.deviceName === 'string' &&
+        typeof user.deviceType === 'string' &&
+        isFiniteNumber(user.lastSeenAt) &&
+        typeof user.isPlaying === 'boolean' &&
+        (user.currentMediaTitle === undefined || typeof user.currentMediaTitle === 'string')
+    )
+  ) {
+    return false;
+  }
+  if (
+    value.ram !== undefined &&
+    (!isRecord(value.ram) ||
+      !isFiniteNumber(value.ram.totalBytes) ||
+      !isFiniteNumber(value.ram.usedBytes) ||
+      !isFiniteNumber(value.ram.freeBytes) ||
+      !isFiniteNumber(value.ram.usedPercent))
+  ) {
+    return false;
+  }
+  return (
+    value.storageDisks === undefined ||
+    (Array.isArray(value.storageDisks) &&
+      value.storageDisks.every(
+        (disk) =>
+          isRecord(disk) &&
+          typeof disk.id === 'string' &&
+          typeof disk.mountLabel === 'string' &&
+          isFiniteNumber(disk.totalBytes) &&
+          isFiniteNumber(disk.usedBytes) &&
+          isFiniteNumber(disk.freeBytes) &&
+          isFiniteNumber(disk.usedPercent)
+      ))
+  );
+}
+
 function readPlayOnIntegrationConfig(): PlayOnIntegrationConfig | null {
   if (!fs.existsSync(PLAYON_INTEGRATION_PATH)) return null;
   const parsed = JSON.parse(fs.readFileSync(PLAYON_INTEGRATION_PATH, 'utf8')) as Partial<PlayOnIntegrationConfig>;
@@ -2519,6 +2625,34 @@ app.get('/api/integrations/playon/status', requireAuth, requireAdmin, async (_re
     });
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? `Connexion PlayOn impossible : ${error.message}` : 'Connexion PlayOn impossible.' });
+  }
+});
+
+app.get('/api/integrations/playon/monitoring', requireAuth, requireAdmin, async (_req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  try {
+    const response = await fetchPlayOn(config, '/api/integrations/sysnest/monitoring');
+    if (!response.ok) {
+      res.status(502).json({ error: `PlayOn répond avec HTTP ${response.status} pour la surveillance.` });
+      return;
+    }
+    const payload: unknown = await response.json();
+    if (!isPlayOnMonitoringPayload(payload)) {
+      res.status(502).json({ error: 'PlayOn a retourné des données de surveillance invalides.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(payload);
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error
+        ? `Surveillance PlayOn impossible : ${error.message}`
+        : 'Surveillance PlayOn impossible.',
+    });
   }
 });
 

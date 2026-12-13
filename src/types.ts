@@ -72,6 +72,60 @@ export interface IntegrationsStatus {
   localSubnets: Array<{ name: string; address: string; cidr: string }>;
 }
 
+export interface PlayOnMonitoring {
+  serverName: string;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  updateCheckedAt: string;
+  updateSource: 'github' | 'local';
+  releaseUrl: string;
+  startedAt: number;
+  startedAtIso: string;
+  uptimeSeconds: number;
+  downloadBytesPerSec: number;
+  uploadBytesPerSec: number;
+  totalDownloadBytes: number;
+  totalUploadBytes: number;
+  connectedUsers: Array<{
+    displayName: string;
+    deviceName: string;
+    deviceType: string;
+    lastSeenAt: number;
+    isPlaying: boolean;
+    currentMediaTitle?: string;
+  }>;
+  activeStreams: number;
+  ram?: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  };
+  storageDisks?: Array<{
+    id: string;
+    mountLabel: string;
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  }>;
+}
+
+export interface StreamBridgeUsage {
+  trackCount: number;
+  playlistCount: number;
+  providerCount: number;
+  isPlaying: boolean;
+  uptimeSec: number;
+  reportedAt: string;
+}
+
+export interface StreamBridgeIntegrationStatus {
+  configured: boolean;
+  hasReport: boolean;
+}
+
 export interface HomeAssistantMediaPlayer {
   entityId: string;
   name: string;

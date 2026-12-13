@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
+  House,
   Cpu,
   Camera,
   Film,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { AnalyticsView } from './components/AnalyticsView';
+import { HomeDashboardView } from './components/HomeDashboardView';
 import { DomoticsView } from './components/DomoticsView';
 import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
@@ -49,6 +51,7 @@ import type {
 } from './types';
 
 type TabId =
+  | 'home'
   | 'analytics'
   | 'domotics'
   | 'cameras'
@@ -59,6 +62,7 @@ type TabId =
   | 'users';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'home', label: 'Accueil', shortLabel: 'Accueil', icon: House },
   { id: 'analytics', label: 'Analytique', shortLabel: 'Analyse', icon: LayoutDashboard },
   { id: 'domotics', label: 'Domotique & Wi-Fi', shortLabel: 'Maison', icon: Cpu },
   { id: 'cameras', label: 'Caméras IP', shortLabel: 'Caméras', icon: Camera },
@@ -74,7 +78,7 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [skipAutoResume, setSkipAutoResume] = useState(false);
   const [platform, setPlatform] = useState<ClientPlatform>(() => detectBrowserPlatform());
-  const [activeTab, setActiveTab] = useState<TabId>('analytics');
+  const [activeTab, setActiveTab] = useState<TabId>('home');
   const [darkMode, setDarkMode] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -173,7 +177,7 @@ export default function App() {
   }, [token, loadAll]);
 
   useEffect(() => {
-    if (!token || activeTab !== 'analytics') return;
+    if (!token || (activeTab !== 'analytics' && activeTab !== 'home')) return;
     const timer = window.setInterval(() => {
       loadOverview(token).catch(() => {});
     }, 5000);
@@ -584,6 +588,21 @@ export default function App() {
 
         {/* Active Module Viewport */}
         <main className="flex-1 px-4 sm:px-8 py-6 sm:py-8 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'home' && (
+            <HomeDashboardView
+              key={user.id}
+              token={token}
+              userId={user.id}
+              isAdmin={user.role === 'admin'}
+              analytics={analytics}
+              devices={devices}
+              integrations={integrations}
+              logs={logs}
+              containers={containers}
+              connectedClientCount={connectedClients.length}
+              onNavigate={setActiveTab}
+            />
+          )}
           {activeTab === 'analytics' && (
             <AnalyticsView
               token={token}
@@ -679,7 +698,7 @@ export default function App() {
         className="lg:hidden fixed bottom-0 inset-x-0 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 z-40"
       >
         {(
-          ['analytics', 'domotics', 'cameras', 'containers', 'cloud'] as TabId[]
+          ['home', 'domotics', 'cameras', 'containers', 'cloud'] as TabId[]
         ).map((tabId) => {
           const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;

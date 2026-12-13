@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:gigahub": "tsx --test server/gigaHub.test.ts",
+    "test:home-widgets": "tsx --test src/lib/homeDashboardLayout.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
