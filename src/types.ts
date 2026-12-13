@@ -63,6 +63,7 @@ export interface IntegrationsStatus {
   hasCameraDefaultPass: boolean;
   homeAssistantUrl: string;
   hasHomeAssistantToken: boolean;
+  hasAlexaAccount: boolean;
   gigaHubHost: string;
   gigaHubUsername: string;
   hasGigaHubPassword: boolean;
@@ -133,6 +134,25 @@ export interface HomeAssistantMediaPlayer {
   volumeLevel: number | null;
   canSetVolume: boolean;
 }
+
+export interface AlexaRemoteDevice {
+  serialNumber: string;
+  name: string;
+  model: string;
+  online: boolean;
+  controllable: boolean;
+}
+
+export interface AlexaRemoteStatus {
+  configured: boolean;
+  connected: boolean;
+  loginState: 'idle' | 'waiting' | 'connected' | 'error';
+  loginUrl: string | null;
+  error: string;
+  amazonPage: string;
+}
+
+export type AlexaRemoteCommand = 'volume' | 'play' | 'pause' | 'next' | 'previous';
 
 export interface WifiTrafficDevice {
   name: string;
@@ -209,25 +229,10 @@ export interface MediaPlayHistoryItem {
   playedAt: string;
 }
 
-export interface CloudFile {
-  id: number;
-  name: string;
-  relativePath: string;
-  folder: string;
-  isFolder: boolean;
-  mimeType: string;
-  sizeBytes: number;
-  ownerUsername: string;
-  sharedTailscale: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface TailscaleConfig {
   tailnetHostname: string;
   funnelEnabled: boolean;
   funnelPort: number;
-  exposeCloud: boolean;
   exposeStreaming: boolean;
   exposeMusic: boolean;
   exposeCameras: boolean;

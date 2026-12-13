@@ -5,7 +5,6 @@ import {
   Cpu,
   Camera,
   Film,
-  Cloud,
   Box,
   Globe,
   Users,
@@ -22,7 +21,6 @@ import { HomeDashboardView } from './components/HomeDashboardView';
 import { DomoticsView } from './components/DomoticsView';
 import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
-import { CloudView } from './components/CloudView';
 import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
@@ -30,16 +28,17 @@ import { apiFetch, detectBrowserPlatform } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
   ActivityLog,
+  AlexaRemoteCommand,
+  AlexaRemoteDevice,
+  AlexaRemoteStatus,
   AlexaRoutine,
   AuthUser,
   ClientPlatform,
-  CloudFile,
   ConnectedClient,
   ContainerMonitor,
   DashboardAnalytics,
   DeviceBrand,
   DeviceCategory,
-  HomeAssistantMediaPlayer,
   HomeDevice,
   IntegrationsStatus,
   MediaItem,
@@ -56,7 +55,6 @@ type TabId =
   | 'domotics'
   | 'cameras'
   | 'streaming'
-  | 'cloud'
   | 'containers'
   | 'tailscale'
   | 'users';
@@ -67,7 +65,6 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: Rea
   { id: 'domotics', label: 'Domotique & Wi-Fi', shortLabel: 'Maison', icon: Cpu },
   { id: 'cameras', label: 'Caméras IP', shortLabel: 'Caméras', icon: Camera },
   { id: 'streaming', label: 'Serveur Streaming', shortLabel: 'Vidéo', icon: Film },
-  { id: 'cloud', label: 'Cloud Personnel', shortLabel: 'Cloud', icon: Cloud },
   { id: 'containers', label: 'Container HTTPS', shortLabel: 'Container', icon: Box },
   { id: 'tailscale', label: 'Tailscale & Releases', shortLabel: 'Tailscale', icon: Globe },
   { id: 'users', label: 'Utilisateurs', shortLabel: 'Comptes', icon: Users },
@@ -90,8 +87,6 @@ export default function App() {
   const [routines, setRoutines] = useState<AlexaRoutine[]>([]);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [playback, setPlayback] = useState<PlaybackSyncState | null>(null);
-  const [cloudFiles, setCloudFiles] = useState<CloudFile[]>([]);
-  const [cloudFolder, setCloudFolder] = useState('/');
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
   const [containers, setContainers] = useState<ContainerMonitor[]>([]);
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
@@ -114,14 +109,6 @@ export default function App() {
     setConnectedClients(ov.connectedClients);
   }, []);
 
-  const loadCloud = useCallback(async (authToken: string, folder: string) => {
-    const list = await apiFetch<CloudFile[]>(
-      `/api/cloud?folder=${encodeURIComponent(folder)}`,
-      authToken
-    );
-    setCloudFiles(list);
-  }, []);
-
   const loadMedia = useCallback(async (authToken: string) => {
     const list = await apiFetch<MediaItem[]>('/api/media', authToken);
     setMediaItems(list);
@@ -133,10 +120,10 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(
-    async (authToken: string, targetFolder = '/') => {
+    async (authToken: string) => {
       setRefreshing(true);
       try {
-        const [ov, devs, rts, meds, pb, files, integ, conts, ts] = await Promise.all([
+        const [ov, devs, rts, meds, pb, integ, conts, ts] = await Promise.all([
           apiFetch<{
             analytics: DashboardAnalytics;
             logs: ActivityLog[];
@@ -146,7 +133,6 @@ export default function App() {
           apiFetch<AlexaRoutine[]>('/api/routines', authToken),
           apiFetch<MediaItem[]>('/api/media', authToken),
           apiFetch<PlaybackSyncState>('/api/playback', authToken),
-          apiFetch<CloudFile[]>(`/api/cloud?folder=${encodeURIComponent(targetFolder)}`, authToken),
           apiFetch<IntegrationsStatus>('/api/integrations', authToken),
           apiFetch<ContainerMonitor[]>('/api/containers', authToken),
           apiFetch<{ config: TailscaleConfig; connection: TailscaleConnectionInfo }>('/api/tailscale', authToken),
@@ -158,7 +144,6 @@ export default function App() {
         setRoutines(rts);
         setMediaItems(meds);
         setPlayback(pb);
-        setCloudFiles(files);
         setIntegrations(integ);
         setContainers(conts);
         const cfgUrl = `https://${ts.config.tailnetHostname}${ts.config.funnelPort === 443 ? '' : `:${ts.config.funnelPort}`}`;
@@ -172,7 +157,7 @@ export default function App() {
 
   useEffect(() => {
     if (token) {
-      loadAll(token, cloudFolder).catch(() => {});
+      loadAll(token).catch(() => {});
     }
   }, [token, loadAll]);
 
@@ -250,10 +235,6 @@ export default function App() {
           break;
         }
         case 'cloud:updated': {
-          const { folder } = evt.payload as { folder: string };
-          if (folder === cloudFolder) {
-            loadCloud(token, cloudFolder).catch(() => {});
-          }
           loadOverview(token).catch(() => {});
           break;
         }
@@ -302,7 +283,7 @@ export default function App() {
           break;
       }
     },
-    [token, cloudFolder, loadCloud, loadOverview]
+    [token, loadOverview]
   );
 
   const { wsStatus } = useRealtimeHub(token, platform, handleRealtimeEvent);
@@ -415,9 +396,45 @@ export default function App() {
     setIntegrations(integ);
   };
 
-  const handleLoadHomeAssistantPlayers = async (): Promise<HomeAssistantMediaPlayer[]> => {
+  const handleLoadAlexaDevices = async (): Promise<AlexaRemoteDevice[]> => {
     if (!token) throw new Error('Non authentifié');
-    return apiFetch<HomeAssistantMediaPlayer[]>('/api/integrations/home-assistant/players', token);
+    return apiFetch<AlexaRemoteDevice[]>('/api/integrations/alexa/devices', token);
+  };
+
+  const handleLoadAlexaStatus = async (): Promise<AlexaRemoteStatus> => {
+    if (!token) throw new Error('Non authentifié');
+    const status = await apiFetch<AlexaRemoteStatus>('/api/integrations/alexa/status', token);
+    if (status.configured !== integrations?.hasAlexaAccount) {
+      setIntegrations(await apiFetch<IntegrationsStatus>('/api/integrations', token));
+    }
+    return status;
+  };
+
+  const handleStartAlexaLogin = async (amazonPage: string) => {
+    if (!token) throw new Error('Non authentifié');
+    return apiFetch<{ loginUrl: string }>('/api/integrations/alexa/login', token, {
+      method: 'POST',
+      body: JSON.stringify({ amazonPage }),
+    });
+  };
+
+  const handleAlexaCommand = async (
+    serialNumber: string,
+    command: AlexaRemoteCommand,
+    value?: number
+  ) => {
+    if (!token) throw new Error('Non authentifié');
+    await apiFetch(`/api/integrations/alexa/devices/${encodeURIComponent(serialNumber)}/command`, token, {
+      method: 'POST',
+      body: JSON.stringify({ command, value }),
+    });
+  };
+
+  const handleDisconnectAlexa = async () => {
+    if (!token) throw new Error('Non authentifié');
+    await apiFetch('/api/integrations/alexa/config', token, { method: 'DELETE' });
+    const updated = await apiFetch<IntegrationsStatus>('/api/integrations', token);
+    setIntegrations(updated);
   };
 
   const handleLoadGigaHubWifiTraffic = useCallback(async (): Promise<WifiTrafficSummary> => {
@@ -444,13 +461,6 @@ export default function App() {
     },
     [token]
   );
-
-  const handleFolderChange = async (folder: string) => {
-    setCloudFolder(folder);
-    if (token) {
-      await loadCloud(token, folder);
-    }
-  };
 
   if (!token || !user) {
     return (
@@ -577,7 +587,7 @@ export default function App() {
             <button
               type="button"
               disabled={refreshing}
-              onClick={() => loadAll(token, cloudFolder)}
+              onClick={() => loadAll(token)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
@@ -625,9 +635,12 @@ export default function App() {
               onScanNetwork={handleScanNetwork}
               onSyncTapo={handleSyncTapo}
               onSaveIntegrations={handleSaveIntegrations}
-              onLoadHomeAssistantPlayers={handleLoadHomeAssistantPlayers}
+              onLoadAlexaDevices={handleLoadAlexaDevices}
+              onLoadAlexaStatus={handleLoadAlexaStatus}
+              onStartAlexaLogin={handleStartAlexaLogin}
+              onAlexaCommand={handleAlexaCommand}
+              onDisconnectAlexa={handleDisconnectAlexa}
               onLoadGigaHubWifiTraffic={handleLoadGigaHubWifiTraffic}
-              onSetHomeAssistantVolume={handleSetHomeAssistantVolume}
             />
           )}
           {activeTab === 'cameras' && (
@@ -647,19 +660,11 @@ export default function App() {
           {activeTab === 'streaming' && (
             <StreamingView
               token={token}
+              isAdmin={user.role === 'admin'}
               mediaItems={mediaItems}
               playback={playback}
               onSyncPlayback={handleSyncPlayback}
               onMediaRefresh={() => loadMedia(token)}
-            />
-          )}
-          {activeTab === 'cloud' && (
-            <CloudView
-              token={token}
-              files={cloudFiles}
-              currentFolder={cloudFolder}
-              onChangeFolder={handleFolderChange}
-              onRefresh={(f) => loadCloud(token, f ?? cloudFolder)}
             />
           )}
           {activeTab === 'containers' && (

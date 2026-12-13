@@ -23,6 +23,8 @@
     "better-sqlite3": "^13.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "alexa-cookie2": "^5.0.7",
+    "alexa-remote2": "^8.2.1",
     "ffmpeg-static": "^5.3.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

@@ -32,7 +32,7 @@ import type {
   ActivityLog,
   ContainerMonitor,
   DashboardAnalytics,
-  HomeAssistantMediaPlayer,
+  AlexaRemoteDevice,
   HomeDevice,
   IntegrationsStatus,
   PlayOnMonitoring,
@@ -41,7 +41,7 @@ import type {
   WifiTrafficSummary,
 } from '../types';
 
-type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'cloud' | 'containers' | 'tailscale' | 'users';
+type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users';
 
 interface HomeDashboardViewProps {
   token: string;
@@ -405,8 +405,8 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     usage: StreamBridgeUsage | null;
   } | null>(null);
   const [streamBridgeError, setStreamBridgeError] = useState('');
-  const [players, setPlayers] = useState<HomeAssistantMediaPlayer[]>([]);
-  const [playersError, setPlayersError] = useState('');
+  const [alexaDevices, setAlexaDevices] = useState<AlexaRemoteDevice[]>([]);
+  const [alexaError, setAlexaError] = useState('');
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
   const [cameraTick, setCameraTick] = useState(Date.now());
@@ -463,26 +463,26 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     return () => window.clearInterval(timer);
   }, [isAdmin, widgets, loadStreamBridge]);
 
-  const loadPlayers = useCallback(async () => {
-    if (!integrations?.hasHomeAssistantToken) {
-      setPlayers([]);
-      setPlayersError('');
+  const loadAlexaDevices = useCallback(async () => {
+    if (!integrations?.hasAlexaAccount) {
+      setAlexaDevices([]);
+      setAlexaError('');
       return;
     }
     try {
-      setPlayers(await apiFetch<HomeAssistantMediaPlayer[]>('/api/integrations/home-assistant/players', token));
-      setPlayersError('');
+      setAlexaDevices(await apiFetch<AlexaRemoteDevice[]>('/api/integrations/alexa/devices', token));
+      setAlexaError('');
     } catch (cause) {
-      setPlayersError(cause instanceof Error ? cause.message : 'Appareils Alexa indisponibles.');
+      setAlexaError(cause instanceof Error ? cause.message : 'Appareils Alexa indisponibles.');
     }
-  }, [integrations?.hasHomeAssistantToken, token]);
+  }, [integrations?.hasAlexaAccount, token]);
 
   useEffect(() => {
     if (!widgets.includes('alexa')) return;
-    void loadPlayers();
-    const timer = window.setInterval(() => void loadPlayers(), 30_000);
+    void loadAlexaDevices();
+    const timer = window.setInterval(() => void loadAlexaDevices(), 30_000);
     return () => window.clearInterval(timer);
-  }, [widgets, loadPlayers]);
+  }, [widgets, loadAlexaDevices]);
 
   const loadWifiTraffic = useCallback(async () => {
     if (!integrations?.hasGigaHubPassword) {
@@ -658,18 +658,18 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
               case 'alexa':
                 content = (
                   <div className="space-y-3">
-                    {!integrations?.hasHomeAssistantToken ? (
-                      <p className="text-xs text-slate-500">Configurez Home Assistant pour voir vos lecteurs Alexa.</p>
-                    ) : playersError ? <WidgetError message={playersError} /> : players.length ? (
-                      players.slice(0, 5).map((player) => (
-                        <div key={player.entityId} className="flex items-center justify-between gap-3 text-xs">
-                          <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{player.name}</span>
-                          <span className={player.state === 'playing' ? 'shrink-0 text-emerald-700 dark:text-emerald-400' : 'shrink-0 text-slate-500'}>
-                            {player.state === 'playing' ? 'En lecture' : player.state}
+                    {!integrations?.hasAlexaAccount ? (
+                      <p className="text-xs text-slate-500">Connectez Amazon Alexa depuis Domotique pour voir vos appareils Echo.</p>
+                    ) : alexaError ? <WidgetError message={alexaError} /> : alexaDevices.length ? (
+                      alexaDevices.slice(0, 5).map((device) => (
+                        <div key={device.serialNumber} className="flex items-center justify-between gap-3 text-xs">
+                          <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}</span>
+                          <span className={device.online ? 'shrink-0 text-emerald-700 dark:text-emerald-400' : 'shrink-0 text-slate-500'}>
+                            {device.online ? 'En ligne' : 'Hors ligne'}
                           </span>
                         </div>
                       ))
-                    ) : <p className="text-xs text-slate-500">Aucun lecteur média exposé par Home Assistant.</p>}
+                    ) : <p className="text-xs text-slate-500">Aucun appareil Echo disponible.</p>}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer Alexa →</button>
                   </div>
                 );

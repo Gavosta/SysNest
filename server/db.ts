@@ -78,6 +78,13 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS alexa_remote_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    amazon_page TEXT NOT NULL DEFAULT 'amazon.ca',
+    registration_data_encrypted TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS gigahub_config (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     host TEXT NOT NULL DEFAULT '192.168.2.1',

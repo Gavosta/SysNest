@@ -17,11 +17,13 @@ import {
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import type {
+  AlexaRemoteCommand,
+  AlexaRemoteDevice,
+  AlexaRemoteStatus,
   AlexaRoutine,
   DeviceBrand,
   DeviceCategory,
   DeviceSource,
-  HomeAssistantMediaPlayer,
   HomeDevice,
   IntegrationsStatus,
   NetworkScanSummary,
@@ -58,17 +60,17 @@ interface DomoticsViewProps {
     tapoPassword?: string;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
-    homeAssistantUrl?: string;
-    homeAssistantToken?: string;
-    clearHomeAssistant?: boolean;
     gigaHubHost?: string;
     gigaHubUsername?: string;
     gigaHubPassword?: string;
     clearGigaHub?: boolean;
   }) => Promise<void>;
-  onLoadHomeAssistantPlayers: () => Promise<HomeAssistantMediaPlayer[]>;
+  onLoadAlexaDevices: () => Promise<AlexaRemoteDevice[]>;
+  onLoadAlexaStatus: () => Promise<AlexaRemoteStatus>;
+  onStartAlexaLogin: (amazonPage: string) => Promise<{ loginUrl: string }>;
+  onAlexaCommand: (serialNumber: string, command: AlexaRemoteCommand, value?: number) => Promise<void>;
+  onDisconnectAlexa: () => Promise<void>;
   onLoadGigaHubWifiTraffic: () => Promise<WifiTrafficSummary>;
-  onSetHomeAssistantVolume: (entityId: string, volumeLevel: number) => Promise<void>;
 }
 
 type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
@@ -104,16 +106,18 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onScanNetwork,
   onSyncTapo,
   onSaveIntegrations,
-  onLoadHomeAssistantPlayers,
+  onLoadAlexaDevices,
+  onLoadAlexaStatus,
+  onStartAlexaLogin,
+  onAlexaCommand,
+  onDisconnectAlexa,
   onLoadGigaHubWifiTraffic,
-  onSetHomeAssistantVolume,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<number[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showTapoModal, setShowTapoModal] = useState(false);
-  const [showHomeAssistantModal, setShowHomeAssistantModal] = useState(false);
   const [editingDeviceId, setEditingDeviceId] = useState<number | null>(null);
   const [editingDeviceName, setEditingDeviceName] = useState('');
   const [renameError, setRenameError] = useState('');
@@ -127,11 +131,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [camDefUser, setCamDefUser] = useState(integrations?.cameraDefaultUser || '');
   const [camDefPass, setCamDefPass] = useState('');
   const [syncingTapo, setSyncingTapo] = useState(false);
-  const [homeAssistantUrl, setHomeAssistantUrl] = useState(integrations?.homeAssistantUrl || '');
-  const [homeAssistantToken, setHomeAssistantToken] = useState('');
-  const [homeAssistantPlayers, setHomeAssistantPlayers] = useState<HomeAssistantMediaPlayer[]>([]);
-  const [loadingHomeAssistantPlayers, setLoadingHomeAssistantPlayers] = useState(false);
-  const [homeAssistantError, setHomeAssistantError] = useState('');
+  const [alexaAmazonPage, setAlexaAmazonPage] = useState('amazon.ca');
+  const [alexaRemoteStatus, setAlexaRemoteStatus] = useState<AlexaRemoteStatus | null>(null);
+  const [alexaRemoteDevices, setAlexaRemoteDevices] = useState<AlexaRemoteDevice[]>([]);
+  const [alexaCommandError, setAlexaCommandError] = useState('');
+  const [alexaLoading, setAlexaLoading] = useState(false);
+  const [alexaVolumeValues, setAlexaVolumeValues] = useState<Record<string, number>>({});
+  const [alexaLoginUrl, setAlexaLoginUrl] = useState('');
   const [gigaHubHost, setGigaHubHost] = useState(integrations?.gigaHubHost || '192.168.2.1');
   const [gigaHubUsername, setGigaHubUsername] = useState(integrations?.gigaHubUsername || 'admin');
   const [gigaHubPassword, setGigaHubPassword] = useState('');
@@ -184,6 +190,63 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       if (timer) clearTimeout(timer);
     };
   }, [integrations?.hasGigaHubPassword, onLoadGigaHubWifiTraffic]);
+
+  const refreshAlexa = async () => {
+    setAlexaLoading(true);
+    setAlexaCommandError('');
+    try {
+      const status = await onLoadAlexaStatus();
+      setAlexaRemoteStatus(status);
+      setAlexaAmazonPage(status.amazonPage);
+      setAlexaLoginUrl(status.loginUrl || '');
+      if (status.configured) {
+        setAlexaRemoteDevices(await onLoadAlexaDevices());
+      } else {
+        setAlexaRemoteDevices([]);
+      }
+      if (status.error) setAlexaCommandError(status.error);
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'Impossible de charger les appareils Alexa.');
+    } finally {
+      setAlexaLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (filter !== 'all' && filter !== 'alexa') return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      if (!active) return;
+      let delay = 30_000;
+      try {
+        const status = await onLoadAlexaStatus();
+        if (!active) return;
+        setAlexaRemoteStatus(status);
+        setAlexaAmazonPage(status.amazonPage);
+        setAlexaLoginUrl(status.loginUrl || '');
+        if (status.loginState === 'waiting') delay = 2500;
+        if (status.configured) {
+          const remoteDevices = await onLoadAlexaDevices();
+          if (!active) return;
+          setAlexaRemoteDevices(remoteDevices);
+        } else {
+          setAlexaRemoteDevices([]);
+        }
+        if (status.error) setAlexaCommandError(status.error);
+      } catch (error) {
+        if (active) setAlexaCommandError(error instanceof Error ? error.message : 'État Alexa indisponible.');
+      }
+      if (active) {
+        timer = setTimeout(() => void poll(), delay);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [filter, onLoadAlexaDevices, onLoadAlexaStatus, alexaRemoteStatus?.loginState]);
 
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) =>
@@ -286,15 +349,53 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     }
   }
 
-  async function handleRefreshHomeAssistantPlayers() {
-    setLoadingHomeAssistantPlayers(true);
-    setHomeAssistantError('');
+  async function handleAlexaLogin() {
+    setAlexaLoading(true);
+    setAlexaCommandError('');
     try {
-      setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
-    } catch (err) {
-      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de charger les lecteurs Home Assistant.');
+      const { loginUrl } = await onStartAlexaLogin(alexaAmazonPage);
+      setAlexaLoginUrl(loginUrl);
+      setAlexaRemoteStatus({
+        configured: false,
+        connected: false,
+        loginState: 'waiting',
+        loginUrl,
+        error: '',
+        amazonPage: alexaAmazonPage,
+      });
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'Impossible de démarrer la connexion Amazon.');
     } finally {
-      setLoadingHomeAssistantPlayers(false);
+      setAlexaLoading(false);
+    }
+  }
+
+  async function handleAlexaRemoteCommand(
+    serialNumber: string,
+    command: AlexaRemoteCommand,
+    value?: number
+  ) {
+    setAlexaCommandError('');
+    try {
+      await onAlexaCommand(serialNumber, command, value);
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'La commande Alexa a échoué.');
+    }
+  }
+
+  async function handleAlexaDisconnect() {
+    if (!window.confirm('Déconnecter le compte Amazon Alexa de SysNest?')) return;
+    setAlexaLoading(true);
+    setAlexaCommandError('');
+    try {
+      await onDisconnectAlexa();
+      setAlexaRemoteStatus(null);
+      setAlexaRemoteDevices([]);
+      setAlexaLoginUrl('');
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'Impossible de déconnecter Alexa.');
+    } finally {
+      setAlexaLoading(false);
     }
   }
 
@@ -341,58 +442,6 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de déconnecter le Bell Giga Hub.');
     } finally {
       setSavingGigaHub(false);
-    }
-  }
-
-  async function handleSetHomeAssistantPlayerVolume(entityId: string, volumeLevel: number) {
-    setHomeAssistantError('');
-    try {
-      await onSetHomeAssistantVolume(entityId, volumeLevel);
-    } catch (err) {
-      const commandError = err instanceof Error ? err.message : 'Commande volume refusée.';
-      try {
-        setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
-        setHomeAssistantError(commandError);
-      } catch (refreshErr) {
-        const refreshError = refreshErr instanceof Error ? refreshErr.message : 'État Home Assistant indisponible.';
-        setHomeAssistantError(`${commandError} ${refreshError}`);
-      }
-    }
-  }
-
-  async function handleHomeAssistantSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setLoadingHomeAssistantPlayers(true);
-    setHomeAssistantError('');
-    setHomeAssistantError('');
-    try {
-      await onSaveIntegrations({
-        homeAssistantUrl: homeAssistantUrl.trim(),
-        homeAssistantToken,
-      });
-      setHomeAssistantToken('');
-      setShowHomeAssistantModal(false);
-      setHomeAssistantPlayers(await onLoadHomeAssistantPlayers());
-    } catch (err) {
-      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de configurer Home Assistant.');
-    } finally {
-      setLoadingHomeAssistantPlayers(false);
-    }
-  }
-
-  async function handleDisconnectHomeAssistant() {
-    setLoadingHomeAssistantPlayers(true);
-    setHomeAssistantError('');
-    try {
-      await onSaveIntegrations({ homeAssistantUrl: '', clearHomeAssistant: true });
-      setHomeAssistantUrl('');
-      setHomeAssistantToken('');
-      setHomeAssistantPlayers([]);
-      setShowHomeAssistantModal(false);
-    } catch (err) {
-      setHomeAssistantError(err instanceof Error ? err.message : 'Impossible de déconnecter Home Assistant.');
-    } finally {
-      setLoadingHomeAssistantPlayers(false);
     }
   }
 
@@ -732,56 +781,112 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Lecteurs Alexa via Home Assistant
+                  Connexion directe Amazon Alexa
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {integrations?.homeAssistantUrl || 'Home Assistant non configuré'}
+                  {alexaRemoteStatus?.connected
+                    ? `${alexaRemoteDevices.length} Echo(s) connecté(s)`
+                    : alexaRemoteStatus?.loginState === 'waiting'
+                      ? 'En attente de la connexion Amazon…'
+                      : 'Intégration communautaire non officielle'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setHomeAssistantUrl(integrations?.homeAssistantUrl || '');
-                    setHomeAssistantError('');
-                    setShowHomeAssistantModal(true);
-                  }}
+                  onClick={() => void refreshAlexa()}
+                  disabled={alexaLoading}
                   className="px-2.5 py-1.5 text-xs font-medium border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer"
                 >
-                  Configurer
+                  Actualiser
                 </button>
                 <button
                   type="button"
-                  disabled={!integrations?.hasHomeAssistantToken || loadingHomeAssistantPlayers}
-                  onClick={handleRefreshHomeAssistantPlayers}
+                  disabled={alexaLoading}
+                  onClick={() => void handleAlexaLogin()}
                   className="px-2.5 py-1.5 text-xs font-medium bg-sky-700 text-white rounded-md disabled:opacity-50 cursor-pointer"
                 >
-                  {loadingHomeAssistantPlayers ? 'Chargement…' : 'Actualiser'}
+                  {alexaLoading ? 'Connexion…' : 'Connecter'}
                 </button>
+                {alexaRemoteStatus?.configured && (
+                  <button
+                    type="button"
+                    disabled={alexaLoading}
+                    onClick={() => void handleAlexaDisconnect()}
+                    className="px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 rounded-md disabled:opacity-50 cursor-pointer"
+                  >
+                    Déconnecter
+                  </button>
+                )}
               </div>
             </div>
 
-            {homeAssistantError && (
-              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{homeAssistantError}</p>
+            <label className="block text-xs text-slate-600 dark:text-slate-300">
+              Région Amazon
+              <select
+                value={alexaAmazonPage}
+                onChange={(event) => setAlexaAmazonPage(event.target.value)}
+                className="mt-1 block w-full rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-sm"
+              >
+                <option value="amazon.ca">Canada</option>
+                <option value="amazon.com">États-Unis</option>
+                <option value="amazon.co.uk">Royaume-Uni</option>
+                <option value="amazon.de">Allemagne</option>
+                <option value="amazon.fr">France</option>
+              </select>
+            </label>
+
+            <p className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-3 text-xs leading-relaxed text-amber-900 dark:text-amber-200">
+              Intégration communautaire non officielle : Amazon peut modifier son service et demander une vérification/MFA. Le mot de passe Amazon n’est pas enregistré dans SysNest. Le lien de connexion ouvre un proxy local et ne fonctionne que depuis le même ordinateur que le serveur.
+            </p>
+
+            {alexaLoginUrl && alexaRemoteStatus?.loginState === 'waiting' && (
+              <a
+                href={alexaLoginUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex rounded-md bg-sky-700 px-3 py-2 text-xs font-medium text-white hover:bg-sky-800"
+              >
+                Ouvrir la connexion Amazon
+              </a>
+            )}
+
+            {alexaCommandError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{alexaCommandError}</p>
             )}
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {homeAssistantPlayers.length === 0 ? (
+              {alexaRemoteDevices.length === 0 ? (
                 <div className="py-5 text-xs text-slate-500 dark:text-slate-400">
-                  {integrations?.hasHomeAssistantToken
-                    ? 'Aucun lecteur media_player trouvé. Vérifiez que Home Assistant expose vos Echo via une intégration compatible.'
-                    : 'Configurez l’URL et un jeton longue durée Home Assistant pour charger vos Echo.'}
+                  {alexaLoading
+                    ? 'Chargement des appareils…'
+                    : alexaRemoteStatus?.configured
+                      ? 'Aucun Echo trouvé dans ce compte Amazon.'
+                      : 'Connectez-vous à Amazon pour découvrir et contrôler vos appareils Echo.'}
                 </div>
               ) : (
-                homeAssistantPlayers.map((player) => (
-                  <div key={player.entityId} className="py-3.5 space-y-2">
+                alexaRemoteDevices.map((device) => (
+                  <div key={device.serialNumber} className="py-3.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{player.name}</div>
+                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{device.name}</div>
                         <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                          {player.entityId} · {player.state}
+                          {device.model} · {device.online ? 'En ligne' : 'Hors ligne'}
                         </div>
                       </div>
                       <Speaker className="w-4 h-4 text-slate-400 shrink-0" />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(['play', 'pause', 'previous', 'next'] as const).map((command) => (
+                        <button
+                          key={command}
+                          type="button"
+                          disabled={!device.controllable || !device.online}
+                          onClick={() => void handleAlexaRemoteCommand(device.serialNumber, command)}
+                          className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs disabled:opacity-50"
+                        >
+                          {{ play: 'Lecture', pause: 'Pause', previous: 'Précédent', next: 'Suivant' }[command]}
+                        </button>
+                      ))}
                     </div>
                     <div className="flex items-center gap-3 pl-1">
                       <span className="text-xs text-slate-500 dark:text-slate-400 w-14">Volume</span>
@@ -789,38 +894,33 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         type="range"
                         min={0}
                         max={100}
-                        disabled={!player.canSetVolume || player.volumeLevel === null}
-                        value={Math.round((player.volumeLevel || 0) * 100)}
-                        aria-label={`Volume ${player.name}`}
-                        onChange={(e) => {
-                          const volumeLevel = Number(e.target.value) / 100;
-                          setHomeAssistantPlayers((current) =>
-                            current.map((item) => item.entityId === player.entityId ? { ...item, volumeLevel } : item)
-                          );
-                        }}
-                        onPointerUp={(e) => {
-                          void handleSetHomeAssistantPlayerVolume(player.entityId, Number(e.currentTarget.value) / 100);
-                        }}
-                        onKeyUp={(e) => {
-                          if (e.key.startsWith('Arrow')) {
-                            void handleSetHomeAssistantPlayerVolume(player.entityId, Number(e.currentTarget.value) / 100);
+                        disabled={!device.controllable || !device.online}
+                        value={alexaVolumeValues[device.serialNumber] ?? 30}
+                        aria-label={`Volume ${device.name}`}
+                        onChange={(event) => setAlexaVolumeValues((current) => ({
+                          ...current,
+                          [device.serialNumber]: Number(event.target.value),
+                        }))}
+                        onPointerUp={(event) => void handleAlexaRemoteCommand(
+                          device.serialNumber,
+                          'volume',
+                          Number(event.currentTarget.value)
+                        )}
+                        onKeyUp={(event) => {
+                          if (event.key.startsWith('Arrow')) {
+                            void handleAlexaRemoteCommand(device.serialNumber, 'volume', Number(event.currentTarget.value));
                           }
                         }}
                         className="flex-1 accent-sky-700 cursor-pointer disabled:opacity-50"
                       />
-                      <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 w-9 text-right">
-                        {player.volumeLevel === null ? '—' : `${Math.round(player.volumeLevel * 100)}%`}
+                      <span className="w-9 text-right text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                        {alexaVolumeValues[device.serialNumber] ?? 30}%
                       </span>
                     </div>
                   </div>
                 ))
               )}
             </div>
-            {alexaDevices.length > 0 && (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {alexaDevices.length} Echo(s) détecté(s) sur le réseau. Les commandes apparaissent ici quand Home Assistant les expose.
-              </p>
-            )}
           </div>
 
           <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
@@ -1254,88 +1354,6 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 >
                   {syncingTapo ? 'Synchronisation...' : 'Synchroniser mes appareils'}
                 </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {showHomeAssistantModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Connecter Home Assistant
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowHomeAssistantModal(false)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
-                aria-label="Fermer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Entrez l’adresse de votre serveur Home Assistant et un jeton d’accès longue durée (Profil → Sécurité). Le jeton est conservé côté serveur; utilisez une intégration Home Assistant qui expose vos Echo comme lecteurs media_player.
-            </p>
-            {homeAssistantError && (
-              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{homeAssistantError}</p>
-            )}
-            <form onSubmit={handleHomeAssistantSubmit} className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  URL Home Assistant
-                </label>
-                <input
-                  type="url"
-                  required
-                  value={homeAssistantUrl}
-                  onChange={(e) => setHomeAssistantUrl(e.target.value)}
-                  placeholder="http://homeassistant.local:8123"
-                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Jeton d’accès longue durée {integrations?.hasHomeAssistantToken ? '(laisser vide pour conserver)' : ''}
-                </label>
-                <input
-                  type="password"
-                  required={!integrations?.hasHomeAssistantToken}
-                  value={homeAssistantToken}
-                  onChange={(e) => setHomeAssistantToken(e.target.value)}
-                  autoComplete="new-password"
-                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-              </div>
-              <div className="flex justify-between gap-2 pt-2">
-                {integrations?.hasHomeAssistantToken ? (
-                  <button
-                    type="button"
-                    disabled={loadingHomeAssistantPlayers}
-                    onClick={handleDisconnectHomeAssistant}
-                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 rounded-lg disabled:opacity-50 cursor-pointer"
-                  >
-                    Déconnecter
-                  </button>
-                ) : <span />}
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowHomeAssistantModal(false)}
-                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                  >
-                    Annuler
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={loadingHomeAssistantPlayers}
-                    className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
-                  >
-                    {loadingHomeAssistantPlayers ? 'Connexion…' : 'Enregistrer et tester'}
-                  </button>
-                </div>
               </div>
             </form>
           </div>

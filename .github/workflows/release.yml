@@ -98,13 +98,13 @@ jobs:
           if (Test-Path $appServer) { Remove-Item -Recurse -Force $appServer }
           New-Item -ItemType Directory -Force -Path $appServer | Out-Null
 
-          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile="$appServer/server.cjs" --external:better-sqlite3 --external:ffmpeg-static --external:vite
+          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile="$appServer/server.cjs" --external:better-sqlite3 --external:ffmpeg-static --external:vite --external:alexa-remote2 --external:alexa-cookie2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item -Recurse -Force "dist" (Join-Path $appServer "dist")
           Copy-Item -Force "RELEASE_NOTES.md" (Join-Path $appServer "RELEASE_NOTES.md")
 
-          $serverPkg = '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0","ffmpeg-static":"^5.3.0"}}'
+          $serverPkg = '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0","ffmpeg-static":"^5.3.0","alexa-remote2":"^8.2.1","alexa-cookie2":"^5.0.7"}}'
           [System.IO.File]::WriteAllText((Join-Path $appServer "package.json"), $serverPkg)
 
           Push-Location $appServer
@@ -161,10 +161,10 @@ jobs:
 
           mkdir -p desktop-windows/app-server
           rm -rf desktop-windows/app-server/*
-          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile=desktop-windows/app-server/server.cjs --external:better-sqlite3 --external:ffmpeg-static --external:vite
+          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile=desktop-windows/app-server/server.cjs --external:better-sqlite3 --external:ffmpeg-static --external:vite --external:alexa-remote2 --external:alexa-cookie2
           cp -R dist desktop-windows/app-server/dist
           cp RELEASE_NOTES.md desktop-windows/app-server/RELEASE_NOTES.md
-          printf '%s' '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0","ffmpeg-static":"^5.3.0"}}' > desktop-windows/app-server/package.json
+          printf '%s' '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0","ffmpeg-static":"^5.3.0","alexa-remote2":"^8.2.1","alexa-cookie2":"^5.0.7"}}' > desktop-windows/app-server/package.json
 
           cd desktop-windows/app-server
           npm install --omit=dev --no-audit --no-fund

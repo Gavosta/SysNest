@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { AuthUser, TailscaleConfig, TailscaleConnectionInfo } from '../types';
-import { IntegrationsView } from './IntegrationsView';
 
 interface TailscaleViewProps {
   token: string;
@@ -30,7 +29,7 @@ interface TailscaleResponse {
   connection: TailscaleConnectionInfo;
 }
 
-type SectionTab = 'guide' | 'releases' | 'config' | 'integrations';
+type SectionTab = 'guide' | 'releases' | 'config';
 
 const RELEASE_CHANGES = [
   'Mémorisation sécurisée de session et identifiants pour navigateur, Windows et APK Android',
@@ -228,7 +227,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
       details: [
         `Ouvrez SysNest Mobile et entrez ${connection?.detectedUrl || publicUrl}`,
         'Appuyez sur Connecter : l’application mémorise votre serveur et vos identifiants.',
-        'Accédez à votre Cloud, vos Container HTTPS, vos caméras et vos appareils Tapo/Alexa.',
+        'Accédez à vos Container HTTPS, vos caméras et vos appareils Tapo/Alexa.',
       ],
       command: connection?.detectedUrl || publicUrl,
       image: '/src/assets/images/tailscale_step3_mobile_1797115615298.jpg',
@@ -396,25 +395,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
           <Shield className="w-3.5 h-3.5" />
           Paramètres Funnel &amp; URL HTTPS
         </button>
-        {currentUser.role === 'admin' && (
-          <button
-            type="button"
-            onClick={() => setSection('integrations')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-              section === 'integrations'
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Shield className="w-3.5 h-3.5" />
-            Intégrations
-          </button>
-        )}
       </div>
-
-      {section === 'integrations' && currentUser.role === 'admin' && (
-        <IntegrationsView token={token} />
-      )}
 
       {/* SECTION 1: Illustrated Step-by-Step Tailscale Guide */}
       {section === 'guide' && (
@@ -680,7 +661,6 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
                   </span>
                   {(
                     [
-                      ['exposeCloud', 'Cloud Personnel Local'],
                       ['exposeStreaming', 'Serveur Streaming Vidéo'],
                       ['exposeMusic', 'Application Musique'],
                       ['exposeCameras', 'Caméras Wi-Fi & PTZ'],

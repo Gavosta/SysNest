@@ -21,6 +21,14 @@ import {
 } from './server/db.ts';
 import { getGigaHubWifiTraffic } from './server/gigaHub.ts';
 import {
+  disconnectAlexa,
+  getAlexaDevices,
+  getAlexaRemoteStatus,
+  sendAlexaCommand,
+  startAlexaLogin,
+  type AlexaRemoteCommand,
+} from './server/alexaRemote.ts';
+import {
   hashPassword,
   verifyPassword,
   verifyEnvPasscode,
@@ -1493,6 +1501,9 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
 app.get('/api/integrations', requireAuth, (_req, res) => {
   const cfg = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
   const homeAssistant = db.prepare('SELECT * FROM home_assistant_config WHERE id = 1').get() as Record<string, unknown> | undefined;
+  const alexaRemote = db.prepare(
+    'SELECT registration_data_encrypted FROM alexa_remote_config WHERE id = 1'
+  ).get() as { registration_data_encrypted: string } | undefined;
   const gigaHub = db.prepare('SELECT host, username, password_encrypted FROM gigahub_config WHERE id = 1').get() as
     | { host: string; username: string; password_encrypted: string }
     | undefined;
@@ -1504,6 +1515,7 @@ app.get('/api/integrations', requireAuth, (_req, res) => {
     hasCameraDefaultPass: Boolean(cfg?.camera_default_pass),
     homeAssistantUrl: String(homeAssistant?.base_url || ''),
     hasHomeAssistantToken: Boolean(homeAssistant?.access_token),
+    hasAlexaAccount: Boolean(alexaRemote?.registration_data_encrypted),
     gigaHubHost: String(gigaHub?.host || '192.168.2.1'),
     gigaHubUsername: String(gigaHub?.username || 'admin'),
     hasGigaHubPassword: Boolean(gigaHub?.password_encrypted),
@@ -1619,6 +1631,73 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
     gigaHubUsername,
     hasGigaHubPassword: Boolean(gigaHubPasswordEncrypted),
   });
+});
+
+app.get('/api/integrations/alexa/status', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getAlexaRemoteStatus());
+});
+
+app.post('/api/integrations/alexa/login', requireAuth, requireAdmin, async (req, res) => {
+  const amazonPage = typeof req.body?.amazonPage === 'string' ? req.body.amazonPage : '';
+  try {
+    const result = await startAlexaLogin(amazonPage);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ...result, loginState: 'waiting' });
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'Impossible de démarrer la connexion Amazon Alexa.',
+    });
+  }
+});
+
+app.get('/api/integrations/alexa/devices', requireAuth, async (_req, res) => {
+  try {
+    const devices = await getAlexaDevices();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(devices);
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'Impossible de lire les appareils Amazon Alexa.',
+    });
+  }
+});
+
+app.post('/api/integrations/alexa/devices/:serialNumber/command', requireAuth, async (req, res) => {
+  const serialNumber = String(req.params.serialNumber || '');
+  const command = req.body?.command;
+  const value = req.body?.value;
+  if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(serialNumber)) {
+    res.status(400).json({ error: 'Identifiant d’appareil Alexa invalide.' });
+    return;
+  }
+  const allowedCommands: AlexaRemoteCommand[] = ['volume', 'play', 'pause', 'next', 'previous'];
+  if (typeof command !== 'string' || !allowedCommands.includes(command as AlexaRemoteCommand)) {
+    res.status(400).json({ error: 'Commande Alexa non autorisée.' });
+    return;
+  }
+  if (command === 'volume' && (!Number.isInteger(value) || value < 0 || value > 100)) {
+    res.status(400).json({ error: 'Le volume doit être compris entre 0 et 100.' });
+    return;
+  }
+  try {
+    await sendAlexaCommand(
+      serialNumber,
+      command as AlexaRemoteCommand,
+      command === 'volume' ? value as number : undefined
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'La commande Alexa a échoué.',
+    });
+  }
+});
+
+app.delete('/api/integrations/alexa/config', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  disconnectAlexa();
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', 'Compte Amazon Alexa déconnecté.');
+  res.json({ disconnected: true });
 });
 
 app.get('/api/integrations/home-assistant/players', requireAuth, async (_req, res) => {

@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Film, Play, Pause, Upload, Star, Trash2, MonitorSmartphone } from 'lucide-react';
 import { apiFetch, formatDuration } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
+import { IntegrationsView } from './IntegrationsView';
 import type { MediaItem, PlaybackSyncState } from '../types';
 
 interface StreamingViewProps {
   token: string;
+  isAdmin: boolean;
   mediaItems: MediaItem[];
   playback: PlaybackSyncState | null;
   onSyncPlayback: (patch: Partial<PlaybackSyncState>) => Promise<void>;
@@ -14,6 +16,7 @@ interface StreamingViewProps {
 
 export const StreamingView: React.FC<StreamingViewProps> = ({
   token,
+  isAdmin,
   mediaItems,
   playback,
   onSyncPlayback,
@@ -111,6 +114,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
   return (
     <div className="space-y-8">
+      {isAdmin && <IntegrationsView token={token} />}
+
       {/* Synchronized Cinema Player */}
       {currentVideo && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">

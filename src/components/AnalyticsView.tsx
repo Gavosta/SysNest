@@ -10,7 +10,7 @@ interface AnalyticsViewProps {
   logs: ActivityLog[];
   connectedClients: ConnectedClient[];
   onNavigate: (
-    tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'cloud' | 'containers' | 'tailscale' | 'users'
+    tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users'
   ) => void;
   onRefreshLogs: () => Promise<void>;
 }
@@ -112,22 +112,6 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           </div>
         </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('cloud')}
-          className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 rounded-xl p-5 transition-colors cursor-pointer"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-2">
-            <span>Cloud Personnel Local</span>
-            <ArrowUpRight className="w-3.5 h-3.5" />
-          </div>
-          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {counts.cloudFilesCount} fichiers
-          </div>
-          <div className="mt-2 text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
-            <span>{formatBytes(counts.cloudBytesUsed)} indexés</span>
-          </div>
-        </button>
       </section>
 
       {/* Main 2-Column Analytical Split */}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   ChevronLeft,
@@ -75,7 +75,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   onSyncTapo,
   onSaveIntegrations,
 }) => {
-  const cameras = devices.filter((d) => d.brand === 'camera');
+  const cameras = useMemo(() => devices.filter((d) => d.brand === 'camera'), [devices]);
   const [selectedCamIds, setSelectedCamIds] = useState<number[]>([]);
   const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -87,8 +87,10 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
 
   // Live snapshot refresh state per camera
   const [liveEnabledIds, setLiveEnabledIds] = useState<Record<number, boolean>>({});
-  const [liveErrorIds, setLiveErrorIds] = useState<Record<number, boolean>>({});
-  const [liveTick, setLiveTick] = useState(0);
+  const [liveFrames, setLiveFrames] = useState<Record<number, string>>({});
+  const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
+  const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
+  const liveFrameUrls = useRef(new Map<number, string>());
 
   // Add camera modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -116,14 +118,82 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [defPass, setDefPass] = useState('');
   const [syncing, setSyncing] = useState(false);
 
-  const hasLiveActive = Object.values(liveEnabledIds).some(Boolean);
   useEffect(() => {
-    if (!hasLiveActive) return;
-    const timer = window.setInterval(() => {
-      setLiveTick((t) => t + 1);
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [hasLiveActive]);
+    let active = true;
+    const timers = new Map<number, number>();
+    const controllers = new Map<number, AbortController>();
+
+    async function refreshLiveFrame(camera: HomeDevice) {
+      if (!active || !liveEnabledIds[camera.id]) return;
+      const controller = new AbortController();
+      controllers.set(camera.id, controller);
+      setLiveLoadingIds((current) => ({ ...current, [camera.id]: true }));
+      try {
+        const response = await fetch(`/api/cameras/${camera.id}/live.jpg`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+          cache: 'no-store',
+        });
+        if (!response.ok) {
+          let message = `Flux caméra indisponible (HTTP ${response.status}).`;
+          try {
+            const body: unknown = await response.json();
+            if (
+              typeof body === 'object' &&
+              body !== null &&
+              'error' in body &&
+              typeof body.error === 'string'
+            ) {
+              message = body.error;
+            }
+          } catch {
+            // Keep the HTTP status when the server does not return JSON.
+          }
+          throw new Error(message);
+        }
+        const blob = await response.blob();
+        if (!blob.type.startsWith('image/') || blob.size < 100) {
+          throw new Error('La caméra a retourné une image invalide.');
+        }
+        if (!active) return;
+        const frameUrl = URL.createObjectURL(blob);
+        const oldUrl = liveFrameUrls.current.get(camera.id);
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+        liveFrameUrls.current.set(camera.id, frameUrl);
+        setLiveFrames((current) => ({ ...current, [camera.id]: frameUrl }));
+        setLiveErrorIds((current) => {
+          const next = { ...current };
+          delete next[camera.id];
+          return next;
+        });
+      } catch (error) {
+        if (active && !controller.signal.aborted) {
+          setLiveErrorIds((current) => ({
+            ...current,
+            [camera.id]: error instanceof Error ? error.message : 'Impossible de lire le flux caméra.',
+          }));
+        }
+      } finally {
+        controllers.delete(camera.id);
+        if (active) {
+          setLiveLoadingIds((current) => ({ ...current, [camera.id]: false }));
+          timers.set(camera.id, window.setTimeout(() => void refreshLiveFrame(camera), 6000));
+        }
+      }
+    }
+
+    cameras.filter((camera) => liveEnabledIds[camera.id]).forEach((camera) => {
+      void refreshLiveFrame(camera);
+    });
+
+    return () => {
+      active = false;
+      timers.forEach((timer) => window.clearTimeout(timer));
+      controllers.forEach((controller) => controller.abort());
+      liveFrameUrls.current.forEach((url) => URL.revokeObjectURL(url));
+      liveFrameUrls.current.clear();
+    };
+  }, [cameras, liveEnabledIds, token]);
 
   async function handleScanCameras() {
     setScanning(true);
@@ -193,7 +263,6 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   async function takeSnapshot(cam: HomeDevice) {
     try {
       await apiFetch(`/api/cameras/${cam.id}/snapshot`, token, { method: 'POST' });
-      setLiveTick((t) => t + 1);
       setNotice({ type: 'ok', text: `Capture instantanée enregistrée pour ${cam.name}.` });
     } catch {
       setNotice({ type: 'error', text: 'Erreur lors de la capture.' });
@@ -237,9 +306,17 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       authUser: editUser.trim(),
       authPass: editPass,
     });
-    setLiveErrorIds((prev) => ({ ...prev, [editingCam.id]: false }));
+    setLiveErrorIds((prev) => {
+      const next = { ...prev };
+      delete next[editingCam.id];
+      return next;
+    });
     setLiveEnabledIds((prev) => ({ ...prev, [editingCam.id]: true }));
-    setLiveTick((t) => t + 1);
+    setLiveFrames((prev) => {
+      const next = { ...prev };
+      delete next[editingCam.id];
+      return next;
+    });
     setEditingCam(null);
   }
 
@@ -354,10 +431,12 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {cameras.map((cam) => {
             const isLive = Boolean(liveEnabledIds[cam.id]);
-            const liveFailed = Boolean(liveErrorIds[cam.id]);
-            const liveSrc = `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&t=${liveTick}`;
-            const imgSrc = isLive && !liveFailed ? liveSrc : cam.snapshotUrl;
+            const imgSrc = isLive ? liveFrames[cam.id] || cam.snapshotUrl : cam.snapshotUrl;
             const isChecked = selectedCamIds.includes(cam.id);
+            const hasRtspCredentials =
+              Boolean(cam.authUser || integrations?.cameraDefaultUser) &&
+              (cam.hasAuthPass || Boolean(integrations?.hasCameraDefaultPass));
+            const needsCameraAccount = cam.streamUrl.startsWith('rtsp://') && !hasRtspCredentials;
 
             return (
               <article
@@ -391,11 +470,6 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       src={imgSrc}
                       alt={cam.name}
                       referrerPolicy="no-referrer"
-                      onError={() => {
-                        if (isLive) {
-                          setLiveErrorIds((prev) => ({ ...prev, [cam.id]: true }));
-                        }
-                      }}
                       className={`w-full h-full object-cover transition-transform duration-200 ${
                         cam.nightMode ? 'grayscale contrast-125 brightness-90' : ''
                       }`}
@@ -410,9 +484,12 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         {cam.ipAddress} · {cam.model || 'Caméra Wi-Fi'}
                       </span>
                       <span className="text-[11px] text-slate-400 max-w-xs">
-                        {liveFailed
-                          ? 'Flux RTSP/HTTP injoignable : vérifiez le Compte Caméra (RTSP) et l’exécution locale sur Windows.'
-                          : 'Activez « Flux direct » ci-dessous ou configurez vos identifiants RTSP.'}
+                        {liveErrorIds[cam.id] ||
+                          (needsCameraAccount
+                            ? 'Le compte TP-Link importe la caméra, mais ne donne pas accès à la vidéo. Activez le Compte caméra/RTSP dans l’application Tapo.'
+                            : liveLoadingIds[cam.id]
+                              ? 'Chargement de l’image caméra…'
+                              : 'Activez l’aperçu RTSP ci-dessous ou configurez une URL snapshot HTTP.')}
                       </span>
                     </div>
                   )}
@@ -427,7 +504,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       </div>
                     </div>
                     <span className="text-[11px] font-mono text-emerald-300">
-                      {isLive && !liveFailed ? 'Flux direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
+                      {isLive && liveFrames[cam.id] ? 'Aperçu RTSP' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
                     </span>
                   </div>
                 </div>
@@ -439,9 +516,17 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setLiveErrorIds((prev) => ({ ...prev, [cam.id]: false }));
+                          setLiveErrorIds((prev) => {
+                            const next = { ...prev };
+                            delete next[cam.id];
+                            return next;
+                          });
+                          setLiveFrames((prev) => {
+                            const next = { ...prev };
+                            delete next[cam.id];
+                            return next;
+                          });
                           setLiveEnabledIds((prev) => ({ ...prev, [cam.id]: !prev[cam.id] }));
-                          setLiveTick((t) => t + 1);
                         }}
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           isLive
@@ -450,7 +535,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         }`}
                       >
                         <Video className="w-3.5 h-3.5" />
-                        {isLive ? 'Flux actif' : 'Flux direct'}
+                        {isLive ? 'Aperçu actif' : 'Aperçu RTSP'}
                       </button>
 
                       <button
@@ -514,6 +599,17 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {isLive && liveErrorIds[cam.id] && (
+                    <p role="alert" className="rounded-lg bg-red-50 dark:bg-red-950/30 p-3 text-xs text-red-800 dark:text-red-200">
+                      {liveErrorIds[cam.id]}
+                    </p>
+                  )}
+                  {isLive && needsCameraAccount && (
+                    <p className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
+                      Le mot de passe du compte Tapo n’est pas celui du flux vidéo. Créez un « Compte caméra » dans Tapo (Paramètres de la caméra → Paramètres avancés → Compte caméra), puis entrez ces identifiants avec le bouton ⚙.
+                    </p>
+                  )}
 
                   {/* PTZ Directional Pad */}
                   <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
