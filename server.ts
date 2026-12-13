@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
+import { readDiskUsage, readNetworkCounters, type NetworkCounters } from './server/systemTelemetry.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import { db, CLOUD_DIR, MEDIA_DIR, createSqliteSnapshotBackup, getBackupSummary } from './server/db.ts';
 import {
@@ -55,6 +56,9 @@ import type {
 } from './src/types.ts';
 
 const PORT = Number(process.env.HUB_PORT || process.env.PORT || 3000);
+const APP_STARTED_AT = new Date().toISOString();
+let previousNetworkCounters: NetworkCounters | null = null;
+let previousNetworkSampleAt = 0;
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
@@ -661,6 +665,32 @@ app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
   );
 });
 
+app.get('/api/users/:id/media-history', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId < 0) {
+    res.status(400).json({ error: 'Identifiant utilisateur invalide.' });
+    return;
+  }
+  if (req.user!.id !== userId && req.user!.role !== 'admin') {
+    res.status(403).json({ error: 'Accès interdit à cet historique.' });
+    return;
+  }
+  const rows = db.prepare(`
+    SELECT m.id, m.title, m.type, h.played_at
+    FROM media_play_history h
+    JOIN media_items m ON m.id = h.media_id
+    WHERE h.user_id = ?
+    ORDER BY h.played_at DESC, h.id DESC
+    LIMIT 10
+  `).all(userId) as Array<{ id: number; title: string; type: 'video' | 'music'; played_at: string }>;
+  res.json(rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    type: row.type,
+    playedAt: row.played_at,
+  })));
+});
+
 app.post('/api/users', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -801,8 +831,12 @@ app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedReque
       return;
     }
   }
-  db.prepare('DELETE FROM remember_tokens WHERE user_id = ?').run(targetId);
-  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+  const deleteTxn = db.transaction(() => {
+    db.prepare('DELETE FROM remember_tokens WHERE user_id = ?').run(targetId);
+    db.prepare('DELETE FROM media_play_history WHERE user_id = ?').run(targetId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+  });
+  deleteTxn();
   logActivity(req.user!.username, req.user!.clientPlatform, 'Sécurité', `Compte « ${target.username} » supprimé.`);
   broadcastEvent('users:updated', {});
   res.json({ ok: true });
@@ -836,6 +870,7 @@ app.post('/api/users/bulk-delete', requireAuth, requireAdmin, (req: Authenticate
   const delPlaceholders = targetIds.map(() => '?').join(', ');
   const deleteTxn = db.transaction(() => {
     db.prepare(`DELETE FROM remember_tokens WHERE user_id IN (${delPlaceholders})`).run(...targetIds);
+    db.prepare(`DELETE FROM media_play_history WHERE user_id IN (${delPlaceholders})`).run(...targetIds);
     db.prepare(`DELETE FROM users WHERE id IN (${delPlaceholders})`).run(...targetIds);
   });
   deleteTxn();
@@ -851,7 +886,21 @@ app.post('/api/users/bulk-delete', requireAuth, requireAdmin, (req: Authenticate
 });
 
 // ==================== ANALYTICS & TELEMETRY ====================
-app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
+app.get('/api/dashboard/overview', requireAuth, async (_req, res) => {
+  const networkCounters = await readNetworkCounters();
+  const networkSampleAt = Date.now();
+  let downloadMbps: number | null = null;
+  let uploadMbps: number | null = null;
+  if (networkCounters && previousNetworkCounters && previousNetworkSampleAt > 0) {
+    const elapsedSeconds = (networkSampleAt - previousNetworkSampleAt) / 1000;
+    if (elapsedSeconds > 0) {
+      downloadMbps = Number(Math.max(0, (networkCounters.receivedBytes - previousNetworkCounters.receivedBytes) * 8 / elapsedSeconds / 1_000_000).toFixed(2));
+      uploadMbps = Number(Math.max(0, (networkCounters.sentBytes - previousNetworkCounters.sentBytes) * 8 / elapsedSeconds / 1_000_000).toFixed(2));
+    }
+  }
+  previousNetworkCounters = networkCounters;
+  previousNetworkSampleAt = networkCounters ? networkSampleAt : 0;
+
   const cpus = os.cpus();
   const loadAvg = os.loadavg()[0] || 0;
   const cpuLoadPercent = Math.min(99, Math.max(0, Math.round((loadAvg / Math.max(1, cpus.length)) * 100)));
@@ -876,7 +925,7 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
   const tapoActive = devices.filter((d) => d.brand === 'tapo' && d.isOn).length;
   const wifiClients = devices.filter((d) => d.brand === 'wifi_client' || d.brand === 'tapo' || d.brand === 'alexa' || d.brand === 'camera').length;
   const totalPowerWatts = Number(devices.reduce((acc, d) => acc + (d.isOn ? d.powerWatts : 0), 0).toFixed(1));
-  const totalBandwidthMbps = Number(devices.filter((d) => d.brand !== 'tplink').reduce((acc, d) => acc + d.bandwidthMbps, 0).toFixed(1));
+  const totalBandwidthMbps = Number(((downloadMbps ?? 0) + (uploadMbps ?? 0)).toFixed(2));
 
   const cloudAgg = db.prepare('SELECT COUNT(*) as cnt, COALESCE(SUM(size_bytes), 0) as total_bytes FROM cloud_files WHERE is_folder = 0').get() as {
     cnt: number;
@@ -906,24 +955,8 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
     }
   }
 
-  const activePlayback = db.prepare('SELECT is_playing FROM playback_sync WHERE id = 1').get() as { is_playing: number } | undefined;
-  const iotLiveMbps = Number(
-    devices
-      .filter((d) => d.brand === 'tapo' || d.brand === 'camera' || d.brand === 'alexa')
-      .reduce((acc, d) => acc + (d.isOn ? d.bandwidthMbps : 0), 0)
-      .toFixed(1)
-  );
-  const streamLiveMbps = activePlayback?.is_playing ? Number((videoCount > 0 ? 12 : 4).toFixed(1)) : 0;
-  const cloudLiveMbps = Number(Math.max(0, totalBandwidthMbps - iotLiveMbps - streamLiveMbps).toFixed(1));
-
   const trafficSeries = [
-    { hour: '-6h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: '-5h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: '-4h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: '-3h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: '-2h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: '-1h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
-    { hour: 'Maint.', streamingMbps: streamLiveMbps, cloudMbps: cloudLiveMbps, iotMbps: iotLiveMbps },
+    { hour: 'Maint.', downloadMbps: downloadMbps ?? 0, uploadMbps: uploadMbps ?? 0 },
   ];
 
   const cloudGb = Number((cloudAgg.total_bytes / 1024 ** 3).toFixed(2));
@@ -938,6 +971,9 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
         hostname: os.hostname(),
         platform: os.platform(),
         arch: os.arch(),
+        appVersion: getBackupSummary().appVersion,
+        appStartedAt: APP_STARTED_AT,
+        hostRestartedAt: new Date(Date.now() - os.uptime() * 1000).toISOString(),
         cpuModel: cpus[0]?.model || 'Processeur Hôte',
         cpuCores: cpus.length,
         cpuLoadPercent,
@@ -945,6 +981,9 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
         ramUsedGb,
         ramPercent,
         uptimeSeconds: Math.floor(os.uptime()),
+        downloadMbps,
+        uploadMbps,
+        disks: readDiskUsage(),
         localInterfaces,
       },
       counts: {
@@ -1074,21 +1113,15 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     powerWatts = isOn ? (powerWatts > 1 ? powerWatts : 45.0) : 0.4;
   }
 
-  db.prepare(`
-    UPDATE devices
-    SET name = ?, room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
-        is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
-        ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
-
-  // Send real hardware control command when applicable (Tapo KLAP / Cloud / Kasa LAN)
-  if (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number') {
+  if (
+    (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number') &&
+    (existing.brand === 'tapo' || existing.brand === 'tplink')
+  ) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
       tapo_email: string;
       tapo_password: string;
     };
-    await controlPhysicalDevice({
+    const result = await controlPhysicalDevice({
       source: (existing.source as DeviceSource) || 'manual',
       brand: existing.brand as DeviceBrand,
       category: existing.category as DeviceCategory,
@@ -1100,8 +1133,20 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
         isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
         brightness: typeof req.body?.brightness === 'number' ? brightness : undefined,
       },
-    }).catch(() => {});
+    });
+    if (!result.applied) {
+      res.status(502).json({ error: result.detail || 'Commande physique non prise en charge ou appareil injoignable.' });
+      return;
+    }
   }
+
+  db.prepare(`
+    UPDATE devices
+    SET name = ?, room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+        is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
+        ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   broadcastEvent('device:updated', updated);
@@ -1566,11 +1611,47 @@ app.put('/api/playback', requireAuth, (req: AuthenticatedRequest, res) => {
   const volume = typeof req.body?.volume === 'number' ? Math.max(0, Math.min(100, Math.round(req.body.volume))) : Number(current.volume);
   const targetDevice = typeof req.body?.targetDevice === 'string' && req.body.targetDevice.trim() ? req.body.targetDevice.trim().slice(0, 60) : String(current.target_device);
 
-  db.prepare(`
-    UPDATE playback_sync
-    SET active_media_id = ?, is_playing = ?, position_sec = ?, volume = ?, target_device = ?, updated_by = ?, updated_at = datetime('now')
-    WHERE id = 1
-  `).run(activeMediaId, isPlaying, positionSec, volume, targetDevice, `${req.user!.username} (${req.user!.clientPlatform})`);
+  if (activeMediaId !== null && (!Number.isInteger(activeMediaId) || activeMediaId <= 0)) {
+    res.status(400).json({ error: 'Identifiant média invalide.' });
+    return;
+  }
+  const hasHistory = activeMediaId !== null && Boolean(
+    db.prepare('SELECT 1 FROM media_play_history WHERE user_id = ? AND media_id = ?').get(req.user!.id, activeMediaId)
+  );
+  const shouldRecordPlay = activeMediaId !== null && isPlaying === 1 && (
+    activeMediaId !== Number(current.active_media_id) ||
+    (Number(current.is_playing) === 0) ||
+    (!hasHistory && req.body?.activeMediaId === activeMediaId)
+  );
+  if (shouldRecordPlay && !db.prepare('SELECT 1 FROM media_items WHERE id = ?').get(activeMediaId)) {
+    res.status(404).json({ error: 'Média introuvable.' });
+    return;
+  }
+
+  const updatePlayback = db.transaction(() => {
+    db.prepare(`
+      UPDATE playback_sync
+      SET active_media_id = ?, is_playing = ?, position_sec = ?, volume = ?, target_device = ?, updated_by = ?, updated_at = datetime('now')
+      WHERE id = 1
+    `).run(activeMediaId, isPlaying, positionSec, volume, targetDevice, `${req.user!.username} (${req.user!.clientPlatform})`);
+    if (shouldRecordPlay && activeMediaId !== null) {
+      db.prepare(`
+        INSERT INTO media_play_history (user_id, media_id, played_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id, media_id) DO UPDATE SET played_at = excluded.played_at
+      `).run(req.user!.id, activeMediaId, new Date().toISOString());
+      db.prepare(`
+        DELETE FROM media_play_history
+        WHERE user_id = ? AND id NOT IN (
+          SELECT id FROM media_play_history
+          WHERE user_id = ?
+          ORDER BY played_at DESC, id DESC
+          LIMIT 10
+        )
+      `).run(req.user!.id, req.user!.id);
+    }
+  });
+  updatePlayback();
 
   const updated = db.prepare('SELECT * FROM playback_sync WHERE id = 1').get() as Record<string, unknown>;
   const payload = {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Monitor, Smartphone, Cpu, Activity, ArrowUpRight, Wifi } from 'lucide-react';
+import { Monitor, Smartphone, Cpu, Activity, ArrowUpRight, Wifi, HardDrive } from 'lucide-react';
 import { apiFetch, formatBytes, formatUptime } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
 import type { ActivityLog, ConnectedClient, DashboardAnalytics } from '../types';
@@ -47,7 +47,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const { telemetry, counts, trafficSeries, storageBreakdown } = analytics;
   const maxTraffic = Math.max(
     10,
-    ...trafficSeries.map((d) => d.streamingMbps + d.cloudMbps + d.iotMbps)
+    ...trafficSeries.map((d) => d.downloadMbps + d.uploadMbps)
   );
   const activeBar = hoveredHour
     ? trafficSeries.find((t) => t.hour === hoveredHour) || trafficSeries[trafficSeries.length - 1]
@@ -138,25 +138,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="flex flex-wrap items-baseline justify-between gap-4 mb-6">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Bande passante par service local
+                  Bande passante réseau en temps réel
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Streaming vidéo · Cloud local · Appareils Tapo, Caméras &amp; Alexa (Mbps)
+                  Débit mesuré · réception et envoi réseau (Mbps)
                 </p>
               </div>
               <div className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                {activeBar.hour} : {activeBar.streamingMbps + activeBar.cloudMbps + activeBar.iotMbps} Mbps
+                {activeBar.hour} : ↓ {activeBar.downloadMbps} · ↑ {activeBar.uploadMbps} Mbps
               </div>
             </div>
 
             {/* Clean Interactive SVG Stacked Bar Chart */}
             <div className="w-full pt-2">
-              <div className="grid grid-cols-7 gap-3 items-end h-48 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="grid grid-cols-1 gap-3 items-end h-48 border-b border-slate-200 dark:border-slate-800 pb-3">
                 {trafficSeries.map((pt) => {
-                  const total = pt.streamingMbps + pt.cloudMbps + pt.iotMbps;
-                  const hStream = pt.streamingMbps > 0 ? Math.max(4, Math.round((pt.streamingMbps / maxTraffic) * 168)) : 0;
-                  const hCloud = pt.cloudMbps > 0 ? Math.max(4, Math.round((pt.cloudMbps / maxTraffic) * 168)) : 0;
-                  const hIot = pt.iotMbps > 0 ? Math.max(3, Math.round((pt.iotMbps / maxTraffic) * 168)) : 0;
+                  const total = pt.downloadMbps + pt.uploadMbps;
+                  const hDownload = pt.downloadMbps > 0 ? Math.max(4, Math.round((pt.downloadMbps / maxTraffic) * 168)) : 0;
+                  const hUpload = pt.uploadMbps > 0 ? Math.max(4, Math.round((pt.uploadMbps / maxTraffic) * 168)) : 0;
                   const isFocused = hoveredHour === pt.hour;
                   return (
                     <button
@@ -166,21 +165,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       onFocus={() => setHoveredHour(pt.hour)}
                       onMouseLeave={() => setHoveredHour(null)}
                       className="flex flex-col items-center justify-end h-full group cursor-pointer focus:outline-none"
-                      aria-label={`${pt.hour} : ${total} Mbps au total`}
+                      aria-label={`${pt.hour} : ${pt.downloadMbps} Mbps téléchargés, ${pt.uploadMbps} Mbps envoyés`}
                     >
                       <span className={`text-[11px] font-mono tabular-nums mb-1.5 transition-opacity ${isFocused ? 'text-slate-900 dark:text-slate-100 font-semibold' : 'text-slate-400 dark:text-slate-500'}`}>
-                        {total}
+                        {total} Mbps
                       </span>
-                      <div className="w-full max-w-[38px] flex flex-col-reverse gap-0.5 rounded-t overflow-hidden">
-                        <div style={{ height: `${hStream}px` }} className="w-full bg-sky-700 dark:bg-sky-600 transition-opacity group-hover:opacity-90" />
-                        <div style={{ height: `${hCloud}px` }} className="w-full bg-slate-500 dark:bg-slate-400 transition-opacity group-hover:opacity-90" />
-                        <div style={{ height: `${hIot}px` }} className="w-full bg-emerald-600 dark:bg-emerald-500 transition-opacity group-hover:opacity-90" />
+                      <div className="w-full max-w-[120px] mx-auto flex flex-col-reverse gap-0.5 rounded-t overflow-hidden">
+                        <div style={{ height: `${hDownload}px` }} className="w-full bg-sky-700 dark:bg-sky-600 transition-opacity group-hover:opacity-90" />
+                        <div style={{ height: `${hUpload}px` }} className="w-full bg-slate-500 dark:bg-slate-400 transition-opacity group-hover:opacity-90" />
                       </div>
                     </button>
                   );
                 })}
               </div>
-              <div className="grid grid-cols-7 gap-3 pt-2 text-center">
+              <div className="grid grid-cols-1 gap-3 pt-2 text-center">
                 {trafficSeries.map((pt) => (
                   <span key={pt.hour} className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     {pt.hour}
@@ -192,15 +190,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <div className="flex flex-wrap items-center gap-6 mt-5 text-xs text-slate-600 dark:text-slate-400">
               <span className="inline-flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-xs bg-sky-700 dark:bg-sky-600 inline-block" />
-                Streaming ({activeBar.streamingMbps} Mbps)
+                Téléchargement ({activeBar.downloadMbps} Mbps)
               </span>
               <span className="inline-flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-xs bg-slate-500 dark:bg-slate-400 inline-block" />
-                Cloud ({activeBar.cloudMbps} Mbps)
-              </span>
-              <span className="inline-flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 dark:bg-emerald-500 inline-block" />
-                Domotique &amp; Caméras ({activeBar.iotMbps} Mbps)
+                Envoi ({activeBar.uploadMbps} Mbps)
               </span>
             </div>
           </div>
@@ -271,7 +265,28 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   {formatUptime(telemetry.uptimeSeconds)}
                 </span>
                 <span className="block text-[11px] text-emerald-700 dark:text-emerald-400">
-                  SQLite WAL actif
+                  Version {telemetry.appVersion}
+                </span>
+                <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                  SysNest lancé {new Date(telemetry.appStartedAt).toLocaleString()}
+                </span>
+                <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                  Redémarré {new Date(telemetry.hostRestartedAt).toLocaleString()}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 mt-4">
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-950 p-3">
+                <span className="block text-xs text-slate-500 dark:text-slate-400">Téléchargement</span>
+                <span className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {telemetry.downloadMbps === null ? '—' : `${telemetry.downloadMbps} Mbps`}
+                </span>
+              </div>
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-950 p-3">
+                <span className="block text-xs text-slate-500 dark:text-slate-400">Envoi</span>
+                <span className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {telemetry.uploadMbps === null ? '—' : `${telemetry.uploadMbps} Mbps`}
                 </span>
               </div>
             </div>
@@ -293,6 +308,36 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     </div>
                   ))
                 )}
+              </div>
+
+              <div className="mt-5">
+                <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+                  <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Disques utilisés par SysNest</span>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                  {telemetry.disks.length === 0 ? (
+                    <p className="py-2 text-slate-500 dark:text-slate-400">Capacité des disques indisponible.</p>
+                  ) : (
+                    telemetry.disks.map((disk) => {
+                      const usedBytes = Math.max(0, disk.totalBytes - disk.freeBytes);
+                      const percent = disk.totalBytes > 0 ? Math.round((usedBytes / disk.totalBytes) * 100) : 0;
+                      return (
+                        <div key={disk.mount} className="py-2">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="truncate text-slate-600 dark:text-slate-400">{disk.mount}</span>
+                            <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                              {formatBytes(disk.freeBytes)} libres / {formatBytes(disk.totalBytes)}
+                            </span>
+                          </div>
+                          <div className="w-full h-1 mt-1 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                            <div className="h-full bg-sky-700 dark:bg-sky-500" style={{ width: `${percent}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </div>
           </div>

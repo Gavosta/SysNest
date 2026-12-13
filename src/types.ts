@@ -159,6 +159,9 @@ export interface HostTelemetry {
   hostname: string;
   platform: string;
   arch: string;
+  appVersion: string;
+  appStartedAt: string;
+  hostRestartedAt: string;
   cpuModel: string;
   cpuCores: number;
   cpuLoadPercent: number;
@@ -166,11 +169,25 @@ export interface HostTelemetry {
   ramUsedGb: number;
   ramPercent: number;
   uptimeSeconds: number;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  disks: Array<{
+    mount: string;
+    totalBytes: number;
+    freeBytes: number;
+  }>;
   localInterfaces: Array<{
     name: string;
     address: string;
     family: string;
   }>;
+}
+
+export interface MediaPlayHistoryItem {
+  id: number;
+  title: string;
+  type: 'video' | 'music';
+  playedAt: string;
 }
 
 export interface DashboardAnalytics {
@@ -190,9 +207,8 @@ export interface DashboardAnalytics {
   };
   trafficSeries: Array<{
     hour: string;
-    streamingMbps: number;
-    cloudMbps: number;
-    iotMbps: number;
+    downloadMbps: number;
+    uploadMbps: number;
   }>;
   storageBreakdown: Array<{
     label: string;

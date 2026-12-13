@@ -174,6 +174,14 @@ export default function App() {
     }
   }, [token, loadAll]);
 
+  useEffect(() => {
+    if (!token || activeTab !== 'analytics') return;
+    const timer = window.setInterval(() => {
+      loadOverview(token).catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [token, activeTab, loadOverview]);
+
   // Real-time WebSocket Event Handler (idempotent state updates)
   const handleRealtimeEvent = useCallback(
     (evt: RealtimeEvent) => {

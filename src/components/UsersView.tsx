@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { UserPlus, Pencil, Trash2, Shield, Search, X, Check, KeyRound } from 'lucide-react';
+import { UserPlus, Pencil, Trash2, Shield, Search, X, Check, KeyRound, Clock3 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
-import type { AuthUser, ConnectedClient, UserAccount, UserRole } from '../types';
+import type { AuthUser, ConnectedClient, MediaPlayHistoryItem, UserAccount, UserRole } from '../types';
 
 interface UsersViewProps {
   token: string;
@@ -23,6 +23,9 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [expandedHistoryUserId, setExpandedHistoryUserId] = useState<number | null>(null);
+  const [mediaHistory, setMediaHistory] = useState<MediaPlayHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
 
   // Add User Modal / Form State
   const [showAddModal, setShowAddModal] = useState(false);
@@ -93,6 +96,27 @@ export const UsersView: React.FC<UsersViewProps> = ({
 
   const adminCount = useMemo(() => users.filter((u) => u.role === 'admin').length, [users]);
   const memberCount = useMemo(() => users.filter((u) => u.role === 'member').length, [users]);
+
+  async function toggleMediaHistory(userId: number) {
+    if (expandedHistoryUserId === userId) {
+      setExpandedHistoryUserId(null);
+      return;
+    }
+    setExpandedHistoryUserId(userId);
+    setMediaHistory([]);
+    setHistoryLoading(true);
+    try {
+      const history = await apiFetch<MediaPlayHistoryItem[]>(`/api/users/${userId}/media-history`, token);
+      setMediaHistory(history);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de charger l’historique média.',
+      });
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
 
   async function handleCreateUser(e: React.FormEvent) {
     e.preventDefault();
@@ -434,14 +458,14 @@ export const UsersView: React.FC<UsersViewProps> = ({
                     const isSelf = u.id === currentUser.id;
                     const isChecked = selectedUserIds.includes(u.id);
                     return (
-                      <tr
-                        key={u.id}
-                        className={`transition-colors ${
-                          isChecked
-                            ? 'bg-sky-50/70 dark:bg-sky-950/30'
-                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
-                        }`}
-                      >
+                      <React.Fragment key={u.id}>
+                        <tr
+                          className={`transition-colors ${
+                            isChecked
+                              ? 'bg-sky-50/70 dark:bg-sky-950/30'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+                          }`}
+                        >
                         <td className="py-3 pr-3">
                           <input
                             type="checkbox"
@@ -492,6 +516,14 @@ export const UsersView: React.FC<UsersViewProps> = ({
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
+                              onClick={() => toggleMediaHistory(u.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-md font-medium cursor-pointer"
+                            >
+                              <Clock3 className="w-3 h-3" />
+                              <span>Historique</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => openEditModal(u)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-md font-medium cursor-pointer"
                             >
@@ -510,7 +542,35 @@ export const UsersView: React.FC<UsersViewProps> = ({
                             )}
                           </div>
                         </td>
-                      </tr>
+                        </tr>
+                        {expandedHistoryUserId === u.id && (
+                          <tr>
+                            <td colSpan={7} className="px-8 py-3 bg-slate-50 dark:bg-slate-950/60">
+                              <div className="font-medium text-slate-700 dark:text-slate-300 mb-2">
+                                10 derniers titres distincts · {u.displayName}
+                              </div>
+                              {historyLoading ? (
+                                <p className="text-slate-500 dark:text-slate-400">Chargement de l’historique...</p>
+                              ) : mediaHistory.length === 0 ? (
+                                <p className="text-slate-500 dark:text-slate-400">Aucune lecture enregistrée.</p>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  {mediaHistory.map((item) => (
+                                    <div key={item.id} className="flex items-center justify-between gap-4">
+                                      <span className="text-slate-800 dark:text-slate-200">
+                                        {item.title} <span className="text-slate-500">· {item.type === 'music' ? 'Musique' : 'Vidéo'}</span>
+                                      </span>
+                                      <time className="font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                        {new Date(item.playedAt).toLocaleString()}
+                                      </time>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })
                 )}
@@ -527,6 +587,36 @@ export const UsersView: React.FC<UsersViewProps> = ({
             Votre compte (<span className="font-mono">{currentUser.username}</span>) dispose du rôle Membre.
             Contactez un administrateur pour ajouter ou modifier d’autres utilisateurs.
           </p>
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={() => toggleMediaHistory(currentUser.id)}
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-lg cursor-pointer"
+            >
+              <Clock3 className="w-3.5 h-3.5" />
+              {expandedHistoryUserId === currentUser.id ? 'Masquer mon historique' : 'Voir mon historique média'}
+            </button>
+            {expandedHistoryUserId === currentUser.id && (
+              <div className="mt-3 space-y-2 text-xs">
+                {historyLoading ? (
+                  <p className="text-slate-500 dark:text-slate-400">Chargement de l’historique...</p>
+                ) : mediaHistory.length === 0 ? (
+                  <p className="text-slate-500 dark:text-slate-400">Aucune lecture enregistrée.</p>
+                ) : (
+                  mediaHistory.map((item) => (
+                    <div key={item.id} className="flex items-center justify-between gap-4">
+                      <span className="text-slate-800 dark:text-slate-200">
+                        {item.title} <span className="text-slate-500">· {item.type === 'music' ? 'Musique' : 'Vidéo'}</span>
+                      </span>
+                      <time className="font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {new Date(item.playedAt).toLocaleString()}
+                      </time>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         </section>
       )}
 

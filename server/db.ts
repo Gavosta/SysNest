@@ -108,6 +108,14 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS media_play_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    played_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, media_id)
+  );
+
   CREATE TABLE IF NOT EXISTS cloud_files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
