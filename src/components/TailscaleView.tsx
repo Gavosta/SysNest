@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { AuthUser, TailscaleConfig, TailscaleConnectionInfo } from '../types';
+import { IntegrationsView } from './IntegrationsView';
 
 interface TailscaleViewProps {
   token: string;
@@ -29,7 +30,7 @@ interface TailscaleResponse {
   connection: TailscaleConnectionInfo;
 }
 
-type SectionTab = 'guide' | 'releases' | 'config';
+type SectionTab = 'guide' | 'releases' | 'config' | 'integrations';
 
 const RELEASE_CHANGES = [
   'Mémorisation sécurisée de session et identifiants pour navigateur, Windows et APK Android',
@@ -275,6 +276,31 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
                 </span>
               )}
             </div>
+            <div className="mt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-sky-200 bg-sky-50 p-3 dark:border-sky-900 dark:bg-sky-950/30">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  URL Funnel détectée sur le serveur SysNest
+                </div>
+                <div className="mt-1 break-all font-mono text-xs text-sky-800 dark:text-sky-300">
+                  {connection?.serverFunnelUrl || 'Aucune URL CLI détectée sur ce serveur Windows'}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Détection exécutée par SysNest sur l’hôte Windows, pas sur le navigateur du poste client.
+                  {connection?.tailscaleCliFound
+                    ? connection.funnelActive ? ' Funnel actif.' : ' Tailscale est installé; aucun Funnel actif détecté.'
+                    : ' CLI Tailscale introuvable sur l’hôte.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={!connection?.serverFunnelUrl}
+                onClick={() => connection?.serverFunnelUrl && copyCmd('server-funnel-url', connection.serverFunnelUrl)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                {copiedKey === 'server-funnel-url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                Copier l’URL du serveur
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -370,7 +396,25 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
           <Shield className="w-3.5 h-3.5" />
           Paramètres Funnel &amp; URL HTTPS
         </button>
+        {currentUser.role === 'admin' && (
+          <button
+            type="button"
+            onClick={() => setSection('integrations')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              section === 'integrations'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5" />
+            Intégrations
+          </button>
+        )}
       </div>
+
+      {section === 'integrations' && currentUser.role === 'admin' && (
+        <IntegrationsView token={token} />
+      )}
 
       {/* SECTION 1: Illustrated Step-by-Step Tailscale Guide */}
       {section === 'guide' && (

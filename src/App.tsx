@@ -619,6 +619,7 @@ export default function App() {
           {activeTab === 'music' && (
             <MusicView
               token={token}
+              currentUserId={user.id}
               mediaItems={mediaItems}
               playback={playback}
               onSyncPlayback={handleSyncPlayback}

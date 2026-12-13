@@ -6,9 +6,11 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { readDiskUsage, readNetworkCounters, type NetworkCounters } from './server/systemTelemetry.ts';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db, CLOUD_DIR, MEDIA_DIR, createSqliteSnapshotBackup, getBackupSummary } from './server/db.ts';
+import { db, DATA_DIR, CLOUD_DIR, MEDIA_DIR, createSqliteSnapshotBackup, getBackupSummary } from './server/db.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -62,6 +64,106 @@ let previousNetworkSampleAt = 0;
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
+
+const PLAYON_INTEGRATION_PATH = path.join(DATA_DIR, 'playon-integration.json');
+
+interface PlayOnIntegrationConfig {
+  baseUrl: string;
+  token: string;
+}
+
+function readPlayOnIntegrationConfig(): PlayOnIntegrationConfig | null {
+  if (!fs.existsSync(PLAYON_INTEGRATION_PATH)) return null;
+  const parsed = JSON.parse(fs.readFileSync(PLAYON_INTEGRATION_PATH, 'utf8')) as Partial<PlayOnIntegrationConfig>;
+  if (typeof parsed.baseUrl !== 'string' || typeof parsed.token !== 'string') {
+    throw new Error('Configuration PlayOn invalide.');
+  }
+  return { baseUrl: parsed.baseUrl, token: parsed.token };
+}
+
+function writePlayOnIntegrationConfig(config: PlayOnIntegrationConfig): void {
+  fs.writeFileSync(PLAYON_INTEGRATION_PATH, JSON.stringify(config), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+function isPrivateIntegrationIp(address: string): boolean {
+  const normalized = address.toLowerCase().replace(/^::ffff:/, '');
+  if (net.isIPv4(normalized)) {
+    const [a, b] = normalized.split('.').map(Number);
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (net.isIPv6(normalized)) {
+    return normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd');
+  }
+  return false;
+}
+
+async function validatePlayOnBaseUrl(rawUrl: string): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('URL PlayOn invalide.');
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.pathname !== '/'
+  ) {
+    throw new Error('Utilisez une URL PlayOn HTTP(S) sans identifiants ni chemin.');
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (hostname === 'localhost' || hostname.endsWith('.ts.net') || hostname.endsWith('.local')) {
+    return parsed.origin;
+  }
+  if (net.isIP(hostname)) {
+    if (!isPrivateIntegrationIp(hostname)) {
+      throw new Error('PlayOn doit être sur le réseau local ou Tailscale.');
+    }
+    return parsed.origin;
+  }
+  const addresses = await dns.lookup(hostname, { all: true });
+  if (addresses.length === 0 || addresses.some((entry) => !isPrivateIntegrationIp(entry.address))) {
+    throw new Error('PlayOn doit résoudre vers une adresse du réseau local ou Tailscale.');
+  }
+  return parsed.origin;
+}
+
+async function fetchPlayOn(
+  config: PlayOnIntegrationConfig,
+  endpoint: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', 'application/json');
+    headers.set('Authorization', `Bearer ${config.token}`);
+    return await fetch(new URL(endpoint, `${config.baseUrl.replace(/\/+$/, '')}/`), {
+      ...init,
+      redirect: 'manual',
+      signal: controller.signal,
+      headers,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function forwardPlayOnResponse(response: Response, res: import('express').Response): Promise<void> {
+  const body = await response.text();
+  res.status(response.status);
+  const contentType = response.headers.get('content-type');
+  if (contentType) res.setHeader('Content-Type', contentType);
+  res.send(body);
+}
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -675,14 +777,25 @@ app.get('/api/users/:id/media-history', requireAuth, (req: AuthenticatedRequest,
     res.status(403).json({ error: 'Accès interdit à cet historique.' });
     return;
   }
+  const type = req.query.type;
+  if (type !== undefined && type !== 'music' && type !== 'video') {
+    res.status(400).json({ error: 'Type de média invalide.' });
+    return;
+  }
+  const requestedLimit = req.query.limit === undefined ? 10 : Number(req.query.limit);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1) {
+    res.status(400).json({ error: 'Limite d’historique invalide.' });
+    return;
+  }
+  const limit = Math.min(requestedLimit, 15);
   const rows = db.prepare(`
     SELECT m.id, m.title, m.type, h.played_at
     FROM media_play_history h
     JOIN media_items m ON m.id = h.media_id
-    WHERE h.user_id = ?
+    WHERE h.user_id = ? AND (? IS NULL OR m.type = ?)
     ORDER BY h.played_at DESC, h.id DESC
-    LIMIT 10
-  `).all(userId) as Array<{ id: number; title: string; type: 'video' | 'music'; played_at: string }>;
+    LIMIT ?
+  `).all(userId, type ?? null, type ?? null, limit) as Array<{ id: number; title: string; type: 'video' | 'music'; played_at: string }>;
   res.json(rows.map((row) => ({
     id: row.id,
     title: row.title,
@@ -1642,13 +1755,17 @@ app.put('/api/playback', requireAuth, (req: AuthenticatedRequest, res) => {
       `).run(req.user!.id, activeMediaId, new Date().toISOString());
       db.prepare(`
         DELETE FROM media_play_history
-        WHERE user_id = ? AND id NOT IN (
-          SELECT id FROM media_play_history
-          WHERE user_id = ?
-          ORDER BY played_at DESC, id DESC
-          LIMIT 10
-        )
-      `).run(req.user!.id, req.user!.id);
+        WHERE user_id = ?
+          AND media_id IN (SELECT id FROM media_items WHERE type = (SELECT type FROM media_items WHERE id = ?))
+          AND id NOT IN (
+            SELECT h.id
+            FROM media_play_history h
+            JOIN media_items m ON m.id = h.media_id
+            WHERE h.user_id = ? AND m.type = (SELECT type FROM media_items WHERE id = ?)
+            ORDER BY h.played_at DESC, h.id DESC
+            LIMIT 15
+          )
+      `).run(req.user!.id, activeMediaId, req.user!.id, activeMediaId);
     }
   });
   updatePlayback();
@@ -2084,6 +2201,282 @@ app.post('/api/containers/bulk-delete', requireAuth, (req: AuthenticatedRequest,
   res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
 });
 
+// ==================== APP INTEGRATIONS ====================
+app.get('/api/integrations/playon/config', requireAuth, requireAdmin, (_req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ configured: Boolean(config), baseUrl: config?.baseUrl || '' });
+});
+
+app.put('/api/integrations/playon/config', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const rawUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
+  const suppliedToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  let baseUrl: string;
+  try {
+    baseUrl = await validatePlayOnBaseUrl(rawUrl);
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'URL PlayOn invalide.' });
+    return;
+  }
+  const existing = readPlayOnIntegrationConfig();
+  const token = suppliedToken || existing?.token || '';
+  if (token.length < 32 || token.length > 256) {
+    res.status(400).json({ error: 'La clé de service PlayOn est requise et doit être valide.' });
+    return;
+  }
+  writePlayOnIntegrationConfig({ baseUrl, token });
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Intégrations', 'Connexion PlayOn configurée.');
+  res.json({ configured: true, baseUrl });
+});
+
+app.delete('/api/integrations/playon/config', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  if (fs.existsSync(PLAYON_INTEGRATION_PATH)) fs.unlinkSync(PLAYON_INTEGRATION_PATH);
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Intégrations', 'Connexion PlayOn supprimée.');
+  res.json({ configured: false });
+});
+
+app.get('/api/integrations/playon/status', requireAuth, requireAdmin, async (_req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  try {
+    const [healthResponse, rootsResponse] = await Promise.all([
+      fetchPlayOn(config, '/api/health'),
+      fetchPlayOn(config, '/api/admin/file-directories'),
+    ]);
+    if (!healthResponse.ok || !rootsResponse.ok) {
+      res.status(502).json({ error: `PlayOn répond avec HTTP ${!healthResponse.ok ? healthResponse.status : rootsResponse.status}.` });
+      return;
+    }
+    const health = await healthResponse.json() as { ok?: boolean; serverName?: string };
+    const roots = await rootsResponse.json() as { directories?: Array<{ path: string; label: string; kind: string }> };
+    res.json({
+      online: health.ok === true,
+      serverName: health.serverName || 'PlayOn',
+      roots: roots.directories || [],
+    });
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? `Connexion PlayOn impossible : ${error.message}` : 'Connexion PlayOn impossible.' });
+  }
+});
+
+app.get('/api/integrations/playon/library', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  const directory = typeof req.query.dir === 'string' ? req.query.dir : '';
+  const suffix = directory ? `?dir=${encodeURIComponent(directory)}` : '';
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, `/api/admin/directories/list${suffix}`), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Lecture de la bibliothèque PlayOn impossible.' });
+  }
+});
+
+app.post('/api/integrations/playon/library/directories', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, '/api/admin/directories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body),
+    }), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Création du dossier PlayOn impossible.' });
+  }
+});
+
+app.patch('/api/integrations/playon/library/directories', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, '/api/admin/directories', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body),
+    }), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Modification du dossier PlayOn impossible.' });
+  }
+});
+
+app.delete('/api/integrations/playon/library/directories', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, '/api/admin/directories', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body),
+    }), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Suppression du dossier PlayOn impossible.' });
+  }
+});
+
+app.post(
+  '/api/integrations/playon/library/upload',
+  requireAuth,
+  requireAdmin,
+  express.raw({ type: ['video/*', 'audio/*', 'application/octet-stream'], limit: '250mb' }),
+  async (req, res) => {
+    const config = readPlayOnIntegrationConfig();
+    if (!config) {
+      res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+      return;
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ error: 'Fichier vide ou manquant.' });
+      return;
+    }
+    const headers: Record<string, string> = {};
+    for (const header of ['content-type', 'x-media-title', 'x-media-filename', 'x-media-category', 'x-media-visibility', 'x-media-description', 'x-media-series', 'x-media-year', 'x-media-auto-enrich', 'x-media-target-directory']) {
+      const value = req.headers[header];
+      if (typeof value === 'string') headers[header] = value;
+    }
+    try {
+      await forwardPlayOnResponse(await fetchPlayOn(config, '/api/media/upload', {
+        method: 'POST',
+        headers,
+        body: new Blob([new Uint8Array(req.body)]),
+      }), res);
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : 'Import PlayOn impossible.' });
+    }
+  }
+);
+
+app.patch('/api/integrations/playon/library/media/:id', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  const id = String(req.params.id);
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    res.status(400).json({ error: 'Identifiant média PlayOn invalide.' });
+    return;
+  }
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, `/api/media/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body),
+    }), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Modification du média PlayOn impossible.' });
+  }
+});
+
+app.delete('/api/integrations/playon/library/media/:id', requireAuth, requireAdmin, async (req, res) => {
+  const config = readPlayOnIntegrationConfig();
+  const id = String(req.params.id);
+  if (!config) {
+    res.status(409).json({ error: 'Configurez d’abord la connexion PlayOn.' });
+    return;
+  }
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+    res.status(400).json({ error: 'Identifiant média PlayOn invalide.' });
+    return;
+  }
+  try {
+    await forwardPlayOnResponse(await fetchPlayOn(config, `/api/media/${encodeURIComponent(id)}?deleteFile=1`, {
+      method: 'DELETE',
+    }), res);
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Suppression du média PlayOn impossible.' });
+  }
+});
+
+function setStreamBridgeUsageCors(res: import('express').Response): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Max-Age', '600');
+}
+
+app.options('/api/integrations/streambridge/usage', (req, res) => {
+  setStreamBridgeUsageCors(res);
+  res.status(204).end();
+});
+
+app.post('/api/integrations/streambridge/usage', (req, res) => {
+  setStreamBridgeUsageCors(res);
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim() || '';
+  const row = db.prepare("SELECT value FROM app_meta WHERE key = 'streambridge_usage_token_hash'").get() as { value: string } | undefined;
+  if (!token || !row) {
+    res.status(401).json({ error: 'Clé StreamBridge invalide ou révoquée.' });
+    return;
+  }
+  const supplied = crypto.createHash('sha256').update(token).digest();
+  const expected = Buffer.from(row.value, 'hex');
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    res.status(401).json({ error: 'Clé StreamBridge invalide ou révoquée.' });
+    return;
+  }
+  const metrics = req.body;
+  const integerMetrics = ['trackCount', 'playlistCount', 'providerCount', 'uptimeSec'] as const;
+  if (
+    !metrics ||
+    typeof metrics.isPlaying !== 'boolean' ||
+    integerMetrics.some((key) => !Number.isInteger(metrics[key]) || metrics[key] < 0 || metrics[key] > 1_000_000_000)
+  ) {
+    res.status(400).json({ error: 'Métriques StreamBridge invalides.' });
+    return;
+  }
+  const report = {
+    trackCount: metrics.trackCount,
+    playlistCount: metrics.playlistCount,
+    providerCount: metrics.providerCount,
+    isPlaying: metrics.isPlaying,
+    uptimeSec: metrics.uptimeSec,
+    reportedAt: new Date().toISOString(),
+  };
+  db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('streambridge_usage', ?)").run(JSON.stringify(report));
+  res.status(202).json({ accepted: true });
+});
+
+app.get('/api/integrations/streambridge/usage/config', requireAuth, requireAdmin, (_req, res) => {
+  const tokenRow = db.prepare("SELECT value FROM app_meta WHERE key = 'streambridge_usage_token_hash'").get() as { value: string } | undefined;
+  const usageRow = db.prepare("SELECT value FROM app_meta WHERE key = 'streambridge_usage'").get() as { value: string } | undefined;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ configured: Boolean(tokenRow), hasReport: Boolean(usageRow) });
+});
+
+app.get('/api/integrations/streambridge/usage', requireAuth, requireAdmin, (_req, res) => {
+  const row = db.prepare("SELECT value FROM app_meta WHERE key = 'streambridge_usage'").get() as { value: string } | undefined;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(row ? JSON.parse(row.value) : null);
+});
+
+app.post('/api/integrations/streambridge/usage/key', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('streambridge_usage_token_hash', ?)").run(tokenHash);
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Intégrations', 'Clé de télémétrie StreamBridge renouvelée.');
+  res.status(201).json({ token });
+});
+
+app.delete('/api/integrations/streambridge/usage/key', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  db.prepare("DELETE FROM app_meta WHERE key = 'streambridge_usage_token_hash'").run();
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Intégrations', 'Clé de télémétrie StreamBridge révoquée.');
+  res.json({ revoked: true });
+});
+
 // ==================== TAILSCALE & FUNNEL CONFIG ====================
 app.get('/api/tailscale', requireAuth, async (req, res) => {
   let row = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown>;
@@ -2098,6 +2491,9 @@ app.get('/api/tailscale', requireAuth, async (req, res) => {
 
   const detectedHostname = headerTs.hostname || cliTs.dnsName || null;
   const detectedFunnelPort = headerTs.port || cliTs.funnelPort || null;
+  const serverFunnelUrl = cliTs.funnelActive && cliTs.dnsName
+    ? `https://${cliTs.dnsName}${cliTs.funnelPort && cliTs.funnelPort !== 443 ? `:${cliTs.funnelPort}` : ''}`
+    : null;
 
   // Auto-replace default placeholder hostname when a real Tailscale MagicDNS host is detected
   const currentConfiguredHost = String(row.tailnet_hostname || '');
@@ -2142,6 +2538,7 @@ app.get('/api/tailscale', requireAuth, async (req, res) => {
       detectedTailscale,
       detectedHostname,
       detectedUrl,
+      serverFunnelUrl,
       tailscaleCliFound: cliTs.cliFound,
       funnelActive: cliTs.funnelActive || detectedTailscale,
       detectedFunnelPort,

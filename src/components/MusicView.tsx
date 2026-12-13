@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Music, Play, Pause, Volume2, Upload, Star, Trash2, Speaker } from 'lucide-react';
+import { Music, Play, Pause, Volume2, Upload, Star, Trash2, Speaker, Clock3 } from 'lucide-react';
 import { apiFetch, formatDuration } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
-import type { MediaItem, PlaybackSyncState } from '../types';
+import type { MediaItem, MediaPlayHistoryItem, PlaybackSyncState } from '../types';
 
 interface MusicViewProps {
   token: string;
+  currentUserId: number;
   mediaItems: MediaItem[];
   playback: PlaybackSyncState | null;
   onSyncPlayback: (patch: Partial<PlaybackSyncState>) => Promise<void>;
@@ -14,19 +15,21 @@ interface MusicViewProps {
 
 export const MusicView: React.FC<MusicViewProps> = ({
   token,
+  currentUserId,
   mediaItems,
   playback,
   onSyncPlayback,
   onMediaRefresh,
 }) => {
   const tracks = mediaItems.filter((m) => m.type === 'music');
-  const activeTrack =
-    tracks.find((t) => t.id === playback?.activeMediaId) || tracks[0] || null;
+  const activeTrack = tracks.find((t) => t.id === playback?.activeMediaId) || null;
   const isPlaying = Boolean(activeTrack && playback?.activeMediaId === activeTrack.id && playback.isPlaying);
 
   const [uploading, setUploading] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([]);
+  const [history, setHistory] = useState<MediaPlayHistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -34,6 +37,28 @@ export const MusicView: React.FC<MusicViewProps> = ({
     const valid = new Set(tracks.map((t) => t.id));
     setSelectedTrackIds((prev) => prev.filter((id) => valid.has(id)));
   }, [mediaItems]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<MediaPlayHistoryItem[]>(
+      `/api/users/${currentUserId}/media-history?type=music&limit=15`,
+      token
+    )
+      .then((items) => {
+        if (!cancelled) {
+          setHistory(items);
+          setHistoryError(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setHistoryError(error instanceof Error ? error.message : 'Impossible de charger l’historique.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, currentUserId, playback?.activeMediaId, playback?.isPlaying]);
 
   // Subtle Web Audio harmonic synthesizer when playing a seeded track without physical MP3
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -275,6 +300,47 @@ export const MusicView: React.FC<MusicViewProps> = ({
           )}
         </section>
       )}
+      {!activeTrack && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
+          <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400">
+            <Music className="w-5 h-5" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                Aucune piste en cours de lecture
+              </h2>
+              <p className="mt-1 text-xs">Lancez une piste de la bibliothèque pour afficher son titre ici.</p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+        <div className="flex items-center gap-2">
+          <Clock3 className="w-4 h-4 text-sky-700 dark:text-sky-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Historique récent · 15 dernières pistes
+          </h2>
+        </div>
+        {historyError ? (
+          <p role="alert" className="text-xs text-red-600 dark:text-red-400">{historyError}</p>
+        ) : history.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400">Aucune piste jouée récemment.</p>
+        ) : (
+          <ol className="divide-y divide-slate-100 dark:divide-slate-800">
+            {history.slice(0, 15).map((item, index) => (
+              <li key={item.id} className="flex items-center justify-between gap-4 py-2 text-xs">
+                <span className="min-w-0 truncate text-slate-800 dark:text-slate-200">
+                  <span className="mr-2 font-mono text-slate-400">{index + 1}.</span>
+                  {item.title}
+                </span>
+                <time className="shrink-0 text-slate-500 dark:text-slate-400">
+                  {new Date(item.playedAt).toLocaleString()}
+                </time>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
 
       {/* Upload & Search Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">

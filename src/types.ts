@@ -117,6 +117,13 @@ export interface PlaybackSyncState {
   updatedAt: string;
 }
 
+export interface MediaPlayHistoryItem {
+  id: number;
+  title: string;
+  type: 'video' | 'music';
+  playedAt: string;
+}
+
 export interface CloudFile {
   id: number;
   name: string;
@@ -265,6 +272,7 @@ export interface TailscaleConnectionInfo {
   detectedTailscale: boolean;
   detectedHostname: string | null;
   detectedUrl: string | null;
+  serverFunnelUrl: string | null;
   tailscaleCliFound: boolean;
   funnelActive: boolean;
   detectedFunnelPort: number | null;
