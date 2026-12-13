@@ -1,22 +1,35 @@
-import React, { useState } from 'react';
-import { Monitor, Smartphone, Cpu, HardDrive, Activity, ArrowUpRight, Wifi } from 'lucide-react';
-import { formatBytes, formatUptime } from '../lib/api';
+import React, { useEffect, useState } from 'react';
+import { Monitor, Smartphone, Cpu, Activity, ArrowUpRight, Wifi } from 'lucide-react';
+import { apiFetch, formatBytes, formatUptime } from '../lib/api';
+import { SelectionBar } from './SelectionBar';
 import type { ActivityLog, ConnectedClient, DashboardAnalytics } from '../types';
 
 interface AnalyticsViewProps {
+  token: string;
   analytics: DashboardAnalytics | null;
   logs: ActivityLog[];
   connectedClients: ConnectedClient[];
-  onNavigate: (tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'music' | 'cloud' | 'tailscale') => void;
+  onNavigate: (
+    tab: 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'music' | 'cloud' | 'containers' | 'tailscale' | 'users'
+  ) => void;
+  onRefreshLogs: () => Promise<void>;
 }
 
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
+  token,
   analytics,
   logs,
   connectedClients,
   onNavigate,
+  onRefreshLogs,
 }) => {
   const [hoveredHour, setHoveredHour] = useState<string | null>(null);
+  const [selectedLogIds, setSelectedLogIds] = useState<number[]>([]);
+
+  useEffect(() => {
+    const validIds = new Set(logs.map((l) => l.id));
+    setSelectedLogIds((prev) => prev.filter((id) => validIds.has(id)));
+  }, [logs]);
 
   if (!analytics) {
     return (
@@ -33,7 +46,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   const { telemetry, counts, trafficSeries, storageBreakdown } = analytics;
   const maxTraffic = Math.max(
-    100,
+    10,
     ...trafficSeries.map((d) => d.streamingMbps + d.cloudMbps + d.iotMbps)
   );
   const activeBar = hoveredHour
@@ -141,9 +154,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <div className="grid grid-cols-7 gap-3 items-end h-48 border-b border-slate-200 dark:border-slate-800 pb-3">
                 {trafficSeries.map((pt) => {
                   const total = pt.streamingMbps + pt.cloudMbps + pt.iotMbps;
-                  const hStream = Math.max(4, Math.round((pt.streamingMbps / maxTraffic) * 168));
-                  const hCloud = Math.max(4, Math.round((pt.cloudMbps / maxTraffic) * 168));
-                  const hIot = Math.max(3, Math.round((pt.iotMbps / maxTraffic) * 168));
+                  const hStream = pt.streamingMbps > 0 ? Math.max(4, Math.round((pt.streamingMbps / maxTraffic) * 168)) : 0;
+                  const hCloud = pt.cloudMbps > 0 ? Math.max(4, Math.round((pt.cloudMbps / maxTraffic) * 168)) : 0;
+                  const hIot = pt.iotMbps > 0 ? Math.max(3, Math.round((pt.iotMbps / maxTraffic) * 168)) : 0;
                   const isFocused = hoveredHour === pt.hour;
                   return (
                     <button
@@ -329,23 +342,68 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       </div>
 
       {/* Unified Activity Stream */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-        <div className="flex items-center justify-between mb-4">
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-slate-500" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Journal centralisé en temps réel
             </h2>
           </div>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Windows · Mobile · Tapo · Alexa · Cloud
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Windows · Mobile · Tapo · Alexa · Cloud
+            </span>
+            {logs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const allSelected = logs.every((l) => selectedLogIds.includes(l.id));
+                  setSelectedLogIds(allSelected ? [] : logs.map((l) => l.id));
+                }}
+                className="px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {logs.every((l) => selectedLogIds.includes(l.id)) ? 'Tout désélectionner' : 'Tout sélectionner'}
+              </button>
+            )}
+          </div>
         </div>
+
+        <SelectionBar
+          selectedCount={selectedLogIds.length}
+          totalVisibleCount={logs.length}
+          allVisibleSelected={logs.length > 0 && logs.every((l) => selectedLogIds.includes(l.id))}
+          onToggleSelectAll={() => {
+            const allSelected = logs.every((l) => selectedLogIds.includes(l.id));
+            setSelectedLogIds(allSelected ? [] : logs.map((l) => l.id));
+          }}
+          onClearSelection={() => setSelectedLogIds([])}
+          onDeleteSelected={async () => {
+            await apiFetch('/api/activity-logs/bulk-delete', token, {
+              method: 'POST',
+              body: JSON.stringify({ ids: selectedLogIds }),
+            });
+            setSelectedLogIds([]);
+            await onRefreshLogs();
+          }}
+        />
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <th className="py-2.5 pr-3 w-8">
+                  <input
+                    type="checkbox"
+                    aria-label="Sélectionner toutes les entrées du journal"
+                    checked={logs.length > 0 && logs.every((l) => selectedLogIds.includes(l.id))}
+                    onChange={() => {
+                      const allSelected = logs.length > 0 && logs.every((l) => selectedLogIds.includes(l.id));
+                      setSelectedLogIds(allSelected ? [] : logs.map((l) => l.id));
+                    }}
+                    className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                  />
+                </th>
                 <th className="py-2.5 pr-4">Horodatage</th>
                 <th className="py-2.5 pr-4">Source</th>
                 <th className="py-2.5 pr-4">Domaine</th>
@@ -355,27 +413,50 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="py-6 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={5} className="py-6 text-center text-slate-500 dark:text-slate-400">
                     Aucune activité enregistrée pour le moment.
                   </td>
                 </tr>
               ) : (
-                logs.map((log) => (
-                  <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {log.createdAt.replace('T', ' ').slice(0, 19)}
-                    </td>
-                    <td className="py-2.5 pr-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {log.actor} · {log.clientType}
-                    </td>
-                    <td className="py-2.5 pr-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                      {log.category}
-                    </td>
-                    <td className="py-2.5 text-slate-900 dark:text-slate-100">
-                      {log.message}
-                    </td>
-                  </tr>
-                ))
+                logs.map((log) => {
+                  const isChecked = selectedLogIds.includes(log.id);
+                  return (
+                    <tr
+                      key={log.id}
+                      className={`transition-colors ${
+                        isChecked
+                          ? 'bg-sky-50/70 dark:bg-sky-950/30'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <td className="py-2.5 pr-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Sélectionner l’événement ${log.id}`}
+                          checked={isChecked}
+                          onChange={() =>
+                            setSelectedLogIds((prev) =>
+                              prev.includes(log.id) ? prev.filter((id) => id !== log.id) : [...prev, log.id]
+                            )
+                          }
+                          className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {log.createdAt.replace('T', ' ').slice(0, 19)}
+                      </td>
+                      <td className="py-2.5 pr-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {log.actor} · {log.clientType}
+                      </td>
+                      <td className="py-2.5 pr-4 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                        {log.category}
+                      </td>
+                      <td className="py-2.5 text-slate-900 dark:text-slate-100">
+                        {log.message}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

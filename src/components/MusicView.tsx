@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Music, Play, Pause, Volume2, Upload, Star, Trash2, Speaker } from 'lucide-react';
 import { apiFetch, formatDuration } from '../lib/api';
+import { SelectionBar } from './SelectionBar';
 import type { MediaItem, PlaybackSyncState } from '../types';
 
 interface MusicViewProps {
@@ -25,8 +26,14 @@ export const MusicView: React.FC<MusicViewProps> = ({
 
   const [uploading, setUploading] = useState(false);
   const [search, setSearch] = useState('');
+  const [selectedTrackIds, setSelectedTrackIds] = useState<number[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const valid = new Set(tracks.map((t) => t.id));
+    setSelectedTrackIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [mediaItems]);
 
   // Subtle Web Audio harmonic synthesizer when playing a seeded track without physical MP3
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -271,13 +278,29 @@ export const MusicView: React.FC<MusicViewProps> = ({
 
       {/* Upload & Search Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Rechercher un titre ou artiste..."
-          className="w-full sm:w-64 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
-        />
+        <div className="flex flex-wrap items-center gap-2.5">
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Rechercher un titre ou artiste..."
+            className="w-full sm:w-64 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100"
+          />
+          {filtered.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const allSelected = filtered.every((t) => selectedTrackIds.includes(t.id));
+                setSelectedTrackIds(allSelected ? [] : filtered.map((t) => t.id));
+              }}
+              className="px-3 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {filtered.every((t) => selectedTrackIds.includes(t.id))
+                ? 'Tout désélectionner'
+                : 'Tout sélectionner'}
+            </button>
+          )}
+        </div>
 
         <div>
           <input
@@ -299,13 +322,47 @@ export const MusicView: React.FC<MusicViewProps> = ({
         </div>
       </div>
 
+      <SelectionBar
+        selectedCount={selectedTrackIds.length}
+        totalVisibleCount={filtered.length}
+        allVisibleSelected={
+          filtered.length > 0 && filtered.every((t) => selectedTrackIds.includes(t.id))
+        }
+        onToggleSelectAll={() => {
+          const allSelected = filtered.every((t) => selectedTrackIds.includes(t.id));
+          setSelectedTrackIds(allSelected ? [] : filtered.map((t) => t.id));
+        }}
+        onClearSelection={() => setSelectedTrackIds([])}
+        onDeleteSelected={async () => {
+          await apiFetch('/api/media/bulk-delete', token, {
+            method: 'POST',
+            body: JSON.stringify({ ids: selectedTrackIds }),
+          });
+          setSelectedTrackIds([]);
+          await onMediaRefresh();
+        }}
+      />
+
       {/* Tracklist Table */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                <th className="py-3 px-4 w-12">#</th>
+                <th className="py-3 pl-4 pr-2 w-8">
+                  <input
+                    type="checkbox"
+                    aria-label="Sélectionner toutes les pistes"
+                    checked={filtered.length > 0 && filtered.every((t) => selectedTrackIds.includes(t.id))}
+                    onChange={() => {
+                      const allSelected =
+                        filtered.length > 0 && filtered.every((t) => selectedTrackIds.includes(t.id));
+                      setSelectedTrackIds(allSelected ? [] : filtered.map((t) => t.id));
+                    }}
+                    className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                  />
+                </th>
+                <th className="py-3 px-3 w-12">#</th>
                 <th className="py-3 pr-4">Titre</th>
                 <th className="py-3 pr-4">Artiste · Album</th>
                 <th className="py-3 pr-4">Format</th>
@@ -314,46 +371,44 @@ export const MusicView: React.FC<MusicViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-              {filtered.map((t, idx) => {
-                const selected = activeTrack?.id === t.id;
-                return (
-                  <tr
-                    key={t.id}
-                    className={`transition-colors ${
-                      selected
-                        ? 'bg-sky-50/60 dark:bg-sky-950/30'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
-                  >
-                    <td className="py-3 px-4 font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      {idx + 1}
-                    </td>
-                    <td className="py-3 pr-4 font-medium text-slate-900 dark:text-slate-100">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onSyncPlayback({
-                            activeMediaId: t.id,
-                            isPlaying: selected ? !isPlaying : true,
-                            positionSec: selected ? (playback?.positionSec ?? 0) : 0,
-                          })
-                        }
-                        className="text-left hover:text-sky-700 dark:hover:text-sky-400 cursor-pointer"
-                      >
-                        {t.title}
-                      </button>
-                    </td>
-                    <td className="py-3 pr-4 text-slate-600 dark:text-slate-400">
-                      {t.artistOrDirector} · {t.albumOrSeries}
-                    </td>
-                    <td className="py-3 pr-4 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {t.resolutionOrBitrate}
-                    </td>
-                    <td className="py-3 pr-4 font-mono tabular-nums text-right text-slate-600 dark:text-slate-400">
-                      {formatDuration(t.durationSec)}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-2">
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                    Aucune piste audio disponible.
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((t, idx) => {
+                  const selected = activeTrack?.id === t.id;
+                  const isChecked = selectedTrackIds.includes(t.id);
+                  return (
+                    <tr
+                      key={t.id}
+                      className={`transition-colors ${
+                        isChecked
+                          ? 'bg-sky-50/70 dark:bg-sky-950/40'
+                          : selected
+                          ? 'bg-sky-50/40 dark:bg-sky-950/20'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <td className="py-3 pl-4 pr-2">
+                        <input
+                          type="checkbox"
+                          aria-label={`Sélectionner ${t.title}`}
+                          checked={isChecked}
+                          onChange={() =>
+                            setSelectedTrackIds((prev) =>
+                              prev.includes(t.id) ? prev.filter((id) => id !== t.id) : [...prev, t.id]
+                            )
+                          }
+                          className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-3 px-3 font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {idx + 1}
+                      </td>
+                      <td className="py-3 pr-4 font-medium text-slate-900 dark:text-slate-100">
                         <button
                           type="button"
                           onClick={() =>
@@ -363,32 +418,58 @@ export const MusicView: React.FC<MusicViewProps> = ({
                               positionSec: selected ? (playback?.positionSec ?? 0) : 0,
                             })
                           }
-                          className="p-1.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer"
-                          aria-label={`Lire ${t.title}`}
+                          className="text-left hover:text-sky-700 dark:hover:text-sky-400 cursor-pointer"
                         >
-                          {selected && isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                          {t.title}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleFavorite(t)}
-                          className={`p-1 cursor-pointer ${t.isFavorite ? 'text-amber-500' : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'}`}
-                          aria-label="Favori"
-                        >
-                          <Star className="w-3.5 h-3.5" fill={t.isFavorite ? 'currentColor' : 'none'} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteTrack(t.id)}
-                          className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                          aria-label="Supprimer piste"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                      </td>
+                      <td className="py-3 pr-4 text-slate-600 dark:text-slate-400">
+                        {t.artistOrDirector} · {t.albumOrSeries}
+                      </td>
+                      <td className="py-3 pr-4 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {t.resolutionOrBitrate}
+                      </td>
+                      <td className="py-3 pr-4 font-mono tabular-nums text-right text-slate-600 dark:text-slate-400">
+                        {formatDuration(t.durationSec)}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSyncPlayback({
+                                activeMediaId: t.id,
+                                isPlaying: selected ? !isPlaying : true,
+                                positionSec: selected ? (playback?.positionSec ?? 0) : 0,
+                              })
+                            }
+                            className="p-1.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer"
+                            aria-label={`Lire ${t.title}`}
+                          >
+                            {selected && isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleFavorite(t)}
+                            className={`p-1 cursor-pointer ${t.isFavorite ? 'text-amber-500' : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'}`}
+                            aria-label="Favori"
+                          >
+                            <Star className="w-3.5 h-3.5" fill={t.isFavorite ? 'currentColor' : 'none'} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteTrack(t.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                            aria-label="Supprimer piste"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>

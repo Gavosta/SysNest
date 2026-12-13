@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Power,
   Lightbulb,
@@ -10,13 +10,28 @@ import {
   Trash2,
   X,
   Radio,
+  Radar,
+  KeyRound,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
-import type { AlexaRoutine, DeviceBrand, DeviceCategory, HomeDevice, QosPriority } from '../types';
+import { SelectionBar } from './SelectionBar';
+import type {
+  AlexaRoutine,
+  DeviceBrand,
+  DeviceCategory,
+  DeviceSource,
+  HomeDevice,
+  IntegrationsStatus,
+  NetworkScanSummary,
+  QosPriority,
+} from '../types';
 
 interface DomoticsViewProps {
   devices: HomeDevice[];
   routines: AlexaRoutine[];
-  onUpdateDevice: (id: number, patch: Partial<HomeDevice>) => Promise<void>;
+  integrations: IntegrationsStatus | null;
+  onUpdateDevice: (id: number, patch: Partial<HomeDevice & { authPass?: string }>) => Promise<void>;
   onCreateDevice: (payload: {
     name: string;
     brand: DeviceBrand;
@@ -27,23 +42,70 @@ interface DomoticsViewProps {
     wifiBand: string;
   }) => Promise<void>;
   onDeleteDevice: (id: number) => Promise<void>;
+  onBulkDeleteDevices: (ids: number[]) => Promise<void>;
   onRunRoutine: (id: number) => Promise<void>;
+  onScanNetwork: () => Promise<NetworkScanSummary>;
+  onSyncTapo: (email: string, password: string) => Promise<{
+    ok: boolean;
+    syncedCount: number;
+    addedCount: number;
+    updatedCount: number;
+    tapoFound: number;
+    camerasFound: number;
+  }>;
+  onSaveIntegrations: (payload: {
+    tapoEmail?: string;
+    tapoPassword?: string;
+    cameraDefaultUser?: string;
+    cameraDefaultPass?: string;
+  }) => Promise<void>;
 }
 
 type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
 
+function formatSourceLabel(source: DeviceSource, model: string): string {
+  const base =
+    source === 'tapo_cloud'
+      ? 'Tapo Cloud + LAN'
+      : source === 'kasa_lan'
+      ? 'TP-Link Kasa LAN'
+      : source === 'onvif'
+      ? 'ONVIF Wi-Fi'
+      : source === 'lan_scan'
+      ? 'Scan Wi-Fi Local'
+      : 'Ajout manuel';
+  return model ? `${base} · ${model}` : base;
+}
+
 export const DomoticsView: React.FC<DomoticsViewProps> = ({
   devices,
   routines,
+  integrations,
   onUpdateDevice,
   onCreateDevice,
   onDeleteDevice,
+  onBulkDeleteDevices,
   onRunRoutine,
+  onScanNetwork,
+  onSyncTapo,
+  onSaveIntegrations,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
+  const [selectedDeviceIds, setSelectedDeviceIds] = useState<number[]>([]);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showTapoModal, setShowTapoModal] = useState(false);
   const [runningRoutineId, setRunningRoutineId] = useState<number | null>(null);
+
+  // Discovery & Tapo sync state
+  const [scanning, setScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<NetworkScanSummary | null>(null);
+  const [syncMessage, setSyncMessage] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [tapoEmail, setTapoEmail] = useState(integrations?.tapoEmail || '');
+  const [tapoPassword, setTapoPassword] = useState('');
+  const [camDefUser, setCamDefUser] = useState(integrations?.cameraDefaultUser || '');
+  const [camDefPass, setCamDefPass] = useState('');
+  const [syncingTapo, setSyncingTapo] = useState(false);
 
   // Add Device form state
   const [newName, setNewName] = useState('');
@@ -54,18 +116,111 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [newMac, setNewMac] = useState('50:91:E3:44:12:90');
   const [newBand, setNewBand] = useState('2.4 GHz');
 
+  useEffect(() => {
+    const valid = new Set(devices.map((d) => d.id));
+    setSelectedDeviceIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [devices]);
+
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) =>
     !query ||
     d.name.toLowerCase().includes(query) ||
     d.room.toLowerCase().includes(query) ||
-    d.ipAddress.toLowerCase().includes(query);
+    d.ipAddress.toLowerCase().includes(query) ||
+    d.model.toLowerCase().includes(query);
 
   const tapoDevices = devices.filter((d) => d.brand === 'tapo' && matchesSearch(d));
   const networkDevices = devices.filter(
-    (d) => (d.brand === 'tplink' || d.brand === 'wifi_client' || d.brand === 'tapo' || d.brand === 'alexa' || d.brand === 'camera') && matchesSearch(d)
+    (d) =>
+      (d.brand === 'tplink' ||
+        d.brand === 'wifi_client' ||
+        d.brand === 'tapo' ||
+        d.brand === 'alexa' ||
+        d.brand === 'camera') &&
+      matchesSearch(d)
   );
   const alexaDevices = devices.filter((d) => d.brand === 'alexa' && matchesSearch(d));
+
+  const visibleSelectableIds = useMemo(() => {
+    const ids = new Set<number>();
+    if (filter === 'all' || filter === 'tapo') {
+      tapoDevices.forEach((d) => ids.add(d.id));
+    }
+    if (filter === 'all' || filter === 'alexa') {
+      alexaDevices.forEach((d) => ids.add(d.id));
+    }
+    if (filter === 'all' || filter === 'network') {
+      networkDevices.forEach((d) => ids.add(d.id));
+    }
+    return Array.from(ids);
+  }, [filter, tapoDevices, alexaDevices, networkDevices]);
+
+  function toggleDeviceSelected(id: number) {
+    setSelectedDeviceIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
+
+  async function handleRunScan() {
+    setScanning(true);
+    setSyncMessage(null);
+    try {
+      const summary = await onScanNetwork();
+      setScanResult(summary);
+      if (summary.discoveredCount > 0) {
+        setSyncMessage({
+          type: 'ok',
+          text: `${summary.discoveredCount} appareil(s) détecté(s) sur le Wi-Fi local (${summary.tapoCount} Tapo, ${summary.cameraCount} caméras, ${summary.tplinkCount} TP-Link).`,
+        });
+      } else if (summary.isCloudSandbox) {
+        setSyncMessage({
+          type: 'error',
+          text: 'Hôte Cloud distant détecté : ce serveur ne se trouve pas sur votre Wi-Fi local. Connectez votre compte TP-Link Tapo ou lancez SysNest sur votre PC Windows.',
+        });
+      } else {
+        setSyncMessage({
+          type: 'error',
+          text: `Aucun appareil trouvé sur ${summary.scannedSubnets.join(', ') || 'le réseau'}. Utilisez la synchronisation Compte TP-Link Tapo ou vérifiez le pare-feu Windows.`,
+        });
+      }
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erreur lors du scan réseau.',
+      });
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function handleTapoSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setSyncingTapo(true);
+    setSyncMessage(null);
+    try {
+      if (camDefUser.trim() || camDefPass) {
+        await onSaveIntegrations({
+          cameraDefaultUser: camDefUser.trim(),
+          cameraDefaultPass: camDefPass,
+        });
+      }
+      const res = await onSyncTapo(tapoEmail.trim(), tapoPassword);
+      setSyncMessage({
+        type: 'ok',
+        text: `Compte TP-Link Tapo synchronisé : ${res.syncedCount} appareil(s) importé(s) (${res.tapoFound} prises/ampoules/capteurs, ${res.camerasFound} caméras).`,
+      });
+      setShowTapoModal(false);
+      setTapoPassword('');
+      setCamDefPass('');
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Échec de synchronisation Tapo.',
+      });
+    } finally {
+      setSyncingTapo(false);
+    }
+  }
 
   async function handleAddSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -93,7 +248,72 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   }
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
+      {/* Discovery & TP-Link Tapo Integration Panel */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Détection Wi-Fi Locale &amp; Compte TP-Link Tapo
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {integrations?.isCloudSandbox
+                ? 'Hôte Cloud détecté : utilisez votre compte TP-Link Tapo pour lister vos appareils, ou exécutez SysNest sur votre PC Windows pour le scan Wi-Fi local (TDP 20002, Kasa 9999, ONVIF 3702).'
+                : `Sous-réseau(x) Wi-Fi détecté(s) : ${integrations?.localSubnets.map((s) => s.cidr).join(', ') || 'Aucun'}. Scannez le réseau local ou liez votre compte TP-Link ID.`}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={handleRunScan}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
+            >
+              <Radar className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+              <span>{scanning ? 'Scan Wi-Fi en cours...' : 'Scanner le Wi-Fi local'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setTapoEmail(integrations?.tapoEmail || '');
+                setCamDefUser(integrations?.cameraDefaultUser || '');
+                setShowTapoModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{integrations?.hasTapoPassword ? 'Compte Tapo lié' : 'Connecter compte TP-Link Tapo'}</span>
+            </button>
+          </div>
+        </div>
+
+        {syncMessage && (
+          <div
+            role="status"
+            className={`flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border text-xs ${
+              syncMessage.type === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
+            }`}
+          >
+            {syncMessage.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span>{syncMessage.text}</span>
+          </div>
+        )}
+
+        {scanResult && scanResult.notes.length > 0 && !syncMessage && (
+          <div className="text-xs text-slate-600 dark:text-slate-400">
+            {scanResult.notes.join(' ')}
+          </div>
+        )}
+      </section>
+
       {/* Toolbar: Segmented Filter + Search + Add */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
@@ -120,7 +340,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <input
             type="search"
             value={search}
@@ -128,16 +348,52 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             placeholder="Filtrer par nom, pièce ou IP..."
             className="w-full sm:w-56 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-600"
           />
+          {visibleSelectableIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const allSelected = visibleSelectableIds.every((id) =>
+                  selectedDeviceIds.includes(id)
+                );
+                setSelectedDeviceIds(allSelected ? [] : visibleSelectableIds);
+              }}
+              className="px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {visibleSelectableIds.every((id) => selectedDeviceIds.includes(id))
+                ? 'Tout désélectionner'
+                : 'Tout sélectionner'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowAddModal(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            Ajouter appareil
+            Ajout manuel
           </button>
         </div>
       </div>
+
+      <SelectionBar
+        selectedCount={selectedDeviceIds.length}
+        totalVisibleCount={visibleSelectableIds.length}
+        allVisibleSelected={
+          visibleSelectableIds.length > 0 &&
+          visibleSelectableIds.every((id) => selectedDeviceIds.includes(id))
+        }
+        onToggleSelectAll={() => {
+          const allSelected = visibleSelectableIds.every((id) =>
+            selectedDeviceIds.includes(id)
+          );
+          setSelectedDeviceIds(allSelected ? [] : visibleSelectableIds);
+        }}
+        onClearSelection={() => setSelectedDeviceIds([])}
+        onDeleteSelected={async () => {
+          await onBulkDeleteDevices(selectedDeviceIds);
+          setSelectedDeviceIds([]);
+        }}
+      />
 
       {/* Tapo Accessories Section */}
       {(filter === 'all' || filter === 'tapo') && (
@@ -145,10 +401,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
           <div className="flex items-baseline justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Accessoires TP-Link Tapo
+                Accessoires TP-Link Tapo &amp; Kasa
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prises connectées P110 · Ampoules L530 · Capteurs T100 sur Wi-Fi local
+                Prises connectées P100/P110 · Ampoules L530 · Capteurs T100 sur Wi-Fi local
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -156,98 +412,123 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {tapoDevices.map((d) => (
-              <div
-                key={d.id}
-                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      {d.category === 'bulb' ? (
-                        <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                      ) : d.category === 'sensor' ? (
-                        <Radio className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
-                      ) : (
-                        <Plug className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
-                      )}
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {d.name}
-                      </h3>
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      <span>{d.room}</span>
-                      <span className="mx-1.5" aria-hidden="true">·</span>
-                      <span>{d.ipAddress}</span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onUpdateDevice(d.id, { isOn: !d.isOn })}
-                    aria-label={`Basculer ${d.name}`}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      d.isOn
-                        ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
+          {tapoDevices.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Aucun accessoire Tapo enregistré. Lancez un scan Wi-Fi local ou connectez votre compte TP-Link Tapo ci-dessus.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {tapoDevices.map((d) => {
+                const isChecked = selectedDeviceIds.includes(d.id);
+                return (
+                  <div
+                    key={d.id}
+                    className={`bg-white dark:bg-slate-900 border rounded-xl p-5 flex flex-col justify-between space-y-4 transition-colors ${
+                      isChecked
+                        ? 'border-sky-600 dark:border-sky-500 ring-1 ring-sky-600/20'
+                        : 'border-slate-200 dark:border-slate-800'
                     }`}
                   >
-                    <Power className="w-3.5 h-3.5" />
-                    {d.isOn ? 'Actif' : 'Arrêt'}
-                  </button>
-                </div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          aria-label={`Sélectionner ${d.name}`}
+                          checked={isChecked}
+                          onChange={() => toggleDeviceSelected(d.id)}
+                          className="mt-0.5 rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            {d.category === 'bulb' ? (
+                              <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                            ) : d.category === 'sensor' ? (
+                              <Radio className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+                            ) : (
+                              <Plug className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
+                            )}
+                            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {d.name}
+                            </h3>
+                          </div>
+                          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+                            <span>{d.room}</span>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
+                            <span>{d.ipAddress}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                            {formatSourceLabel(d.source, d.model)}
+                          </div>
+                        </div>
+                      </div>
 
-                {d.category === 'bulb' && (
-                  <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <div>
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-slate-600 dark:text-slate-400">Luminosité</span>
-                        <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.brightness}%</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={5}
-                        max={100}
-                        value={d.brightness}
-                        onChange={(e) => onUpdateDevice(d.id, { brightness: Number(e.target.value), isOn: true })}
-                        className="w-full accent-sky-700 cursor-pointer"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => onUpdateDevice(d.id, { isOn: !d.isOn })}
+                        aria-label={`Basculer ${d.name}`}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          d.isOn
+                            ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        {d.isOn ? 'Actif' : 'Arrêt'}
+                      </button>
                     </div>
-                    <div>
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-slate-600 dark:text-slate-400">Température couleur</span>
-                        <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.colorTemp} K</span>
+
+                  {d.category === 'bulb' && (
+                    <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <div>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-slate-600 dark:text-slate-400">Luminosité</span>
+                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.brightness}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={5}
+                          max={100}
+                          value={d.brightness}
+                          onChange={(e) => onUpdateDevice(d.id, { brightness: Number(e.target.value), isOn: true })}
+                          className="w-full accent-sky-700 cursor-pointer"
+                        />
                       </div>
-                      <input
-                        type="range"
-                        min={2500}
-                        max={6500}
-                        step={100}
-                        value={d.colorTemp}
-                        onChange={(e) => onUpdateDevice(d.id, { colorTemp: Number(e.target.value) })}
-                        className="w-full accent-amber-600 cursor-pointer"
-                      />
+                      <div>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-slate-600 dark:text-slate-400">Température couleur</span>
+                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.colorTemp} K</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={2500}
+                          max={6500}
+                          step={100}
+                          value={d.colorTemp}
+                          onChange={(e) => onUpdateDevice(d.id, { colorTemp: Number(e.target.value) })}
+                          className="w-full accent-amber-600 cursor-pointer"
+                        />
+                      </div>
                     </div>
+                  )}
+
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                    <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                      {d.isOn ? `${d.powerWatts} W` : '0.3 W veille'} · {d.signalDbm} dBm
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteDevice(d.id)}
+                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-1 cursor-pointer"
+                      aria-label={`Supprimer ${d.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                )}
-
-                <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                    {d.isOn ? `${d.powerWatts} W` : '0.3 W veille'} · {d.signalDbm} dBm
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteDevice(d.id)}
-                    className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-1 cursor-pointer"
-                    aria-label={`Supprimer ${d.name}`}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
                 </div>
-              </div>
-            ))}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -268,43 +549,58 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {alexaDevices.map((echo) => (
-                <div key={echo.id} className="py-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{echo.name}</div>
-                      <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {echo.room} · {echo.ipAddress} · {echo.wifiBand}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateDevice(echo.id, { isOn: !echo.isOn })}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                        echo.isOn
-                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      {echo.isOn ? 'En ligne' : 'Muet'}
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs text-slate-500 dark:text-slate-400 w-14">Volume</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={echo.brightness}
-                      onChange={(e) => onUpdateDevice(echo.id, { brightness: Number(e.target.value) })}
-                      className="flex-1 accent-sky-700 cursor-pointer"
-                    />
-                    <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 w-9 text-right">
-                      {echo.brightness}%
-                    </span>
-                  </div>
+              {alexaDevices.length === 0 ? (
+                <div className="py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
+                  Aucune enceinte Alexa détectée.
                 </div>
-              ))}
+              ) : (
+                alexaDevices.map((echo) => (
+                  <div key={echo.id} className="py-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          aria-label={`Sélectionner ${echo.name}`}
+                          checked={selectedDeviceIds.includes(echo.id)}
+                          onChange={() => toggleDeviceSelected(echo.id)}
+                          className="mt-1 rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{echo.name}</div>
+                          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                            {echo.room} · {echo.ipAddress} · {echo.wifiBand}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateDevice(echo.id, { isOn: !echo.isOn })}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer shrink-0 ${
+                          echo.isOn
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {echo.isOn ? 'En ligne' : 'Muet'}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-xs text-slate-500 dark:text-slate-400 w-14">Volume</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={echo.brightness}
+                        onChange={(e) => onUpdateDevice(echo.id, { brightness: Number(e.target.value) })}
+                        className="flex-1 accent-sky-700 cursor-pointer"
+                      />
+                      <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 w-9 text-right">
+                        {echo.brightness}%
+                      </span>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
 
@@ -319,30 +615,36 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {routines.map((rt) => (
-                <div key={rt.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                      {rt.name}
-                    </div>
-                    <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                      « {rt.triggerPhrase} » · {rt.echoDevice}
-                    </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {rt.actionsSummary}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={runningRoutineId === rt.id}
-                    onClick={() => triggerRoutine(rt.id)}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {runningRoutineId === rt.id ? 'Exécution...' : 'Exécuter'}
-                  </button>
+              {routines.length === 0 ? (
+                <div className="py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
+                  Aucune routine Alexa enregistrée.
                 </div>
-              ))}
+              ) : (
+                routines.map((rt) => (
+                  <div key={rt.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {rt.name}
+                      </div>
+                      <div className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                        « {rt.triggerPhrase} » · {rt.echoDevice}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {rt.actionsSummary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={runningRoutineId === rt.id}
+                      onClick={() => triggerRoutine(rt.id)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {runningRoutineId === rt.id ? 'Exécution...' : 'Exécuter'}
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </section>
@@ -359,7 +661,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   Routeur TP-Link &amp; Appareils Wi-Fi locaux
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Adresses IP locales, bandes Wi-Fi, signal et priorité QoS synchronisés
+                  Adresses IP locales, adresses MAC détectées, origine et priorité QoS
                 </p>
               </div>
             </div>
@@ -369,68 +671,217 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 pr-3 w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="Sélectionner tous les appareils réseau"
+                      checked={
+                        networkDevices.length > 0 &&
+                        networkDevices.every((d) => selectedDeviceIds.includes(d.id))
+                      }
+                      onChange={() => {
+                        const netIds = networkDevices.map((d) => d.id);
+                        const allSelected =
+                          netIds.length > 0 && netIds.every((id) => selectedDeviceIds.includes(id));
+                        if (allSelected) {
+                          const netSet = new Set(netIds);
+                          setSelectedDeviceIds((prev) => prev.filter((id) => !netSet.has(id)));
+                        } else {
+                          setSelectedDeviceIds((prev) => Array.from(new Set([...prev, ...netIds])));
+                        }
+                      }}
+                      className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-2.5 pr-4">Appareil</th>
                   <th className="py-2.5 pr-4">Adresse IP</th>
                   <th className="py-2.5 pr-4">MAC</th>
-                  <th className="py-2.5 pr-4">Bande</th>
+                  <th className="py-2.5 pr-4">Source</th>
                   <th className="py-2.5 pr-4 text-right">Signal</th>
-                  <th className="py-2.5 pr-4 text-right">Débit</th>
                   <th className="py-2.5 pr-4">État</th>
-                  <th className="py-2.5 text-right">Priorité QoS</th>
+                  <th className="py-2.5 pr-3 text-right">Priorité QoS</th>
+                  <th className="py-2.5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                {networkDevices.map((dev) => (
-                  <tr key={dev.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
-                    <td className="py-2.5 pr-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {dev.name}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {dev.ipAddress}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {dev.macAddress}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                      {dev.wifiBand}
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {dev.signalDbm} dBm
-                    </td>
-                    <td className="py-2.5 pr-4 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {dev.bandwidthMbps} Mbps
-                    </td>
-                    <td className="py-2.5 pr-4 whitespace-nowrap">
-                      <span
-                        className={
-                          dev.status === 'online'
-                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                            : dev.status === 'standby'
-                            ? 'text-amber-700 dark:text-amber-400 font-medium'
-                            : 'text-red-700 dark:text-red-400 font-medium'
-                        }
-                      >
-                        {dev.status === 'online' ? 'Connecté' : dev.status === 'standby' ? 'Restreint' : 'Hors ligne'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 text-right whitespace-nowrap">
-                      <select
-                        aria-label={`Priorité QoS pour ${dev.name}`}
-                        value={dev.qosPriority}
-                        onChange={(e) => onUpdateDevice(dev.id, { qosPriority: e.target.value as QosPriority })}
-                        className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200 cursor-pointer"
-                      >
-                        <option value="high">Prioritaire</option>
-                        <option value="normal">Normal</option>
-                        <option value="blocked">Bloqué</option>
-                      </select>
+                {networkDevices.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                      Aucun équipement réseau détecté pour ce filtre.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  networkDevices.map((dev) => {
+                    const isChecked = selectedDeviceIds.includes(dev.id);
+                    return (
+                      <tr
+                        key={dev.id}
+                        className={`transition-colors ${
+                          isChecked
+                            ? 'bg-sky-50/70 dark:bg-sky-950/30'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <td className="py-2.5 pr-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Sélectionner ${dev.name}`}
+                            checked={isChecked}
+                            onChange={() => toggleDeviceSelected(dev.id)}
+                            className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer"
+                          />
+                        </td>
+                        <td className="py-2.5 pr-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {dev.name}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {dev.ipAddress}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {dev.macAddress}
+                        </td>
+                        <td className="py-2.5 pr-4 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {formatSourceLabel(dev.source, '')}
+                        </td>
+                        <td className="py-2.5 pr-4 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {dev.signalDbm} dBm
+                        </td>
+                        <td className="py-2.5 pr-4 whitespace-nowrap">
+                          <span
+                            className={
+                              dev.status === 'online'
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : dev.status === 'standby'
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : 'text-red-700 dark:text-red-400 font-medium'
+                            }
+                          >
+                            {dev.status === 'online' ? 'Connecté' : dev.status === 'standby' ? 'Restreint' : 'Hors ligne'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-3 text-right whitespace-nowrap">
+                          <select
+                            aria-label={`Priorité QoS pour ${dev.name}`}
+                            value={dev.qosPriority}
+                            onChange={(e) => onUpdateDevice(dev.id, { qosPriority: e.target.value as QosPriority })}
+                            className="px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-800 dark:text-slate-200 cursor-pointer"
+                          >
+                            <option value="high">Prioritaire</option>
+                            <option value="normal">Normal</option>
+                            <option value="blocked">Bloqué</option>
+                          </select>
+                        </td>
+                        <td className="py-2.5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => onDeleteDevice(dev.id)}
+                            className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                            aria-label={`Supprimer ${dev.name}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
         </section>
+      )}
+
+      {/* Modal Tapo Cloud Credentials */}
+      {showTapoModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Synchroniser Compte TP-Link Tapo
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowTapoModal(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Connectez votre identifiant TP-Link ID (le même que dans l’application Tapo) pour importer et contrôler automatiquement toutes vos prises, ampoules, capteurs et caméras Tapo.
+            </p>
+            <form onSubmit={handleTapoSubmit} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  E-mail du compte TP-Link / Tapo
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={tapoEmail}
+                  onChange={(e) => setTapoEmail(e.target.value)}
+                  placeholder="vous@exemple.com"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Mot de passe TP-Link / Tapo {integrations?.hasTapoPassword ? '(laisser vide pour conserver)' : ''}
+                </label>
+                <input
+                  type="password"
+                  required={!integrations?.hasTapoPassword}
+                  value={tapoPassword}
+                  onChange={(e) => setTapoPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Compte Caméra RTSP par défaut (optionnel)
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Dans l’app Tapo : Paramètres caméra → Avancés → Compte de la caméra.
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <input
+                    value={camDefUser}
+                    onChange={(e) => setCamDefUser(e.target.value)}
+                    placeholder="Identifiant caméra"
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    value={camDefPass}
+                    onChange={(e) => setCamDefPass(e.target.value)}
+                    placeholder="Mot de passe caméra"
+                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTapoModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={syncingTapo}
+                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                >
+                  {syncingTapo ? 'Synchronisation...' : 'Synchroniser mes appareils'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Modal Add Device */}

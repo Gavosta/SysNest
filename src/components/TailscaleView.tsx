@@ -1,157 +1,148 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Globe,
   Copy,
   Check,
   Download,
-  UserPlus,
-  Trash2,
+  Users,
   Shield,
   Smartphone,
   Monitor,
   ExternalLink,
   FileText,
   BookOpen,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import type { AuthUser, TailscaleConfig } from '../types';
+import type { AuthUser, TailscaleConfig, TailscaleConnectionInfo } from '../types';
 
 interface TailscaleViewProps {
   token: string;
   currentUser: AuthUser;
+  onOpenUsers?: () => void;
+  onConfigUpdated?: (config: TailscaleConfig) => void;
 }
 
 interface TailscaleResponse {
   config: TailscaleConfig;
-  connection: {
-    detectedTailscale: boolean;
-    currentHost: string;
-    clientIp: string;
-    protocol: string;
-  };
-}
-
-interface UserRow {
-  id: number;
-  username: string;
-  displayName: string;
-  role: string;
-  createdAt: string;
+  connection: TailscaleConnectionInfo;
 }
 
 type SectionTab = 'guide' | 'releases' | 'config';
 
-const GUIDE_STEPS = [
-  {
-    step: '01',
-    title: 'Installer Tailscale sur Windows et activer MagicDNS',
-    summary:
-      'Installez le client officiel Tailscale sur votre PC Windows, connectez-vous à votre compte puis vérifiez dans la barre des tâches que votre station apparaît avec son nom MagicDNS.',
-    details: [
-      'Téléchargez Tailscale for Windows et ouvrez votre session.',
-      'Dans la console Tailscale (DNS), activez MagicDNS et HTTPS Certificates.',
-      'Relevez l’adresse de votre machine (ex. sysnest-windows.tailnet-home.ts.net).',
-    ],
-    command: 'tailscale up',
-    image: '/src/assets/images/tailscale_step1_install_1797115614916.jpg',
-    caption: 'Client Windows Tailscale connecté avec nom MagicDNS actif',
-  },
-  {
-    step: '02',
-    title: 'Activer Tailscale Funnel (HTTPS 443 vers port local 3000)',
-    summary:
-      'Autorisez l’attribut Funnel dans vos ACL Tailscale puis redirigez le trafic HTTPS externe vers le serveur local SysNest qui tourne sur votre PC Windows.',
-    details: [
-      'Démarrez SysNest sur Windows (port local 3000).',
-      'Ouvrez PowerShell en administrateur et lancez la redirection Funnel.',
-      'Vérifiez que l’état affiche le routage actif vers 127.0.0.1:3000.',
-    ],
-    command: 'tailscale funnel --bg --https=443 http://127.0.0.1:3000',
-    image: '/src/assets/images/tailscale_step2_funnel_1797115614720.jpg',
-    caption: 'Redirection sécurisée PowerShell du port 443 vers le serveur local 3000',
-  },
-  {
-    step: '03',
-    title: 'Connecter l’APK Mobile SysNest depuis la 4G/5G ou le Wi-Fi',
-    summary:
-      'Installez l’APK Android SysNest sur votre téléphone, saisissez votre URL HTTPS Tailscale Funnel dans la barre supérieure et authentifiez-vous avec votre compte local.',
-    details: [
-      'Ouvrez SysNest Mobile et entrez https://votre-pc.votre-tailnet.ts.net.',
-      'Appuyez sur Connecter : l’application mémorise automatiquement votre serveur.',
-      'Accédez à votre Cloud, vos films, votre musique, vos caméras et vos appareils Tapo/Alexa en temps réel.',
-    ],
-    command: 'https://sysnest-windows.tailnet-home.ts.net',
-    image: '/src/assets/images/tailscale_step3_mobile_1797115615298.jpg',
-    caption: 'Supervision SysNest sur smartphone en mobilité via Tailscale Funnel',
-  },
-  {
-    step: '04',
-    title: 'Télécharger chaque mise à jour Windows & Mobile sur GitHub Releases',
-    summary:
-      'À chaque nouveau tag GitHub (v1.0.0, v1.1.0…), le workflow automatique compile l’installeur Windows (.exe) et l’application Android (.apk) avec le détail complet des modifications.',
-    details: [
-      'Poussez un tag Git (ex. git tag v1.0.0 && git push origin v1.0.0).',
-      'GitHub Actions génère SysNest-Windows.exe et SysNest-Mobile.apk.',
-      'Téléchargez directement les deux paquets depuis l’onglet Releases ci-contre.',
-    ],
-    command: 'git tag v1.0.0 && git push origin v1.0.0',
-    image: '/src/assets/images/tailscale_step4_release_1797115614961.jpg',
-    caption: 'Page GitHub Releases regroupant l’installeur Windows EXE et l’APK Android',
-  },
-];
-
 const RELEASE_CHANGES = [
-  'Authentification locale sécurisée (username / mot de passe haché scrypt) et jetons signés pour Windows & Mobile',
-  'Base de données SQLite locale (sysnest.db en mode WAL) avec synchronisation temps réel par WebSockets',
-  'Tableau de bord analytique complet (CPU/RAM Windows, bande passante, stockage, journal unifié)',
-  'Supervision Wi-Fi TP-Link, prises et ampoules Tapo, enceintes et routines Amazon Alexa',
-  'Caméras IP Wi-Fi avec contrôles PTZ Pan/Tilt, vision nocturne, détection de mouvement et captures',
-  'Serveur de streaming vidéo, lecteur de musique synchronisé et Cloud personnel sur disque local',
-  'Application Android APK dédiée (mobile-android/) et installeur Windows Electron (desktop-windows/) compilés par GitHub Actions',
+  'Mémorisation sécurisée de session et identifiants pour navigateur, Windows et APK Android',
+  'Onglet Container HTTPS relié aux sites et applications auto-hébergées avec moniteur temps réel',
+  'Détection automatique et synchronisation de l’URL HTTPS Tailscale réelle de votre PC Windows',
+  'Onglet dédié Utilisateurs pour ajouter, modifier, changer les rôles et réinitialiser les mots de passe',
+  'Supervision Wi-Fi TP-Link, prises/ampoules Tapo, caméras IP RTSP/ONVIF et routines Alexa',
+  'Serveur streaming vidéo, lecteur musique synchronisé et Cloud personnel sur disque Windows',
 ];
 
-export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser }) => {
+function normalizeTailscaleInputClient(raw: string): { hostname: string; port: number | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { hostname: '', port: null };
+  try {
+    const withScheme = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+    const u = new URL(withScheme);
+    const hostname = u.hostname.toLowerCase().replace(/\.$/, '').replace(/[^a-z0-9.-]/g, '');
+    const p = u.port ? Number(u.port) : null;
+    return { hostname, port: p && [443, 8443, 10000].includes(p) ? p : null };
+  } catch {
+    return {
+      hostname: trimmed
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .split('/')[0]
+        .split(':')[0]
+        .replace(/\.$/, '')
+        .replace(/[^a-z0-9.-]/g, ''),
+      port: null,
+    };
+  }
+}
+
+export const TailscaleView: React.FC<TailscaleViewProps> = ({
+  token,
+  currentUser,
+  onOpenUsers,
+  onConfigUpdated,
+}) => {
   const [section, setSection] = useState<SectionTab>('guide');
   const [config, setConfig] = useState<TailscaleConfig | null>(null);
-  const [connection, setConnection] = useState<TailscaleResponse['connection'] | null>(null);
+  const [connection, setConnection] = useState<TailscaleConnectionInfo | null>(null);
+  const [hostInput, setHostInput] = useState('');
   const [saving, setSaving] = useState(false);
+  const [refreshingDetect, setRefreshingDetect] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Admin Users Management
-  const [users, setUsers] = useState<UserRow[]>([]);
-  const [newUsername, setNewUsername] = useState('');
-  const [newDisplay, setNewDisplay] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [newRole, setNewRole] = useState<'member' | 'admin'>('member');
-  const [userError, setUserError] = useState<string | null>(null);
+  const loadTailscale = useCallback(
+    async (forceRefresh = false) => {
+      if (forceRefresh) setRefreshingDetect(true);
+      try {
+        const res = await apiFetch<TailscaleResponse>(
+          forceRefresh ? '/api/tailscale?refresh=1' : '/api/tailscale',
+          token
+        );
+        setConfig(res.config);
+        setConnection(res.connection);
+        setHostInput(res.config.tailnetHostname);
+        onConfigUpdated?.(res.config);
+      } finally {
+        if (forceRefresh) setRefreshingDetect(false);
+      }
+    },
+    [token, onConfigUpdated]
+  );
 
   useEffect(() => {
-    apiFetch<TailscaleResponse>('/api/tailscale', token).then((res) => {
-      setConfig(res.config);
-      setConnection(res.connection);
-    });
-    if (currentUser.role === 'admin') {
-      apiFetch<UserRow[]>('/api/users', token).then(setUsers).catch(() => {});
-    }
-  }, [token, currentUser.role]);
+    loadTailscale(false);
+  }, [loadTailscale]);
 
-  async function handleSaveConfig(e: React.FormEvent) {
-    e.preventDefault();
-    if (!config) return;
+  async function saveTailscaleConfig(nextConfig: TailscaleConfig, rawHostOverride?: string) {
     setSaving(true);
     setSavedMsg(null);
     try {
+      const parsed = normalizeTailscaleInputClient(rawHostOverride ?? hostInput);
+      const payload: TailscaleConfig = {
+        ...nextConfig,
+        tailnetHostname: parsed.hostname || nextConfig.tailnetHostname,
+        funnelPort: parsed.port || nextConfig.funnelPort,
+      };
       const updated = await apiFetch<TailscaleConfig>('/api/tailscale', token, {
         method: 'PUT',
-        body: JSON.stringify(config),
+        body: JSON.stringify(payload),
       });
       setConfig(updated);
-      setSavedMsg('Configuration Tailscale Funnel et GitHub enregistrée.');
+      setHostInput(updated.tailnetHostname);
+      onConfigUpdated?.(updated);
+      await loadTailscale(false);
+      setSavedMsg('URL HTTPS Tailscale et paramètres Funnel enregistrés.');
       setTimeout(() => setSavedMsg(null), 3500);
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleSaveConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!config) return;
+    await saveTailscaleConfig(config, hostInput);
+  }
+
+  async function handleApplyDetectedUrl() {
+    if (!config || !connection?.detectedHostname) return;
+    const updatedPort = connection.detectedFunnelPort || config.funnelPort;
+    await saveTailscaleConfig(
+      {
+        ...config,
+        tailnetHostname: connection.detectedHostname,
+        funnelPort: updatedPort,
+      },
+      connection.detectedHostname
+    );
   }
 
   function copyCmd(key: string, text: string) {
@@ -163,6 +154,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
 
   function downloadWindowsScript() {
     if (!config) return;
+    const targetUrl = `https://${config.tailnetHostname}${config.funnelPort === 443 ? '' : `:${config.funnelPort}`}`;
     const script = [
       '# Script de demarrage SysNest + Tailscale Funnel sur Windows',
       '$ErrorActionPreference = "Stop"',
@@ -172,7 +164,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
       'tailscale up',
       `tailscale funnel --bg --https=${config.funnelPort} http://127.0.0.1:3000`,
       'tailscale funnel status',
-      `Write-Host "Acces distant actif sur : https://${config.tailnetHostname}"`,
+      `Write-Host "Acces distant actif sur : ${targetUrl}"`,
     ].join('\r\n');
 
     const blob = new Blob([script], { type: 'text/plain;charset=utf-8' });
@@ -182,34 +174,6 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
     a.download = 'start-sysnest-windows.ps1';
     a.click();
     URL.revokeObjectURL(url);
-  }
-
-  async function handleCreateUser(e: React.FormEvent) {
-    e.preventDefault();
-    setUserError(null);
-    try {
-      await apiFetch('/api/users', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          username: newUsername,
-          displayName: newDisplay || newUsername,
-          password: newPassword,
-          role: newRole,
-        }),
-      });
-      setNewUsername('');
-      setNewDisplay('');
-      setNewPassword('');
-      const refreshed = await apiFetch<UserRow[]>('/api/users', token);
-      setUsers(refreshed);
-    } catch (err) {
-      setUserError(err instanceof Error ? err.message : 'Erreur création compte.');
-    }
-  }
-
-  async function handleDeleteUser(id: number) {
-    await apiFetch(`/api/users/${id}`, token, { method: 'DELETE' });
-    setUsers((prev) => prev.filter((u) => u.id !== id));
   }
 
   if (!config) {
@@ -226,44 +190,146 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
   const windowsExeUrl = `https://github.com/${safeRepo}/releases/download/${safeTag}/SysNest-Windows-${safeTag.replace(/^v/, '')}-x64.exe`;
   const androidApkUrl = `https://github.com/${safeRepo}/releases/download/${safeTag}/SysNest-Mobile-${safeTag}.apk`;
 
+  const guideSteps = [
+    {
+      step: '01',
+      title: 'Installer Tailscale sur Windows et activer MagicDNS',
+      summary:
+        'Installez le client officiel Tailscale sur votre PC Windows, connectez-vous à votre compte puis vérifiez que votre station apparaît avec son nom MagicDNS.',
+      details: [
+        'Téléchargez Tailscale for Windows et ouvrez votre session.',
+        'Dans la console Tailscale (DNS), activez MagicDNS et HTTPS Certificates.',
+        `Adresse MagicDNS active : ${connection?.detectedHostname || config.tailnetHostname}`,
+      ],
+      command: 'tailscale status',
+      image: '/src/assets/images/tailscale_step1_install_1797115614916.jpg',
+      caption: 'Client Windows Tailscale connecté avec nom MagicDNS actif',
+    },
+    {
+      step: '02',
+      title: `Activer Tailscale Funnel (HTTPS ${config.funnelPort} vers port local 3000)`,
+      summary:
+        'Autorisez l’attribut Funnel dans vos ACL Tailscale puis redirigez le trafic HTTPS externe vers le serveur local SysNest qui tourne sur votre PC Windows.',
+      details: [
+        'Démarrez SysNest sur Windows (port local 3000).',
+        'Ouvrez PowerShell en administrateur et lancez la redirection Funnel.',
+        'Vérifiez que l’état affiche le routage actif vers 127.0.0.1:3000.',
+      ],
+      command: funnelCmd,
+      image: '/src/assets/images/tailscale_step2_funnel_1797115614720.jpg',
+      caption: 'Redirection sécurisée PowerShell vers le serveur local 3000',
+    },
+    {
+      step: '03',
+      title: 'Connecter l’APK Mobile SysNest depuis la 4G/5G ou le Wi-Fi',
+      summary:
+        'Installez l’APK Android SysNest sur votre téléphone, saisissez votre URL HTTPS Tailscale Funnel dans la barre supérieure et authentifiez-vous avec votre compte.',
+      details: [
+        `Ouvrez SysNest Mobile et entrez ${connection?.detectedUrl || publicUrl}`,
+        'Appuyez sur Connecter : l’application mémorise votre serveur et vos identifiants.',
+        'Accédez à votre Cloud, vos Container HTTPS, vos caméras et vos appareils Tapo/Alexa.',
+      ],
+      command: connection?.detectedUrl || publicUrl,
+      image: '/src/assets/images/tailscale_step3_mobile_1797115615298.jpg',
+      caption: 'Supervision SysNest sur smartphone en mobilité via Tailscale Funnel',
+    },
+    {
+      step: '04',
+      title: 'Télécharger chaque mise à jour Windows & Mobile sur GitHub Releases',
+      summary:
+        'À chaque nouveau tag GitHub, le workflow automatique compile l’installeur Windows (.exe) et l’application Android (.apk) avec le détail des modifications.',
+      details: [
+        'Poussez un tag Git (ex. git tag v1.0.0 && git push origin v1.0.0).',
+        'GitHub Actions génère SysNest-Windows.exe et SysNest-Mobile.apk.',
+        'Téléchargez directement les deux paquets depuis l’onglet Releases ci-contre.',
+      ],
+      command: 'git tag v1.0.0 && git push origin v1.0.0',
+      image: '/src/assets/images/tailscale_step4_release_1797115614961.jpg',
+      caption: 'Page GitHub Releases regroupant l’installeur Windows EXE et l’APK Android',
+    },
+  ];
+
   return (
     <div className="space-y-8">
       {/* Live Connection Status Banner */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Globe className="w-4 h-4 text-sky-700 dark:text-sky-400" />
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Connexion Tailscale Funnel &amp; Distribution Releases
-            </h2>
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Connexion Tailscale Funnel &amp; Distribution Releases
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+              Hôte actuel : {connection?.currentHost} · IP : {connection?.clientIp || 'locale'} ·{' '}
+              {connection?.detectedTailscale ? 'Tunnel Tailscale actif' : 'Accès local / direct'}
+            </p>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+              <span className="text-slate-700 dark:text-slate-300 font-mono">
+                URL enregistrée : <strong className="text-slate-900 dark:text-slate-100">{publicUrl}</strong>
+              </span>
+              {connection?.detectedUrl && (
+                <span className="text-emerald-700 dark:text-emerald-400 font-mono">
+                  URL Tailscale détectée : <strong>{connection.detectedUrl}</strong>
+                </span>
+              )}
+            </div>
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-            Hôte actuel : {connection?.currentHost} · IP : {connection?.clientIp || 'locale'} ·{' '}
-            {connection?.detectedTailscale ? 'Tunnel Tailscale détecté' : 'Accès local / direct'}
-          </p>
-          <p className="text-xs text-slate-600 dark:text-slate-300 font-mono">
-            URL externe configurée : {publicUrl}
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={refreshingDetect}
+              onClick={() => loadTailscale(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshingDetect ? 'animate-spin' : ''}`} />
+              <span>Détecter URL</span>
+            </button>
+            <button
+              type="button"
+              onClick={downloadWindowsScript}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Script Windows (.ps1)
+            </button>
+            <a
+              href={`/api/releases/notes?token=${encodeURIComponent(token)}`}
+              download="RELEASE_NOTES.md"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg whitespace-nowrap"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Notes (.md)
+            </a>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={downloadWindowsScript}
-            className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Script Windows (.ps1)
-          </button>
-          <a
-            href={`/api/releases/notes?token=${encodeURIComponent(token)}`}
-            download="RELEASE_NOTES.md"
-            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            Notes de version (.md)
-          </a>
-        </div>
+        {/* Mismatch Auto-Sync Prompt */}
+        {connection?.hostnameMismatch && connection.detectedUrl && (
+          <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">
+                  L’URL Tailscale détectée ne correspond pas à celle enregistrée dans SysNest.
+                </div>
+                <div className="mt-0.5 font-mono">
+                  Détectée : {connection.detectedUrl} · Configurée : {publicUrl}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleApplyDetectedUrl}
+              className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Synchroniser avec mon URL détectée
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Sub-Section Segmented Control */}
@@ -302,15 +368,15 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
           }`}
         >
           <Shield className="w-3.5 h-3.5" />
-          Paramètres Funnel &amp; Comptes
+          Paramètres Funnel &amp; URL HTTPS
         </button>
       </div>
 
-      {/* SECTION 1: Illustrated Step-by-Step Tailscale Guide with Photos */}
+      {/* SECTION 1: Illustrated Step-by-Step Tailscale Guide */}
       {section === 'guide' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {GUIDE_STEPS.map((item) => (
+            {guideSteps.map((item) => (
               <article
                 key={item.step}
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col justify-between"
@@ -370,7 +436,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
         </div>
       )}
 
-      {/* SECTION 2: GitHub Releases (Windows EXE & Android APK) */}
+      {/* SECTION 2: GitHub Releases */}
       {section === 'releases' && (
         <div className="space-y-6">
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6">
@@ -396,7 +462,6 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {/* Windows Package Card */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-slate-900 dark:text-slate-100 font-semibold text-sm">
@@ -430,7 +495,6 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
                 </div>
               </div>
 
-              {/* Android APK Package Card */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4">
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-slate-900 dark:text-slate-100 font-semibold text-sm">
@@ -465,7 +529,6 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
               </div>
             </div>
 
-            {/* Complete Release Modifications Summary */}
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
               <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Modifications et contenu détaillé de la release {safeTag}
@@ -483,7 +546,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
         </div>
       )}
 
-      {/* SECTION 3: Tailscale Funnel Settings, PowerShell CLI & Multi-User Accounts */}
+      {/* SECTION 3: Tailscale Funnel Settings */}
       {section === 'config' && (
         <div className="space-y-8">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -498,14 +561,18 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
               <div className="space-y-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Nom d’hôte MagicDNS Tailscale
+                    Votre URL HTTPS ou nom d’hôte MagicDNS Tailscale
                   </label>
                   <input
                     type="text"
-                    value={config.tailnetHostname}
-                    onChange={(e) => setConfig({ ...config, tailnetHostname: e.target.value })}
+                    value={hostInput}
+                    onChange={(e) => setHostInput(e.target.value)}
+                    placeholder="https://mon-pc.tailxxxx.ts.net"
                     className="w-full px-3.5 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Vous pouvez coller directement votre URL complète (ex. https://mon-pc.tail9a2b.ts.net) : l’application l’aligne automatiquement.
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
@@ -659,114 +726,26 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({ token, currentUser
             </section>
           </div>
 
-          {/* Multi-User Access Control (Admin Only) */}
-          {currentUser.role === 'admin' && (
-            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-              <div className="flex items-center gap-2">
-                <Shield className="w-4 h-4 text-slate-500" />
+          {currentUser.role === 'admin' && onOpenUsers && (
+            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <Users className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
                 <div>
-                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                    Comptes d’accès Windows &amp; Mobile
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Gestion des comptes utilisateurs
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Créez des identifiants dédiés pour vos téléphones ou membres du foyer (mots de passe hachés localement via scrypt).
+                    Ajoutez, modifiez ou réinitialisez les mots de passe dans l’onglet dédié Utilisateurs.
                   </p>
                 </div>
               </div>
-
-              <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
-                <div>
-                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">Identifiant</label>
-                  <input
-                    required
-                    value={newUsername}
-                    onChange={(e) => setNewUsername(e.target.value)}
-                    placeholder="ex. mobile_salon"
-                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">Nom affiché</label>
-                  <input
-                    value={newDisplay}
-                    onChange={(e) => setNewDisplay(e.target.value)}
-                    placeholder="Téléphone Perso"
-                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">Mot de passe</label>
-                  <input
-                    required
-                    type="password"
-                    minLength={6}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="6 car. min"
-                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">Rôle</label>
-                  <select
-                    value={newRole}
-                    onChange={(e) => setNewRole(e.target.value as 'member' | 'admin')}
-                    className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="member">Membre</option>
-                    <option value="admin">Administrateur</option>
-                  </select>
-                </div>
-                <button
-                  type="submit"
-                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium rounded-lg cursor-pointer"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  Ajouter accès
-                </button>
-              </form>
-
-              {userError && <div className="text-xs text-red-600 dark:text-red-400">{userError}</div>}
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
-                      <th className="py-2 pr-4">Username</th>
-                      <th className="py-2 pr-4">Nom</th>
-                      <th className="py-2 pr-4">Rôle</th>
-                      <th className="py-2 pr-4">Créé le</th>
-                      <th className="py-2 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                    {users.map((u) => (
-                      <tr key={u.id}>
-                        <td className="py-2.5 pr-4 font-mono text-slate-900 dark:text-slate-100">{u.username}</td>
-                        <td className="py-2.5 pr-4 text-slate-700 dark:text-slate-300">{u.displayName}</td>
-                        <td className="py-2.5 pr-4 text-slate-600 dark:text-slate-400">
-                          {u.role === 'admin' ? 'Administrateur' : 'Membre'}
-                        </td>
-                        <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {u.createdAt.slice(0, 10)}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          {u.id !== currentUser.id && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteUser(u.id)}
-                              className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                              aria-label={`Supprimer ${u.username}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <button
+                type="button"
+                onClick={onOpenUsers}
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Ouvrir l’onglet Utilisateurs
+              </button>
             </section>
           )}
         </div>

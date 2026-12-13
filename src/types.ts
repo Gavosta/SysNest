@@ -23,6 +23,8 @@ export type DeviceCategory = 'plug' | 'bulb' | 'sensor' | 'router' | 'echo' | 'c
 export type DeviceStatus = 'online' | 'offline' | 'standby';
 export type QosPriority = 'normal' | 'high' | 'blocked';
 
+export type DeviceSource = 'lan_scan' | 'tapo_cloud' | 'kasa_lan' | 'onvif' | 'manual';
+
 export interface HomeDevice {
   id: number;
   name: string;
@@ -46,7 +48,36 @@ export interface HomeDevice {
   ptzTilt: number;
   nightMode: boolean;
   qosPriority: QosPriority;
+  source: DeviceSource;
+  externalId: string;
+  model: string;
+  authUser: string;
+  hasAuthPass: boolean;
   updatedAt: string;
+}
+
+export interface IntegrationsStatus {
+  tapoEmail: string;
+  hasTapoPassword: boolean;
+  cameraDefaultUser: string;
+  hasCameraDefaultPass: boolean;
+  lastLanScanAt: string | null;
+  lastTapoSyncAt: string | null;
+  isCloudSandbox: boolean;
+  localSubnets: Array<{ name: string; address: string; cidr: string }>;
+}
+
+export interface NetworkScanSummary {
+  discoveredCount: number;
+  addedCount: number;
+  updatedCount: number;
+  tapoCount: number;
+  tplinkCount: number;
+  cameraCount: number;
+  alexaCount: number;
+  scannedSubnets: string[];
+  isCloudSandbox: boolean;
+  notes: string[];
 }
 
 export interface AlexaRoutine {
@@ -169,3 +200,61 @@ export interface DashboardAnalytics {
     percent: number;
   }>;
 }
+
+export interface UserAccount {
+  id: number;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  createdAt: string;
+}
+
+export type ContainerCategory = 'web' | 'media' | 'cloud' | 'domotics' | 'infra' | 'other';
+export type ContainerStatus = 'online' | 'degraded' | 'offline' | 'unknown';
+
+export interface ContainerMonitor {
+  id: number;
+  name: string;
+  containerName: string;
+  category: ContainerCategory;
+  httpsUrl: string;
+  localPort: number;
+  status: ContainerStatus;
+  httpStatus: number;
+  latencyMs: number;
+  tlsValid: boolean;
+  tlsIssuer: string;
+  tlsExpiresAt: string;
+  pageTitle: string;
+  serverHeader: string;
+  uptimeChecks: number;
+  uptimeOk: number;
+  lastError: string;
+  notes: string;
+  lastCheckedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DockerContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+}
+
+export interface TailscaleConnectionInfo {
+  detectedTailscale: boolean;
+  detectedHostname: string | null;
+  detectedUrl: string | null;
+  tailscaleCliFound: boolean;
+  funnelActive: boolean;
+  detectedFunnelPort: number | null;
+  currentHost: string;
+  clientIp: string;
+  protocol: string;
+  hostnameMismatch: boolean;
+}
+

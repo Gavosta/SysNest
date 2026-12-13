@@ -1,14 +1,13 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { promisify } from 'util';
-import { db } from './db.ts';
+import { db, getOrCreateSessionSecret } from './db.ts';
 import type { AuthUser, ClientPlatform, UserRole } from '../src/types.ts';
 
 const scryptAsync = promisify(crypto.scrypt);
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
-// Ephemeral in-memory fallback when SESSION_SECRET is unset (never hardcoded)
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || getOrCreateSessionSecret();
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser & { clientPlatform: ClientPlatform };

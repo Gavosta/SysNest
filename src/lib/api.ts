@@ -23,6 +23,7 @@ export async function apiFetch<T>(
   options: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'SysNest');
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
@@ -31,7 +32,7 @@ export async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { credentials: 'include', ...options, headers });
   const text = await res.text();
   let parsed: unknown = null;
   if (text) {

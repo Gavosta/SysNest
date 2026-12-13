@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Film, Play, Pause, Upload, Star, Trash2, MonitorSmartphone } from 'lucide-react';
 import { apiFetch, formatDuration } from '../lib/api';
+import { SelectionBar } from './SelectionBar';
 import type { MediaItem, PlaybackSyncState } from '../types';
 
 interface StreamingViewProps {
@@ -22,11 +23,17 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const activeVideo =
     videos.find((v) => v.id === playback?.activeMediaId) || videos[0] || null;
   const [selectedId, setSelectedId] = useState<number | null>(activeVideo?.id ?? null);
+  const [selectedVideoIds, setSelectedVideoIds] = useState<number[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadTitle, setUploadTitle] = useState('');
   const [filterFav, setFilterFav] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const valid = new Set(videos.map((v) => v.id));
+    setSelectedVideoIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [mediaItems]);
 
   const currentVideo = videos.find((v) => v.id === selectedId) || activeVideo;
   const isPlayingCurrent =
@@ -228,25 +235,42 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
       {/* Upload & Filter Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
-          <button
-            type="button"
-            onClick={() => setFilterFav(false)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              !filterFav ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Toute la vidéothèque ({videos.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilterFav(true)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              filterFav ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            Favoris
-          </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg w-fit">
+            <button
+              type="button"
+              onClick={() => setFilterFav(false)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                !filterFav ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Toute la vidéothèque ({videos.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterFav(true)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                filterFav ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm' : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Favoris
+            </button>
+          </div>
+
+          {displayed.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const allSelected = displayed.every((v) => selectedVideoIds.includes(v.id));
+                setSelectedVideoIds(allSelected ? [] : displayed.map((v) => v.id));
+              }}
+              className="px-3 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {displayed.every((v) => selectedVideoIds.includes(v.id))
+                ? 'Tout désélectionner'
+                : 'Tout sélectionner'}
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -276,15 +300,54 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
         </div>
       </div>
 
+      <SelectionBar
+        selectedCount={selectedVideoIds.length}
+        totalVisibleCount={displayed.length}
+        allVisibleSelected={
+          displayed.length > 0 && displayed.every((v) => selectedVideoIds.includes(v.id))
+        }
+        onToggleSelectAll={() => {
+          const allSelected = displayed.every((v) => selectedVideoIds.includes(v.id));
+          setSelectedVideoIds(allSelected ? [] : displayed.map((v) => v.id));
+        }}
+        onClearSelection={() => setSelectedVideoIds([])}
+        onDeleteSelected={async () => {
+          await apiFetch('/api/media/bulk-delete', token, {
+            method: 'POST',
+            body: JSON.stringify({ ids: selectedVideoIds }),
+          });
+          setSelectedVideoIds([]);
+          await onMediaRefresh();
+        }}
+      />
+
       {/* Video Library Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-        {displayed.map((v) => {
+      {displayed.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-2">
+          <Film className="w-8 h-8 text-slate-400 mx-auto" />
+          <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+            {videos.length === 0 ? 'Aucune vidéo sur le serveur' : 'Aucune vidéo favorite'}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {videos.length === 0
+              ? 'Importez un fichier MP4 ou WebM ci-dessus pour le lire et le synchroniser entre Windows et Mobile.'
+              : 'Marquez une vidéo avec l’étoile pour la retrouver ici.'}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+          {displayed.map((v) => {
           const isSelected = currentVideo?.id === v.id;
+          const isChecked = selectedVideoIds.includes(v.id);
           return (
             <div
               key={v.id}
               className={`bg-white dark:bg-slate-900 border rounded-xl overflow-hidden flex flex-col justify-between transition-colors ${
-                isSelected ? 'border-sky-600 dark:border-sky-500' : 'border-slate-200 dark:border-slate-800'
+                isChecked
+                  ? 'border-sky-600 dark:border-sky-500 ring-2 ring-sky-600/20'
+                  : isSelected
+                  ? 'border-sky-600 dark:border-sky-500'
+                  : 'border-slate-200 dark:border-slate-800'
               }`}
             >
               <button
@@ -318,11 +381,24 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                 </div>
               </button>
 
-              <div className="p-3.5 flex items-center justify-between text-xs border-t border-slate-100 dark:border-slate-800">
-                <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
-                  {v.artistOrDirector}
-                </span>
-                <div className="flex items-center gap-1.5">
+              <div className="p-3.5 flex items-center justify-between gap-2 text-xs border-t border-slate-100 dark:border-slate-800">
+                <label className="inline-flex items-center gap-2 min-w-0 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    aria-label={`Sélectionner ${v.title}`}
+                    checked={isChecked}
+                    onChange={() =>
+                      setSelectedVideoIds((prev) =>
+                        prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]
+                      )
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 accent-sky-700 cursor-pointer shrink-0"
+                  />
+                  <span className="text-slate-500 dark:text-slate-400 truncate max-w-[125px]">
+                    {v.artistOrDirector}
+                  </span>
+                </label>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => toggleFavorite(v)}
@@ -344,7 +420,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             </div>
           );
         })}
-      </div>
+        </div>
+      )}
     </div>
   );
 };

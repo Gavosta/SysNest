@@ -6,7 +6,9 @@ import {
   Film,
   Music,
   Cloud,
+  Box,
   Globe,
+  Users,
   Sun,
   Moon,
   LogOut,
@@ -21,7 +23,9 @@ import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
 import { MusicView } from './components/MusicView';
 import { CloudView } from './components/CloudView';
+import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
+import { UsersView } from './components/UsersView';
 import { apiFetch, detectBrowserPlatform } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
@@ -31,15 +35,29 @@ import type {
   ClientPlatform,
   CloudFile,
   ConnectedClient,
+  ContainerMonitor,
   DashboardAnalytics,
   DeviceBrand,
   DeviceCategory,
   HomeDevice,
+  IntegrationsStatus,
   MediaItem,
+  NetworkScanSummary,
   PlaybackSyncState,
+  TailscaleConfig,
+  TailscaleConnectionInfo,
 } from './types';
 
-type TabId = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'music' | 'cloud' | 'tailscale';
+type TabId =
+  | 'analytics'
+  | 'domotics'
+  | 'cameras'
+  | 'streaming'
+  | 'music'
+  | 'cloud'
+  | 'containers'
+  | 'tailscale'
+  | 'users';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'analytics', label: 'Analytique', shortLabel: 'Analyse', icon: LayoutDashboard },
@@ -48,12 +66,15 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: Rea
   { id: 'streaming', label: 'Serveur Streaming', shortLabel: 'Vidéo', icon: Film },
   { id: 'music', label: 'Musique Locale', shortLabel: 'Musique', icon: Music },
   { id: 'cloud', label: 'Cloud Personnel', shortLabel: 'Cloud', icon: Cloud },
+  { id: 'containers', label: 'Container HTTPS', shortLabel: 'Container', icon: Box },
   { id: 'tailscale', label: 'Tailscale & Releases', shortLabel: 'Tailscale', icon: Globe },
+  { id: 'users', label: 'Utilisateurs', shortLabel: 'Comptes', icon: Users },
 ];
 
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [skipAutoResume, setSkipAutoResume] = useState(false);
   const [platform, setPlatform] = useState<ClientPlatform>(() => detectBrowserPlatform());
   const [activeTab, setActiveTab] = useState<TabId>('analytics');
   const [darkMode, setDarkMode] = useState(false);
@@ -69,6 +90,9 @@ export default function App() {
   const [playback, setPlayback] = useState<PlaybackSyncState | null>(null);
   const [cloudFiles, setCloudFiles] = useState<CloudFile[]>([]);
   const [cloudFolder, setCloudFolder] = useState('/');
+  const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
+  const [containers, setContainers] = useState<ContainerMonitor[]>([]);
+  const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
@@ -101,11 +125,16 @@ export default function App() {
     setMediaItems(list);
   }, []);
 
+  const loadContainers = useCallback(async (authToken: string) => {
+    const list = await apiFetch<ContainerMonitor[]>('/api/containers', authToken);
+    setContainers(list);
+  }, []);
+
   const loadAll = useCallback(
     async (authToken: string, targetFolder = '/') => {
       setRefreshing(true);
       try {
-        const [ov, devs, rts, meds, pb, files] = await Promise.all([
+        const [ov, devs, rts, meds, pb, files, integ, conts, ts] = await Promise.all([
           apiFetch<{
             analytics: DashboardAnalytics;
             logs: ActivityLog[];
@@ -116,6 +145,9 @@ export default function App() {
           apiFetch<MediaItem[]>('/api/media', authToken),
           apiFetch<PlaybackSyncState>('/api/playback', authToken),
           apiFetch<CloudFile[]>(`/api/cloud?folder=${encodeURIComponent(targetFolder)}`, authToken),
+          apiFetch<IntegrationsStatus>('/api/integrations', authToken),
+          apiFetch<ContainerMonitor[]>('/api/containers', authToken),
+          apiFetch<{ config: TailscaleConfig; connection: TailscaleConnectionInfo }>('/api/tailscale', authToken),
         ]);
         setAnalytics(ov.analytics);
         setLogs(ov.logs);
@@ -125,6 +157,10 @@ export default function App() {
         setMediaItems(meds);
         setPlayback(pb);
         setCloudFiles(files);
+        setIntegrations(integ);
+        setContainers(conts);
+        const cfgUrl = `https://${ts.config.tailnetHostname}${ts.config.funnelPort === 443 ? '' : `:${ts.config.funnelPort}`}`;
+        setTailscaleUrl(ts.connection.detectedUrl || cfgUrl);
       } finally {
         setRefreshing(false);
       }
@@ -166,6 +202,19 @@ export default function App() {
           loadOverview(token).catch(() => {});
           break;
         }
+        case 'devices:reload': {
+          Promise.all([
+            apiFetch<HomeDevice[]>('/api/devices', token),
+            apiFetch<IntegrationsStatus>('/api/integrations', token),
+          ])
+            .then(([devs, integ]) => {
+              setDevices(devs);
+              setIntegrations(integ);
+              return loadOverview(token);
+            })
+            .catch(() => {});
+          break;
+        }
         case 'routine:executed': {
           const rt = evt.payload as AlexaRoutine;
           setRoutines((prev) => prev.map((r) => (r.id === rt.id ? rt : r)));
@@ -183,8 +232,11 @@ export default function App() {
           break;
         }
         case 'media:deleted': {
-          const { id } = evt.payload as { id: number };
-          setMediaItems((prev) => prev.filter((m) => m.id !== id));
+          const payload = evt.payload as { id?: number; ids?: number[] };
+          const removed = new Set(payload.ids ?? (payload.id ? [payload.id] : []));
+          if (removed.size > 0) {
+            setMediaItems((prev) => prev.filter((m) => !removed.has(m.id)));
+          }
           break;
         }
         case 'cloud:updated': {
@@ -200,6 +252,40 @@ export default function App() {
           setLogs((prev) =>
             prev.some((l) => l.id === log.id) ? prev : [log, ...prev].slice(0, 18)
           );
+          break;
+        }
+        case 'activity:deleted': {
+          const payload = evt.payload as { ids?: number[] };
+          const removed = new Set(payload.ids ?? []);
+          if (removed.size > 0) {
+            setLogs((prev) => prev.filter((l) => !removed.has(l.id)));
+          }
+          loadOverview(token).catch(() => {});
+          break;
+        }
+        case 'container:created': {
+          const created = evt.payload as ContainerMonitor;
+          setContainers((prev) =>
+            prev.some((c) => c.id === created.id) ? prev : [created, ...prev]
+          );
+          break;
+        }
+        case 'container:updated': {
+          const updated = evt.payload as ContainerMonitor;
+          setContainers((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+          break;
+        }
+        case 'container:deleted': {
+          const payload = evt.payload as { id?: number; ids?: number[] };
+          const removed = new Set(payload.ids ?? (payload.id ? [payload.id] : []));
+          if (removed.size > 0) {
+            setContainers((prev) => prev.filter((c) => !removed.has(c.id)));
+          }
+          break;
+        }
+        case 'tailscale:updated': {
+          const cfg = evt.payload as TailscaleConfig;
+          setTailscaleUrl(`https://${cfg.tailnetHostname}${cfg.funnelPort === 443 ? '' : `:${cfg.funnelPort}`}`);
           break;
         }
         default:
@@ -229,6 +315,10 @@ export default function App() {
     macAddress: string;
     wifiBand: string;
     streamUrl?: string;
+    snapshotUrl?: string;
+    model?: string;
+    authUser?: string;
+    authPass?: string;
   }) => {
     if (!token) return;
     const created = await apiFetch<HomeDevice>('/api/devices', token, {
@@ -242,6 +332,70 @@ export default function App() {
     if (!token) return;
     await apiFetch(`/api/devices/${id}`, token, { method: 'DELETE' });
     setDevices((prev) => prev.filter((d) => d.id !== id));
+  };
+
+  const handleBulkDeleteDevices = async (ids: number[]) => {
+    if (!token || ids.length === 0) return;
+    await apiFetch('/api/devices/bulk-delete', token, {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+    const removed = new Set(ids);
+    setDevices((prev) => prev.filter((d) => !removed.has(d.id)));
+    loadOverview(token).catch(() => {});
+  };
+
+  const handleScanNetwork = async (): Promise<NetworkScanSummary> => {
+    if (!token) throw new Error('Non authentifié');
+    const summary = await apiFetch<NetworkScanSummary>('/api/network/scan', token, {
+      method: 'POST',
+    });
+    const [devs, integ] = await Promise.all([
+      apiFetch<HomeDevice[]>('/api/devices', token),
+      apiFetch<IntegrationsStatus>('/api/integrations', token),
+    ]);
+    setDevices(devs);
+    setIntegrations(integ);
+    loadOverview(token).catch(() => {});
+    return summary;
+  };
+
+  const handleSyncTapo = async (email: string, password: string) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      ok: boolean;
+      syncedCount: number;
+      addedCount: number;
+      updatedCount: number;
+      tapoFound: number;
+      camerasFound: number;
+    }>('/api/integrations/tapo/sync', token, {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+    const [devs, integ] = await Promise.all([
+      apiFetch<HomeDevice[]>('/api/devices', token),
+      apiFetch<IntegrationsStatus>('/api/integrations', token),
+    ]);
+    setDevices(devs);
+    setIntegrations(integ);
+    loadOverview(token).catch(() => {});
+    return res;
+  };
+
+  const handleSaveIntegrations = async (payload: {
+    tapoEmail?: string;
+    tapoPassword?: string;
+    cameraDefaultUser?: string;
+    cameraDefaultPass?: string;
+  }) => {
+    if (!token) return;
+    await apiFetch('/api/integrations', token, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    const integ = await apiFetch<IntegrationsStatus>('/api/integrations', token);
+    setIntegrations(integ);
   };
 
   const handleRunRoutine = async (id: number) => {
@@ -274,8 +428,10 @@ export default function App() {
     return (
       <AuthGate
         platform={platform}
+        skipAutoResume={skipAutoResume}
         onPlatformChange={setPlatform}
         onAuthenticated={(newToken, authUser) => {
+          setSkipAutoResume(false);
           setToken(newToken);
           setUser(authUser);
         }}
@@ -348,6 +504,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setSkipAutoResume(true);
                 setToken(null);
                 setUser(null);
               }}
@@ -405,28 +562,41 @@ export default function App() {
         <main className="flex-1 px-4 sm:px-8 py-6 sm:py-8 max-w-[1440px] w-full mx-auto">
           {activeTab === 'analytics' && (
             <AnalyticsView
+              token={token}
               analytics={analytics}
               logs={logs}
               connectedClients={connectedClients}
               onNavigate={setActiveTab}
+              onRefreshLogs={() => loadOverview(token)}
             />
           )}
           {activeTab === 'domotics' && (
             <DomoticsView
               devices={devices}
               routines={routines}
+              integrations={integrations}
               onUpdateDevice={handleUpdateDevice}
               onCreateDevice={handleCreateDevice}
               onDeleteDevice={handleDeleteDevice}
+              onBulkDeleteDevices={handleBulkDeleteDevices}
               onRunRoutine={handleRunRoutine}
+              onScanNetwork={handleScanNetwork}
+              onSyncTapo={handleSyncTapo}
+              onSaveIntegrations={handleSaveIntegrations}
             />
           )}
           {activeTab === 'cameras' && (
             <CamerasView
               token={token}
               devices={devices}
+              integrations={integrations}
               onUpdateDevice={handleUpdateDevice}
               onCreateDevice={handleCreateDevice}
+              onDeleteDevice={handleDeleteDevice}
+              onBulkDeleteDevices={handleBulkDeleteDevices}
+              onScanNetwork={handleScanNetwork}
+              onSyncTapo={handleSyncTapo}
+              onSaveIntegrations={handleSaveIntegrations}
             />
           )}
           {activeTab === 'streaming' && (
@@ -456,8 +626,32 @@ export default function App() {
               onRefresh={(f) => loadCloud(token, f ?? cloudFolder)}
             />
           )}
+          {activeTab === 'containers' && (
+            <ContainerView
+              token={token}
+              currentUser={user}
+              containers={containers}
+              tailscaleBaseUrl={tailscaleUrl}
+              onRefreshContainers={() => loadContainers(token)}
+            />
+          )}
           {activeTab === 'tailscale' && (
-            <TailscaleView token={token} currentUser={user} />
+            <TailscaleView
+              token={token}
+              currentUser={user}
+              onOpenUsers={() => setActiveTab('users')}
+              onConfigUpdated={(cfg) =>
+                setTailscaleUrl(`https://${cfg.tailnetHostname}${cfg.funnelPort === 443 ? '' : `:${cfg.funnelPort}`}`)
+              }
+            />
+          )}
+          {activeTab === 'users' && (
+            <UsersView
+              token={token}
+              currentUser={user}
+              connectedClients={connectedClients}
+              onCurrentUserUpdated={(updatedUser) => setUser(updatedUser)}
+            />
           )}
         </main>
       </div>
@@ -468,7 +662,7 @@ export default function App() {
         className="lg:hidden fixed bottom-0 inset-x-0 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 z-40"
       >
         {(
-          ['analytics', 'domotics', 'cameras', 'streaming', 'cloud'] as TabId[]
+          ['analytics', 'domotics', 'cameras', 'containers', 'cloud'] as TabId[]
         ).map((tabId) => {
           const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;
@@ -549,6 +743,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setSkipAutoResume(true);
                     setToken(null);
                     setUser(null);
                     setMobileMenuOpen(false);

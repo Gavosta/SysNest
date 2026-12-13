@@ -7,7 +7,7 @@ import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db, CLOUD_DIR, MEDIA_DIR } from './server/db.ts';
+import { db, CLOUD_DIR, MEDIA_DIR, createSqliteSnapshotBackup, getBackupSummary } from './server/db.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -20,14 +20,38 @@ import {
   detectClientPlatform,
   type AuthenticatedRequest,
 } from './server/auth.ts';
+import {
+  getLocalNetworkInfo,
+  scanLocalNetwork,
+  syncTapoCloudDevices,
+  controlPhysicalDevice,
+  grabCameraLiveJpeg,
+  normalizeMac,
+  type DiscoveredHardware,
+} from './server/networkDiscovery.ts';
+import {
+  extractTailscaleHostFromRequest,
+  isPlaceholderTailscaleHost,
+  listLocalDockerContainers,
+  normalizeTailscaleHostInput,
+  probeContainerEndpoint,
+  probeLocalTailscaleCli,
+  runDockerContainerAction,
+  validateContainerHttpsUrl,
+} from './server/containersAndTailscale.ts';
 import type {
   ClientPlatform,
   ConnectedClient,
+  ContainerCategory,
+  ContainerMonitor,
+  ContainerStatus,
   DeviceBrand,
   DeviceCategory,
+  DeviceSource,
   DeviceStatus,
   HomeDevice,
   QosPriority,
+  UserRole,
 } from './src/types.ts';
 
 const PORT = Number(process.env.HUB_PORT || process.env.PORT || 3000);
@@ -114,6 +138,11 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
     ptzTilt: Number(r.ptz_tilt),
     nightMode: Boolean(r.night_mode),
     qosPriority: (r.qos_priority as QosPriority) || 'normal',
+    source: ((r.source as DeviceSource) || 'manual'),
+    externalId: String(r.external_id || ''),
+    model: String(r.model || ''),
+    authUser: String(r.auth_user || ''),
+    hasAuthPass: Boolean(r.auth_pass),
     updatedAt: String(r.updated_at),
   };
 }
@@ -121,6 +150,89 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
 function getAllDevices(): HomeDevice[] {
   const rows = db.prepare('SELECT * FROM devices ORDER BY brand, id').all() as Record<string, unknown>[];
   return rows.map(mapDeviceRow);
+}
+
+function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: number; updatedCount: number } {
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  const txn = db.transaction((list: DiscoveredHardware[]) => {
+    for (const dev of list) {
+      const normMac = normalizeMac(dev.macAddress);
+      const existing = (dev.externalId
+        ? db.prepare('SELECT * FROM devices WHERE external_id = ?').get(dev.externalId)
+        : undefined) as Record<string, unknown> | undefined
+        || (normMac.includes(':')
+          ? (db.prepare('SELECT * FROM devices WHERE UPPER(mac_address) = ?').get(normMac) as Record<string, unknown> | undefined)
+          : undefined)
+        || (dev.ipAddress && dev.ipAddress !== 'Tapo Cloud'
+          ? (db.prepare('SELECT * FROM devices WHERE ip_address = ?').get(dev.ipAddress) as Record<string, unknown> | undefined)
+          : undefined);
+
+      if (existing) {
+        db.prepare(`
+          UPDATE devices
+          SET name = ?, brand = ?, category = ?, ip_address = ?, mac_address = ?, status = 'online',
+              is_on = ?, power_watts = ?, brightness = ?, signal_dbm = ?, wifi_band = ?,
+              stream_url = CASE WHEN ? != '' THEN ? ELSE stream_url END,
+              source = ?, external_id = CASE WHEN ? != '' THEN ? ELSE external_id END,
+              model = CASE WHEN ? != '' THEN ? ELSE model END,
+              updated_at = datetime('now')
+          WHERE id = ?
+        `).run(
+          dev.name,
+          dev.brand,
+          dev.category,
+          dev.ipAddress,
+          normMac,
+          dev.isOn ? 1 : 0,
+          dev.powerWatts,
+          dev.brightness,
+          dev.signalDbm,
+          dev.wifiBand,
+          dev.streamUrl,
+          dev.streamUrl,
+          dev.source,
+          dev.externalId,
+          dev.externalId,
+          dev.model,
+          dev.model,
+          Number(existing.id)
+        );
+        updatedCount++;
+      } else {
+        db.prepare(`
+          INSERT INTO devices (
+            name, brand, category, room, ip_address, mac_address, status, is_on,
+            power_watts, brightness, color_temp, signal_dbm, wifi_band, bandwidth_mbps,
+            stream_url, snapshot_url, motion_enabled, qos_priority, source, external_id, model
+          ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, 4000, ?, ?, ?, ?, ?, 1, 'normal', ?, ?, ?)
+        `).run(
+          dev.name,
+          dev.brand,
+          dev.category,
+          dev.room,
+          dev.ipAddress,
+          normMac,
+          dev.isOn ? 1 : 0,
+          dev.powerWatts,
+          dev.brightness,
+          dev.signalDbm,
+          dev.wifiBand,
+          dev.brand === 'camera' ? 4.2 : 0.4,
+          dev.streamUrl,
+          dev.snapshotUrl,
+          dev.source,
+          dev.externalId,
+          dev.model
+        );
+        addedCount++;
+      }
+    }
+  });
+
+  txn(items);
+  return { addedCount, updatedCount };
 }
 
 function safeResolveInside(baseDir: string, relativePath: string): string | null {
@@ -137,6 +249,19 @@ function sanitizeFilename(rawName: string): string {
   return base || `fichier_${Date.now()}`;
 }
 
+function parsePositiveIdList(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<number>();
+  for (const item of raw) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n > 0) {
+      unique.add(n);
+      if (unique.size >= 500) break;
+    }
+  }
+  return Array.from(unique);
+}
+
 function isSafeHttpOrRtspUrl(urlStr: string): boolean {
   if (!urlStr) return true;
   try {
@@ -148,9 +273,134 @@ function isSafeHttpOrRtspUrl(urlStr: string): boolean {
 }
 
 function isRequestViaTailscale(req: http.IncomingMessage): boolean {
-  const host = String(req.headers.host || '').toLowerCase();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
   const hasTsHeader = Boolean(req.headers['tailscale-user-login']);
   return hasTsHeader || host.includes('.ts.net');
+}
+
+const REMEMBER_COOKIE_NAME = 'sysnest_remember';
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function hashRememberSecret(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || xfProto.includes('https');
+}
+
+function setRememberCookie(req: express.Request, res: express.Response, rawToken: string): void {
+  const maxAge = 30 * 24 * 60 * 60;
+  const encoded = encodeURIComponent(rawToken);
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${REMEMBER_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${REMEMBER_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax`
+    );
+  }
+}
+
+function clearRememberCookie(req: express.Request, res: express.Response): void {
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${REMEMBER_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${REMEMBER_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`
+    );
+  }
+}
+
+function createRememberSession(req: express.Request, res: express.Response, userId: number, username: string, platform: ClientPlatform): void {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashRememberSecret(rawToken);
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  db.prepare('DELETE FROM remember_tokens WHERE expires_at <= datetime(\'now\')').run();
+  db.prepare(
+    'INSERT INTO remember_tokens (user_id, username, token_hash, platform, expires_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(userId, username, tokenHash, platform, expiresAt);
+  setRememberCookie(req, res, rawToken);
+}
+
+function findRememberedUserFromCookie(req: express.Request): {
+  tokenHash: string;
+  user: { id: number; username: string; displayName: string; role: UserRole };
+} | null {
+  const cookies = parseCookies(req.headers.cookie);
+  const rawToken = cookies[REMEMBER_COOKIE_NAME];
+  if (!rawToken) return null;
+  const tokenHash = hashRememberSecret(rawToken);
+  const row = db
+    .prepare('SELECT user_id, username, expires_at FROM remember_tokens WHERE token_hash = ?')
+    .get(tokenHash) as { user_id: number; username: string; expires_at: string } | undefined;
+  if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+    return null;
+  }
+
+  if (row.user_id === 0 && row.username === 'admin' && process.env.HUB_ADMIN_PASSCODE?.trim()) {
+    return {
+      tokenHash,
+      user: { id: 0, username: 'admin', displayName: 'Administrateur Local', role: 'admin' },
+    };
+  }
+
+  const userRow = db
+    .prepare('SELECT id, username, display_name, role FROM users WHERE id = ?')
+    .get(row.user_id) as { id: number; username: string; display_name: string; role: UserRole } | undefined;
+  if (!userRow) return null;
+
+  return {
+    tokenHash,
+    user: {
+      id: userRow.id,
+      username: userRow.username,
+      displayName: userRow.display_name,
+      role: userRow.role,
+    },
+  };
+}
+
+function hasValidCookieActionOrigin(req: express.Request): boolean {
+  if (req.headers['x-requested-with'] === 'SysNest') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (origin && expectedHost) {
+    try {
+      return new URL(origin).host === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 // WebSocket Connection & Authentication
@@ -206,13 +456,21 @@ wss.on('connection', (ws, req) => {
 });
 
 // ==================== AUTH ROUTES ====================
-app.get('/api/auth/status', (_req, res) => {
+app.get('/api/auth/status', (req, res) => {
   const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
   const envPasscodeActive = Boolean(process.env.HUB_ADMIN_PASSCODE?.trim());
+  const remembered = findRememberedUserFromCookie(req);
   res.json({
     needsSetup: userCount === 0 && !envPasscodeActive,
     envPasscodeActive,
     hasUsers: userCount > 0,
+    rememberedAccount: remembered
+      ? {
+          username: remembered.user.username,
+          displayName: remembered.user.displayName,
+          role: remembered.user.role,
+        }
+      : null,
   });
 });
 
@@ -227,6 +485,7 @@ app.post('/api/auth/setup', async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const displayName = typeof req.body?.displayName === 'string' && req.body.displayName.trim() ? req.body.displayName.trim() : username;
+  const rememberMe = Boolean(req.body?.rememberMe);
 
   if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
     res.status(400).json({ error: 'Le nom d’utilisateur doit contenir 3 à 32 caractères alphanumériques.' });
@@ -246,6 +505,9 @@ app.post('/api/auth/setup', async (req, res) => {
     const user = { id: Number(result.lastInsertRowid), username, displayName: displayName.slice(0, 60), role: 'admin' as const };
     const platform = detectClientPlatform(req.headers['user-agent'], req.body?.platform);
     const token = signAuthToken(user, platform);
+    if (rememberMe) {
+      createRememberSession(req, res, user.id, user.username, platform);
+    }
     logActivity(username, platform, 'Sécurité', `Compte administrateur local « ${username} » initialisé.`);
     res.status(201).json({ token, user });
   } catch {
@@ -256,6 +518,7 @@ app.post('/api/auth/setup', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const rememberMe = Boolean(req.body?.rememberMe);
   const platform = detectClientPlatform(req.headers['user-agent'], req.body?.platform);
 
   if (!username || !password) {
@@ -272,6 +535,9 @@ app.post('/api/auth/login', async (req, res) => {
       ? { id: existingAdmin.id, username: existingAdmin.username, displayName: existingAdmin.display_name, role: 'admin' as const }
       : { id: 0, username: 'admin', displayName: 'Administrateur Local', role: 'admin' as const };
     const token = signAuthToken(user, platform);
+    if (rememberMe) {
+      createRememberSession(req, res, user.id, user.username, platform);
+    }
     logActivity(user.username, platform, 'Sécurité', `Connexion ${platform} réussie.`);
     res.json({ token, user });
     return;
@@ -290,12 +556,89 @@ app.post('/api/auth/login', async (req, res) => {
 
   const user = { id: row.id, username: row.username, displayName: row.display_name, role: row.role };
   const token = signAuthToken(user, platform);
+  if (rememberMe) {
+    createRememberSession(req, res, user.id, user.username, platform);
+  }
   logActivity(user.username, platform, 'Sécurité', `Session ouverte depuis ${platform}.`);
   res.json({ token, user });
 });
 
+app.post('/api/auth/resume', (req, res) => {
+  if (!hasValidCookieActionOrigin(req)) {
+    res.status(403).json({ error: 'Requête non autorisée.' });
+    return;
+  }
+  const remembered = findRememberedUserFromCookie(req);
+  if (!remembered) {
+    res.status(401).json({ error: 'Aucune session mémorisée active.' });
+    return;
+  }
+  const platform = detectClientPlatform(req.headers['user-agent'], req.body?.platform);
+  const token = signAuthToken(remembered.user, platform);
+  res.json({ token, user: remembered.user });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (!hasValidCookieActionOrigin(req)) {
+    res.status(403).json({ error: 'Requête non autorisée.' });
+    return;
+  }
+  if (req.body?.forgetCredentials) {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[REMEMBER_COOKIE_NAME];
+    if (rawToken) {
+      db.prepare('DELETE FROM remember_tokens WHERE token_hash = ?').run(hashRememberSecret(rawToken));
+    }
+    clearRememberCookie(req, res);
+  }
+  res.json({ ok: true });
+});
+
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.user, connectedClients: getConnectedClients() });
+});
+
+app.patch('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (req.user!.id <= 0) {
+    res.status(400).json({ error: 'Le compte virtuel de variable d’environnement ne peut pas être modifié ici.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, username, display_name, role FROM users WHERE id = ?')
+    .get(req.user!.id) as { id: number; username: string; display_name: string; role: UserRole } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Compte introuvable.' });
+    return;
+  }
+
+  const displayName =
+    typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+      ? req.body.displayName.trim().slice(0, 60)
+      : existing.display_name;
+  const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (newPassword && (newPassword.length < 6 || newPassword.length > 128)) {
+    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir entre 6 et 128 caractères.' });
+    return;
+  }
+
+  if (newPassword) {
+    const passwordHash = await hashPassword(newPassword);
+    db.prepare('UPDATE users SET display_name = ?, password_hash = ? WHERE id = ?').run(displayName, passwordHash, existing.id);
+    db.prepare('DELETE FROM remember_tokens WHERE user_id = ?').run(existing.id);
+  } else {
+    db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, existing.id);
+  }
+
+  const updatedUser = {
+    id: existing.id,
+    username: existing.username,
+    displayName,
+    role: existing.role,
+  };
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Sécurité', 'Profil personnel mis à jour.');
+  broadcastEvent('users:updated', {});
+  res.json({ user: updatedUser });
 });
 
 // ==================== USER MANAGEMENT (ADMIN) ====================
@@ -338,10 +681,99 @@ app.post('/api/users', requireAuth, requireAdmin, async (req: AuthenticatedReque
     const info = db
       .prepare('INSERT INTO users (username, password_hash, role, display_name) VALUES (?, ?, ?, ?)')
       .run(username, passwordHash, role, displayName.slice(0, 60));
+    const created = {
+      id: Number(info.lastInsertRowid),
+      username,
+      displayName: displayName.slice(0, 60),
+      role,
+      createdAt: new Date().toISOString(),
+    };
     logActivity(req.user!.username, req.user!.clientPlatform, 'Sécurité', `Nouvel accès créé pour « ${username} ».`);
-    res.status(201).json({ id: Number(info.lastInsertRowid), username, displayName, role });
+    broadcastEvent('users:updated', {});
+    res.status(201).json(created);
   } catch {
     res.status(409).json({ error: 'Ce nom d’utilisateur existe déjà.' });
+  }
+});
+
+app.patch('/api/users/:id', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const targetId = Number(req.params.id);
+  if (!Number.isInteger(targetId) || targetId <= 0) {
+    res.status(400).json({ error: 'Identifiant utilisateur invalide.' });
+    return;
+  }
+
+  const existing = db
+    .prepare('SELECT id, username, display_name, role, created_at FROM users WHERE id = ?')
+    .get(targetId) as
+    | { id: number; username: string; display_name: string; role: UserRole; created_at: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : existing.username;
+  const displayName =
+    typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+      ? req.body.displayName.trim().slice(0, 60)
+      : existing.display_name;
+  const role: UserRole =
+    req.body?.role === 'admin' || req.body?.role === 'member' ? req.body.role : existing.role;
+  const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+    res.status(400).json({ error: 'Nom d’utilisateur invalide (3–32 caractères).' });
+    return;
+  }
+  if (newPassword && (newPassword.length < 6 || newPassword.length > 128)) {
+    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 6 caractères.' });
+    return;
+  }
+  if (existing.role === 'admin' && role !== 'admin') {
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: 'Vous ne pouvez pas retirer votre propre rôle administrateur.' });
+      return;
+    }
+    const adminCount = (db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }).c;
+    if (adminCount <= 1) {
+      res.status(400).json({ error: 'Au moins un administrateur doit rester actif.' });
+      return;
+    }
+  }
+
+  try {
+    if (newPassword) {
+      const passwordHash = await hashPassword(newPassword);
+      db.prepare('UPDATE users SET username = ?, display_name = ?, role = ?, password_hash = ? WHERE id = ?').run(
+        username,
+        displayName,
+        role,
+        passwordHash,
+        targetId
+      );
+      db.prepare('DELETE FROM remember_tokens WHERE user_id = ?').run(targetId);
+    } else {
+      db.prepare('UPDATE users SET username = ?, display_name = ?, role = ? WHERE id = ?').run(
+        username,
+        displayName,
+        role,
+        targetId
+      );
+    }
+
+    const updated = {
+      id: targetId,
+      username,
+      displayName,
+      role,
+      createdAt: existing.created_at,
+    };
+    logActivity(req.user!.username, req.user!.clientPlatform, 'Sécurité', `Compte « ${username} » modifié.`);
+    broadcastEvent('users:updated', {});
+    res.json(updated);
+  } catch {
+    res.status(409).json({ error: 'Ce nom d’utilisateur est déjà utilisé.' });
   }
 });
 
@@ -355,15 +787,74 @@ app.delete('/api/users/:id', requireAuth, requireAdmin, (req: AuthenticatedReque
     res.status(400).json({ error: 'Impossible de supprimer votre propre session active.' });
     return;
   }
+  const target = db.prepare('SELECT username, role FROM users WHERE id = ?').get(targetId) as
+    | { username: string; role: UserRole }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'Utilisateur introuvable.' });
+    return;
+  }
+  if (target.role === 'admin') {
+    const adminCount = (db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }).c;
+    if (adminCount <= 1) {
+      res.status(400).json({ error: 'Impossible de supprimer le dernier administrateur.' });
+      return;
+    }
+  }
+  db.prepare('DELETE FROM remember_tokens WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Sécurité', `Compte « ${target.username} » supprimé.`);
+  broadcastEvent('users:updated', {});
   res.json({ ok: true });
+});
+
+app.post('/api/users/bulk-delete', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids).filter((id) => id !== req.user!.id);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucun utilisateur valide sélectionné (votre session active ne peut pas être supprimée).' });
+    return;
+  }
+
+  const placeholders = ids.map(() => '?').join(', ');
+  const targets = db
+    .prepare(`SELECT id, username, role FROM users WHERE id IN (${placeholders})`)
+    .all(...ids) as Array<{ id: number; username: string; role: UserRole }>;
+
+  if (targets.length === 0) {
+    res.status(404).json({ error: 'Aucun utilisateur correspondant trouvé.' });
+    return;
+  }
+
+  const totalAdmins = (db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get() as { c: number }).c;
+  const adminsToRemove = targets.filter((t) => t.role === 'admin').length;
+  if (totalAdmins - adminsToRemove < 1) {
+    res.status(400).json({ error: 'Au moins un administrateur doit rester actif.' });
+    return;
+  }
+
+  const targetIds = targets.map((t) => t.id);
+  const delPlaceholders = targetIds.map(() => '?').join(', ');
+  const deleteTxn = db.transaction(() => {
+    db.prepare(`DELETE FROM remember_tokens WHERE user_id IN (${delPlaceholders})`).run(...targetIds);
+    db.prepare(`DELETE FROM users WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  });
+  deleteTxn();
+
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Sécurité',
+    `${targetIds.length} compte(s) utilisateur supprimé(s).`
+  );
+  broadcastEvent('users:updated', {});
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
 });
 
 // ==================== ANALYTICS & TELEMETRY ====================
 app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
   const cpus = os.cpus();
   const loadAvg = os.loadavg()[0] || 0;
-  const cpuLoadPercent = Math.min(99, Math.max(4, Math.round((loadAvg / Math.max(1, cpus.length)) * 100) || 18));
+  const cpuLoadPercent = Math.min(99, Math.max(0, Math.round((loadAvg / Math.max(1, cpus.length)) * 100)));
   const ramTotalGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
   const ramFreeGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
   const ramUsedGb = Number(Math.max(0.4, ramTotalGb - ramFreeGb).toFixed(1));
@@ -398,21 +889,48 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
     .prepare('SELECT id, actor, client_type, category, message, created_at FROM activity_logs ORDER BY id DESC LIMIT 18')
     .all() as Array<{ id: number; actor: string; client_type: string; category: string; message: string; created_at: string }>;
 
+  const mediaRows = db.prepare("SELECT type, file_path FROM media_items WHERE file_path != ''").all() as Array<{
+    type: string;
+    file_path: string;
+  }>;
+  let videoBytes = 0;
+  let musicBytes = 0;
+  for (const row of mediaRows) {
+    const resolved = path.resolve(MEDIA_DIR, path.basename(row.file_path));
+    try {
+      const size = fs.statSync(resolved).size;
+      if (row.type === 'video') videoBytes += size;
+      else if (row.type === 'music') musicBytes += size;
+    } catch {
+      // Ignore missing disk files
+    }
+  }
+
+  const activePlayback = db.prepare('SELECT is_playing FROM playback_sync WHERE id = 1').get() as { is_playing: number } | undefined;
+  const iotLiveMbps = Number(
+    devices
+      .filter((d) => d.brand === 'tapo' || d.brand === 'camera' || d.brand === 'alexa')
+      .reduce((acc, d) => acc + (d.isOn ? d.bandwidthMbps : 0), 0)
+      .toFixed(1)
+  );
+  const streamLiveMbps = activePlayback?.is_playing ? Number((videoCount > 0 ? 12 : 4).toFixed(1)) : 0;
+  const cloudLiveMbps = Number(Math.max(0, totalBandwidthMbps - iotLiveMbps - streamLiveMbps).toFixed(1));
+
   const trafficSeries = [
-    { hour: '02h', streamingMbps: 8, cloudMbps: 24, iotMbps: 3 },
-    { hour: '06h', streamingMbps: 4, cloudMbps: 12, iotMbps: 3 },
-    { hour: '10h', streamingMbps: 16, cloudMbps: 42, iotMbps: 5 },
-    { hour: '14h', streamingMbps: 28, cloudMbps: 36, iotMbps: 7 },
-    { hour: '18h', streamingMbps: 64, cloudMbps: 31, iotMbps: 11 },
-    { hour: '21h', streamingMbps: 92, cloudMbps: 19, iotMbps: 12 },
-    { hour: 'Maint.', streamingMbps: Math.max(12, Math.round(totalBandwidthMbps * 0.52)), cloudMbps: 22, iotMbps: 10 },
+    { hour: '-6h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: '-5h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: '-4h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: '-3h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: '-2h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: '-1h', streamingMbps: 0, cloudMbps: 0, iotMbps: 0 },
+    { hour: 'Maint.', streamingMbps: streamLiveMbps, cloudMbps: cloudLiveMbps, iotMbps: iotLiveMbps },
   ];
 
-  const cloudGb = Number(Math.max(1.4, cloudAgg.total_bytes / 1024 ** 3 + 18.4).toFixed(1));
-  const videoGb = Number((videoCount * 14.2 + 42).toFixed(1));
-  const musicGb = Number((musicCount * 0.45 + 12.6).toFixed(1));
-  const camGb = Number((camerasOnline * 24.5 + 16).toFixed(1));
-  const totalStorageGb = cloudGb + videoGb + musicGb + camGb;
+  const cloudGb = Number((cloudAgg.total_bytes / 1024 ** 3).toFixed(2));
+  const videoGb = Number((videoBytes / 1024 ** 3).toFixed(2));
+  const musicGb = Number((musicBytes / 1024 ** 3).toFixed(2));
+  const totalStorageGb = cloudGb + videoGb + musicGb;
+  const pct = (gb: number) => (totalStorageGb > 0 ? Math.round((gb / totalStorageGb) * 100) : 0);
 
   res.json({
     analytics: {
@@ -444,10 +962,9 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
       },
       trafficSeries,
       storageBreakdown: [
-        { label: 'Serveur Streaming Vidéo', gb: videoGb, percent: Math.round((videoGb / totalStorageGb) * 100) },
-        { label: 'Captures Caméras IP', gb: camGb, percent: Math.round((camGb / totalStorageGb) * 100) },
-        { label: 'Cloud Personnel Local', gb: cloudGb, percent: Math.round((cloudGb / totalStorageGb) * 100) },
-        { label: 'Bibliothèque Musique', gb: musicGb, percent: Math.round((musicGb / totalStorageGb) * 100) },
+        { label: 'Serveur Streaming Vidéo', gb: videoGb, percent: pct(videoGb) },
+        { label: 'Cloud Personnel Local', gb: cloudGb, percent: pct(cloudGb) },
+        { label: 'Bibliothèque Musique', gb: musicGb, percent: pct(musicGb) },
       ],
     },
     logs: logs.map((l) => ({
@@ -460,6 +977,18 @@ app.get('/api/dashboard/overview', requireAuth, (_req, res) => {
     })),
     connectedClients: getConnectedClients(),
   });
+});
+
+app.post('/api/activity-logs/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucune entrée de journal sélectionnée.' });
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  const info = db.prepare(`DELETE FROM activity_logs WHERE id IN (${placeholders})`).run(...ids);
+  broadcastEvent('activity:deleted', { ids });
+  res.json({ ok: true, deleted: info.changes, deletedIds: ids });
 });
 
 // ==================== DEVICES & DOMOTICS (TAPO, TP-LINK, ALEXA, CAMERAS, WIFI) ====================
@@ -476,23 +1005,26 @@ app.post('/api/devices', requireAuth, (req: AuthenticatedRequest, res) => {
   const macAddress = typeof req.body?.macAddress === 'string' ? req.body.macAddress.trim().slice(0, 24) : '00:11:22:33:44:55';
   const wifiBand = typeof req.body?.wifiBand === 'string' ? req.body.wifiBand.trim().slice(0, 16) : '2.4 GHz';
   const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : '';
+  const customSnapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : '';
+  const model = typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 60) : '';
+  const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : '';
+  const authPass = typeof req.body?.authPass === 'string' ? req.body.authPass.slice(0, 128) : '';
 
   if (!name || !['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'].includes(brand) || !['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'].includes(category)) {
     res.status(400).json({ error: 'Paramètres d’appareil invalides.' });
     return;
   }
-  if (!isSafeHttpOrRtspUrl(streamUrl)) {
+  if (!isSafeHttpOrRtspUrl(streamUrl) || !isSafeHttpOrRtspUrl(customSnapshotUrl)) {
     res.status(400).json({ error: 'URL de flux invalide (http, https ou rtsp uniquement).' });
     return;
   }
 
-  const snapshotUrl = brand === 'camera' ? '/src/assets/images/cam_living_room_1797114697387.jpg' : '';
   const info = db
     .prepare(
-      `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, wifi_band, stream_url, snapshot_url)
-       VALUES (?, ?, ?, ?, ?, ?, 'online', 1, ?, ?, ?, ?)`
+      `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, wifi_band, stream_url, snapshot_url, source, model, auth_user, auth_pass)
+       VALUES (?, ?, ?, ?, ?, ?, 'online', 1, ?, ?, ?, ?, 'manual', ?, ?, ?)`
     )
-    .run(name, brand, category, room, ipAddress, macAddress, category === 'plug' ? 18.0 : 4.5, wifiBand, streamUrl, snapshotUrl);
+    .run(name, brand, category, room, ipAddress, normalizeMac(macAddress), category === 'plug' ? 18.0 : 4.5, wifiBand, streamUrl, customSnapshotUrl, model, authUser, authPass);
 
   const created = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(info.lastInsertRowid) as Record<string, unknown>);
   broadcastEvent('device:created', created);
@@ -500,7 +1032,7 @@ app.post('/api/devices', requireAuth, (req: AuthenticatedRequest, res) => {
   res.status(201).json(created);
 });
 
-app.patch('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'Identifiant invalide.' });
@@ -509,6 +1041,19 @@ app.patch('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const existing = db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Appareil introuvable.' });
+    return;
+  }
+
+  const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 80) : String(existing.name);
+  const room = typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim().slice(0, 50) : String(existing.room);
+  const ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : String(existing.ip_address);
+  const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : String(existing.stream_url || '');
+  const snapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : String(existing.snapshot_url || '');
+  const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : String(existing.auth_user || '');
+  const authPass = typeof req.body?.authPass === 'string' && req.body.authPass !== '' ? req.body.authPass.slice(0, 128) : String(existing.auth_pass || '');
+
+  if (!isSafeHttpOrRtspUrl(streamUrl) || (snapshotUrl && !snapshotUrl.startsWith('/src/') && !isSafeHttpOrRtspUrl(snapshotUrl))) {
+    res.status(400).json({ error: 'URL de flux invalide.' });
     return;
   }
 
@@ -531,10 +1076,32 @@ app.patch('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => {
 
   db.prepare(`
     UPDATE devices
-    SET is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
+    SET name = ?, room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+        is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
         ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
     WHERE id = ?
-  `).run(isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
+  `).run(name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
+
+  // Send real hardware control command when applicable (Tapo KLAP / Cloud / Kasa LAN)
+  if (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number') {
+    const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+      tapo_email: string;
+      tapo_password: string;
+    };
+    await controlPhysicalDevice({
+      source: (existing.source as DeviceSource) || 'manual',
+      brand: existing.brand as DeviceBrand,
+      category: existing.category as DeviceCategory,
+      ipAddress,
+      externalId: String(existing.external_id || ''),
+      tapoEmail: cfg?.tapo_email || '',
+      tapoPassword: cfg?.tapo_password || '',
+      patch: {
+        isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
+        brightness: typeof req.body?.brightness === 'number' ? brightness : undefined,
+      },
+    }).catch(() => {});
+  }
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   broadcastEvent('device:updated', updated);
@@ -555,6 +1122,26 @@ app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => 
   res.json({ ok: true });
 });
 
+app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucun appareil sélectionné.' });
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  const targets = db.prepare(`SELECT id FROM devices WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: number }>;
+  const targetIds = targets.map((t) => t.id);
+  if (targetIds.length === 0) {
+    res.status(404).json({ error: 'Aucun appareil correspondant trouvé.' });
+    return;
+  }
+  const delPlaceholders = targetIds.map(() => '?').join(', ');
+  db.prepare(`DELETE FROM devices WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  broadcastEvent('devices:reload', { deletedIds: targetIds });
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `${targetIds.length} appareil(s) retiré(s).`);
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
+});
+
 app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
@@ -565,6 +1152,152 @@ app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, r
   const mapped = mapDeviceRow(cam);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Caméras', `Capture instantanée enregistrée pour ${mapped.name}.`);
   res.json({ ok: true, capturedAt: new Date().toISOString(), camera: mapped });
+});
+
+app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
+  if (!cam) {
+    res.status(404).json({ error: 'Caméra introuvable.' });
+    return;
+  }
+  const cfg = db.prepare('SELECT camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
+    camera_default_user: string;
+    camera_default_pass: string;
+  };
+  const authUser = String(cam.auth_user || cfg?.camera_default_user || '');
+  const authPass = String(cam.auth_pass || cfg?.camera_default_pass || '');
+
+  const result = await grabCameraLiveJpeg({
+    ipAddress: String(cam.ip_address || ''),
+    streamUrl: String(cam.stream_url || ''),
+    snapshotUrl: String(cam.snapshot_url || ''),
+    authUser,
+    authPass,
+  });
+
+  if (!result.buffer) {
+    res.status(424).json({ error: result.reason || 'Flux vidéo local indisponible.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(result.buffer);
+});
+
+// ==================== REAL LAN WIFI SCAN & TP-LINK TAPO SYNC ====================
+app.get('/api/integrations', requireAuth, (_req, res) => {
+  const cfg = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
+  const netInfo = getLocalNetworkInfo();
+  res.json({
+    tapoEmail: String(cfg?.tapo_email || ''),
+    hasTapoPassword: Boolean(cfg?.tapo_password),
+    cameraDefaultUser: String(cfg?.camera_default_user || ''),
+    hasCameraDefaultPass: Boolean(cfg?.camera_default_pass),
+    lastLanScanAt: cfg?.last_lan_scan_at ? String(cfg.last_lan_scan_at) : null,
+    lastTapoSyncAt: cfg?.last_tapo_sync_at ? String(cfg.last_tapo_sync_at) : null,
+    isCloudSandbox: netInfo.isCloudSandbox,
+    localSubnets: netInfo.subnets.map((s) => ({ name: s.name, address: s.address, cidr: s.cidr })),
+  });
+});
+
+app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
+  const current = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
+  const tapoEmail = typeof req.body?.tapoEmail === 'string' ? req.body.tapoEmail.trim().slice(0, 120) : String(current.tapo_email || '');
+  const tapoPassword = req.body?.clearTapo
+    ? ''
+    : typeof req.body?.tapoPassword === 'string' && req.body.tapoPassword.length > 0
+      ? req.body.tapoPassword.slice(0, 128)
+      : String(current.tapo_password || '');
+  const cameraDefaultUser = typeof req.body?.cameraDefaultUser === 'string' ? req.body.cameraDefaultUser.trim().slice(0, 80) : String(current.camera_default_user || '');
+  const cameraDefaultPass = typeof req.body?.cameraDefaultPass === 'string' && req.body.cameraDefaultPass.length > 0
+    ? req.body.cameraDefaultPass.slice(0, 128)
+    : String(current.camera_default_pass || '');
+
+  db.prepare(`
+    UPDATE integrations_config
+    SET tapo_email = ?, tapo_password = ?, camera_default_user = ?, camera_default_pass = ?, updated_at = datetime('now')
+    WHERE id = 1
+  `).run(tapoEmail, tapoPassword, cameraDefaultUser, cameraDefaultPass);
+
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', 'Paramètres TP-Link Tapo & Caméras mis à jour.');
+  res.json({ ok: true, tapoEmail, hasTapoPassword: Boolean(tapoPassword), cameraDefaultUser, hasCameraDefaultPass: Boolean(cameraDefaultPass) });
+});
+
+app.post('/api/network/scan', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const result = await scanLocalNetwork();
+  const { addedCount, updatedCount } = upsertDiscoveredHardware(result.devices);
+
+  db.prepare("UPDATE integrations_config SET last_lan_scan_at = datetime('now'), updated_at = datetime('now') WHERE id = 1").run();
+
+  const summary = {
+    discoveredCount: result.devices.length,
+    addedCount,
+    updatedCount,
+    tapoCount: result.devices.filter((d) => d.brand === 'tapo').length,
+    tplinkCount: result.devices.filter((d) => d.brand === 'tplink').length,
+    cameraCount: result.devices.filter((d) => d.brand === 'camera').length,
+    alexaCount: result.devices.filter((d) => d.brand === 'alexa').length,
+    scannedSubnets: result.scannedSubnets,
+    isCloudSandbox: result.isCloudSandbox,
+    notes: result.notes,
+  };
+
+  broadcastEvent('devices:reload', { summary });
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Réseau',
+    `Scan Wi-Fi terminé : ${summary.discoveredCount} appareil(s) détecté(s) (${summary.tapoCount} Tapo, ${summary.cameraCount} caméras, ${summary.tplinkCount} TP-Link).`
+  );
+  res.json(summary);
+});
+
+app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const current = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
+  const email = typeof req.body?.email === 'string' && req.body.email.trim() ? req.body.email.trim().slice(0, 120) : String(current.tapo_email || '');
+  const password = typeof req.body?.password === 'string' && req.body.password.length > 0 ? req.body.password.slice(0, 128) : String(current.tapo_password || '');
+
+  if (!email || !password) {
+    res.status(400).json({ error: 'Saisissez votre adresse e-mail et mot de passe TP-Link Tapo.' });
+    return;
+  }
+
+  try {
+    const syncRes = await syncTapoCloudDevices(email, password);
+
+    // Persist valid Tapo credentials locally for automatic control & future syncs
+    db.prepare(`
+      UPDATE integrations_config
+      SET tapo_email = ?, tapo_password = ?, last_tapo_sync_at = datetime('now'), updated_at = datetime('now')
+      WHERE id = 1
+    `).run(email, password);
+
+    const { addedCount, updatedCount } = upsertDiscoveredHardware(syncRes.devices);
+    const camerasFound = syncRes.devices.filter((d) => d.brand === 'camera').length;
+    const tapoFound = syncRes.devices.filter((d) => d.brand === 'tapo').length;
+
+    broadcastEvent('devices:reload', { tapoSynced: syncRes.devices.length });
+    logActivity(
+      req.user!.username,
+      req.user!.clientPlatform,
+      'Domotique',
+      `Synchronisation TP-Link Tapo réussie : ${syncRes.devices.length} appareil(s) (${tapoFound} prises/ampoules/capteurs, ${camerasFound} caméras).`
+    );
+
+    res.json({
+      ok: true,
+      syncedCount: syncRes.devices.length,
+      addedCount,
+      updatedCount,
+      tapoFound,
+      camerasFound,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Échec de connexion au compte TP-Link Tapo.';
+    res.status(401).json({ error: `Connexion TP-Link Tapo refusée : ${msg}` });
+  }
 });
 
 // ==================== ALEXA ROUTINES ====================
@@ -672,9 +1405,7 @@ app.post('/api/media/upload', requireAuth, mediaUpload.single('file'), (req: Aut
     return;
   }
 
-  const coverUrl = mediaType === 'music'
-    ? '/src/assets/images/album_cover_ambient_1797114692784.jpg'
-    : '/src/assets/images/media_poster_horizon_1797114692442.jpg';
+  const coverUrl = '';
 
   const info = db
     .prepare(
@@ -723,6 +1454,46 @@ app.delete('/api/media/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   broadcastEvent('media:deleted', { id });
   logActivity(req.user!.username, req.user!.clientPlatform, 'Média', `Média supprimé : ${existing.title}.`);
   res.json({ ok: true });
+});
+
+app.post('/api/media/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucun média sélectionné.' });
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT id, file_path FROM media_items WHERE id IN (${placeholders})`)
+    .all(...ids) as Array<{ id: number; file_path: string }>;
+
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'Aucun média correspondant trouvé.' });
+    return;
+  }
+
+  for (const row of rows) {
+    if (row.file_path) {
+      const resolved = safeResolveInside(MEDIA_DIR, row.file_path);
+      if (resolved && fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    }
+  }
+
+  const targetIds = rows.map((r) => r.id);
+  const delPlaceholders = targetIds.map(() => '?').join(', ');
+  const deleteTxn = db.transaction(() => {
+    db.prepare(
+      `UPDATE playback_sync SET active_media_id = NULL, is_playing = 0 WHERE active_media_id IN (${delPlaceholders})`
+    ).run(...targetIds);
+    db.prepare(`DELETE FROM media_items WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  });
+  deleteTxn();
+
+  broadcastEvent('media:deleted', { ids: targetIds });
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Média', `${targetIds.length} média(s) supprimé(s).`);
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
 });
 
 app.get('/api/media/stream/:id', requireMediaQueryOrBearerAuth, (req, res) => {
@@ -944,19 +1715,338 @@ app.delete('/api/cloud/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ ok: true });
 });
 
+app.post('/api/cloud/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucun fichier ou dossier sélectionné.' });
+    return;
+  }
+
+  const placeholders = ids.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT id, name, relative_path, folder, is_folder FROM cloud_files WHERE id IN (${placeholders})`)
+    .all(...ids) as Array<{ id: number; name: string; relative_path: string; folder: string; is_folder: number }>;
+
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'Aucun élément correspondant trouvé.' });
+    return;
+  }
+
+  const affectedFolders = new Set<string>();
+  const unlinkCloudPath = (relativePath: string) => {
+    if (!relativePath) return;
+    const resolved = safeResolveInside(CLOUD_DIR, relativePath);
+    if (resolved && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  };
+
+  const childFolderPaths: string[] = [];
+  for (const row of rows) {
+    affectedFolders.add(row.folder);
+    if (!row.is_folder) {
+      unlinkCloudPath(row.relative_path);
+    } else {
+      const childPath = row.folder === '/' ? `/${row.name}` : `${row.folder}/${row.name}`;
+      childFolderPaths.push(childPath);
+    }
+  }
+
+  for (const childPath of childFolderPaths) {
+    const descendants = db
+      .prepare('SELECT relative_path, is_folder FROM cloud_files WHERE folder = ? OR folder LIKE ?')
+      .all(childPath, `${childPath}/%`) as Array<{ relative_path: string; is_folder: number }>;
+    for (const desc of descendants) {
+      if (!desc.is_folder) {
+        unlinkCloudPath(desc.relative_path);
+      }
+    }
+  }
+
+  const targetIds = rows.map((r) => r.id);
+  const delPlaceholders = targetIds.map(() => '?').join(', ');
+  const deleteTxn = db.transaction(() => {
+    for (const childPath of childFolderPaths) {
+      db.prepare('DELETE FROM cloud_files WHERE folder = ? OR folder LIKE ?').run(childPath, `${childPath}/%`);
+    }
+    db.prepare(`DELETE FROM cloud_files WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  });
+  deleteTxn();
+
+  for (const folder of affectedFolders) {
+    broadcastEvent('cloud:updated', { folder });
+  }
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Cloud',
+    `${targetIds.length} élément(s) supprimé(s) du cloud local.`
+  );
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
+});
+
+// ==================== CONTAINER HTTPS MONITOR & DOCKER ====================
+const VALID_CONTAINER_CATEGORIES = new Set<ContainerCategory>(['web', 'media', 'cloud', 'domotics', 'infra', 'other']);
+
+function mapContainerRow(r: Record<string, unknown>): ContainerMonitor {
+  return {
+    id: Number(r.id),
+    name: String(r.name),
+    containerName: String(r.container_name || ''),
+    category: (VALID_CONTAINER_CATEGORIES.has(r.category as ContainerCategory) ? r.category : 'web') as ContainerCategory,
+    httpsUrl: String(r.https_url),
+    localPort: Number(r.local_port || 443),
+    status: (['online', 'degraded', 'offline', 'unknown'].includes(String(r.status)) ? String(r.status) : 'unknown') as ContainerStatus,
+    httpStatus: Number(r.http_status || 0),
+    latencyMs: Number(r.latency_ms || 0),
+    tlsValid: Boolean(r.tls_valid),
+    tlsIssuer: String(r.tls_issuer || ''),
+    tlsExpiresAt: String(r.tls_expires_at || ''),
+    pageTitle: String(r.page_title || ''),
+    serverHeader: String(r.server_header || ''),
+    uptimeChecks: Number(r.uptime_checks || 0),
+    uptimeOk: Number(r.uptime_ok || 0),
+    lastError: String(r.last_error || ''),
+    notes: String(r.notes || ''),
+    lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+async function checkAndPersistContainer(id: number): Promise<ContainerMonitor | null> {
+  const row = db.prepare('SELECT * FROM containers WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const probe = await probeContainerEndpoint(String(row.https_url));
+  const okIncrement = probe.status === 'online' ? 1 : 0;
+
+  db.prepare(`
+    UPDATE containers
+    SET status = ?, http_status = ?, latency_ms = ?, tls_valid = ?, tls_issuer = ?, tls_expires_at = ?,
+        page_title = ?, server_header = ?, uptime_checks = uptime_checks + 1, uptime_ok = uptime_ok + ?,
+        last_error = ?, last_checked_at = datetime('now'), updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    probe.status,
+    probe.httpStatus,
+    probe.latencyMs,
+    probe.tlsValid ? 1 : 0,
+    probe.tlsIssuer,
+    probe.tlsExpiresAt,
+    probe.pageTitle,
+    probe.serverHeader,
+    okIncrement,
+    probe.lastError,
+    id
+  );
+
+  const updated = mapContainerRow(db.prepare('SELECT * FROM containers WHERE id = ?').get(id) as Record<string, unknown>);
+  broadcastEvent('container:updated', updated);
+  return updated;
+}
+
+app.get('/api/containers', requireAuth, (_req, res) => {
+  const rows = db.prepare('SELECT * FROM containers ORDER BY id DESC').all() as Record<string, unknown>[];
+  res.json(rows.map(mapContainerRow));
+});
+
+app.get('/api/containers/docker', requireAuth, async (_req, res) => {
+  const info = await listLocalDockerContainers();
+  res.json(info);
+});
+
+app.post('/api/containers/docker/:containerId/:action', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const containerId = String(req.params.containerId || '');
+  const action = String(req.params.action || '');
+  if (!['start', 'stop', 'restart'].includes(action)) {
+    res.status(400).json({ error: 'Action Docker invalide.' });
+    return;
+  }
+  const ok = await runDockerContainerAction(containerId, action as 'start' | 'stop' | 'restart');
+  if (!ok) {
+    res.status(400).json({ error: 'Impossible d’exécuter l’action sur ce conteneur Docker.' });
+    return;
+  }
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Container', `Conteneur Docker « ${containerId} » : ${action}.`);
+  const info = await listLocalDockerContainers();
+  res.json(info);
+});
+
+app.post('/api/containers', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+  const containerName = typeof req.body?.containerName === 'string' ? req.body.containerName.trim().slice(0, 80) : '';
+  const category: ContainerCategory = VALID_CONTAINER_CATEGORIES.has(req.body?.category) ? req.body.category : 'web';
+  const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 200) : '';
+  const urlCheck = validateContainerHttpsUrl(typeof req.body?.httpsUrl === 'string' ? req.body.httpsUrl : '');
+
+  if (!name) {
+    res.status(400).json({ error: 'Le nom de l’application ou du container est requis.' });
+    return;
+  }
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error });
+    return;
+  }
+
+  const localPort =
+    typeof req.body?.localPort === 'number' && req.body.localPort > 0 && req.body.localPort <= 65535
+      ? Math.round(req.body.localPort)
+      : urlCheck.port;
+
+  const info = db
+    .prepare(
+      `INSERT INTO containers (name, container_name, category, https_url, local_port, notes)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(name, containerName, category, urlCheck.url, localPort, notes);
+
+  const id = Number(info.lastInsertRowid);
+  const checked = await checkAndPersistContainer(id);
+  broadcastEvent('container:created', checked);
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Container', `Application HTTPS ajoutée au moniteur : ${name} (${urlCheck.url}).`);
+  res.status(201).json(checked);
+});
+
+app.patch('/api/containers/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM containers WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Container introuvable.' });
+    return;
+  }
+
+  const name = typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim().slice(0, 80) : String(existing.name);
+  const containerName = typeof req.body?.containerName === 'string' ? req.body.containerName.trim().slice(0, 80) : String(existing.container_name || '');
+  const category: ContainerCategory = VALID_CONTAINER_CATEGORIES.has(req.body?.category)
+    ? req.body.category
+    : (existing.category as ContainerCategory);
+  const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 200) : String(existing.notes || '');
+
+  let httpsUrl = String(existing.https_url);
+  let localPort = typeof req.body?.localPort === 'number' && req.body.localPort > 0 && req.body.localPort <= 65535
+    ? Math.round(req.body.localPort)
+    : Number(existing.local_port || 443);
+
+  if (typeof req.body?.httpsUrl === 'string' && req.body.httpsUrl.trim()) {
+    const urlCheck = validateContainerHttpsUrl(req.body.httpsUrl);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+    httpsUrl = urlCheck.url;
+    if (typeof req.body?.localPort !== 'number') {
+      localPort = urlCheck.port;
+    }
+  }
+
+  db.prepare(`
+    UPDATE containers
+    SET name = ?, container_name = ?, category = ?, https_url = ?, local_port = ?, notes = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(name, containerName, category, httpsUrl, localPort, notes, id);
+
+  const updated = await checkAndPersistContainer(id);
+  res.json(updated);
+});
+
+app.post('/api/containers/:id/check', requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  const updated = await checkAndPersistContainer(id);
+  if (!updated) {
+    res.status(404).json({ error: 'Container introuvable.' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.post('/api/containers/check-all', requireAuth, async (_req, res) => {
+  const rows = db.prepare('SELECT id FROM containers ORDER BY id DESC').all() as Array<{ id: number }>;
+  const results = await Promise.all(rows.map((r) => checkAndPersistContainer(r.id)));
+  res.json(results.filter(Boolean));
+});
+
+app.delete('/api/containers/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT name FROM containers WHERE id = ?').get(id) as { name: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Container introuvable.' });
+    return;
+  }
+  db.prepare('DELETE FROM containers WHERE id = ?').run(id);
+  broadcastEvent('container:deleted', { id });
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Container', `Site HTTPS retiré du moniteur : ${existing.name}.`);
+  res.json({ ok: true });
+});
+
+app.post('/api/containers/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
+  const ids = parsePositiveIdList(req.body?.ids);
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Aucun container sélectionné.' });
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  const targets = db.prepare(`SELECT id FROM containers WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: number }>;
+  const targetIds = targets.map((t) => t.id);
+  if (targetIds.length === 0) {
+    res.status(404).json({ error: 'Aucun container correspondant trouvé.' });
+    return;
+  }
+  const delPlaceholders = targetIds.map(() => '?').join(', ');
+  db.prepare(`DELETE FROM containers WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  broadcastEvent('container:deleted', { ids: targetIds });
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Container',
+    `${targetIds.length} site(s) HTTPS retiré(s) du moniteur.`
+  );
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
+});
+
 // ==================== TAILSCALE & FUNNEL CONFIG ====================
-app.get('/api/tailscale', requireAuth, (req, res) => {
-  const row = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown>;
+app.get('/api/tailscale', requireAuth, async (req, res) => {
+  let row = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown>;
   const forwarded = req.headers['x-forwarded-for'];
   const clientIp = (Array.isArray(forwarded) ? forwarded[0] : (forwarded?.split(',')[0] || req.socket.remoteAddress || '')).replace('::ffff:', '');
   const detectedTailscale = isRequestViaTailscale(req);
-  const host = String(req.headers.host || 'localhost:3000');
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+
+  const headerTs = extractTailscaleHostFromRequest(req);
+  const forceCli = req.query.refresh === '1';
+  const cliTs = await probeLocalTailscaleCli(forceCli);
+
+  const detectedHostname = headerTs.hostname || cliTs.dnsName || null;
+  const detectedFunnelPort = headerTs.port || cliTs.funnelPort || null;
+
+  // Auto-replace default placeholder hostname when a real Tailscale MagicDNS host is detected
+  const currentConfiguredHost = String(row.tailnet_hostname || '');
+  if (detectedHostname && isPlaceholderTailscaleHost(currentConfiguredHost)) {
+    const portToApply = detectedFunnelPort || Number(row.funnel_port) || 443;
+    db.prepare(`
+      UPDATE tailscale_config
+      SET tailnet_hostname = ?, funnel_port = ?, updated_at = datetime('now')
+      WHERE id = 1
+    `).run(detectedHostname, portToApply);
+    row = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown>;
+  }
+
+  const finalConfiguredHost = String(row.tailnet_hostname);
+  const finalPort = Number(row.funnel_port) || 443;
+  const detectedPortForUrl = detectedFunnelPort || finalPort;
+  const detectedUrl = detectedHostname
+    ? `https://${detectedHostname}${detectedPortForUrl === 443 ? '' : `:${detectedPortForUrl}`}`
+    : null;
+
+  const hostnameMismatch = Boolean(
+    detectedHostname &&
+      finalConfiguredHost.toLowerCase() !== detectedHostname.toLowerCase()
+  );
 
   res.json({
     config: {
-      tailnetHostname: String(row.tailnet_hostname),
+      tailnetHostname: finalConfiguredHost,
       funnelEnabled: Boolean(row.funnel_enabled),
-      funnelPort: Number(row.funnel_port),
+      funnelPort: finalPort,
       exposeCloud: Boolean(row.expose_cloud),
       exposeStreaming: Boolean(row.expose_streaming),
       exposeMusic: Boolean(row.expose_music),
@@ -969,19 +2059,30 @@ app.get('/api/tailscale', requireAuth, (req, res) => {
     },
     connection: {
       detectedTailscale,
+      detectedHostname,
+      detectedUrl,
+      tailscaleCliFound: cliTs.cliFound,
+      funnelActive: cliTs.funnelActive || detectedTailscale,
+      detectedFunnelPort,
       currentHost: host,
       clientIp,
       protocol: req.protocol,
+      hostnameMismatch,
     },
   });
 });
 
 app.put('/api/tailscale', requireAuth, (req: AuthenticatedRequest, res) => {
   const current = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown>;
-  const rawHost = typeof req.body?.tailnetHostname === 'string' ? req.body.tailnetHostname.trim().toLowerCase() : String(current.tailnet_hostname);
-  const tailnetHostname = rawHost.replace(/[^a-z0-9.-]/g, '').slice(0, 120) || 'sysnest-windows.tailnet.ts.net';
+  const rawHostInput = typeof req.body?.tailnetHostname === 'string' ? req.body.tailnetHostname : String(current.tailnet_hostname);
+  const normalized = normalizeTailscaleHostInput(rawHostInput);
+  const tailnetHostname = normalized.hostname || String(current.tailnet_hostname) || 'mon-pc.tailnet.ts.net';
+  const requestedPort = Number(req.body?.funnelPort);
+  const funnelPort = [443, 8443, 10000].includes(requestedPort)
+    ? requestedPort
+    : normalized.port || Number(current.funnel_port) || 443;
+
   const funnelEnabled = typeof req.body?.funnelEnabled === 'boolean' ? (req.body.funnelEnabled ? 1 : 0) : Number(current.funnel_enabled);
-  const funnelPort = [443, 8443, 10000].includes(Number(req.body?.funnelPort)) ? Number(req.body.funnelPort) : Number(current.funnel_port);
   const exposeCloud = typeof req.body?.exposeCloud === 'boolean' ? (req.body.exposeCloud ? 1 : 0) : Number(current.expose_cloud);
   const exposeStreaming = typeof req.body?.exposeStreaming === 'boolean' ? (req.body.exposeStreaming ? 1 : 0) : Number(current.expose_streaming);
   const exposeMusic = typeof req.body?.exposeMusic === 'boolean' ? (req.body.exposeMusic ? 1 : 0) : Number(current.expose_music);
@@ -1029,6 +2130,275 @@ app.get('/api/releases/notes', requireMediaQueryOrBearerAuth, (_req, res) => {
     return;
   }
   res.download(notesPath, 'RELEASE_NOTES.md');
+});
+
+// ==================== USER PREFERENCES & SYSTEM BACKUP ====================
+app.get('/api/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+  const row = db
+    .prepare('SELECT prefs_json FROM user_preferences WHERE user_id = ?')
+    .get(req.user!.id) as { prefs_json: string } | undefined;
+  try {
+    const parsed = row ? JSON.parse(row.prefs_json) : {};
+    res.json(typeof parsed === 'object' && parsed !== null ? parsed : {});
+  } catch {
+    res.json({});
+  }
+});
+
+app.put('/api/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+  const incoming = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const row = db
+    .prepare('SELECT prefs_json FROM user_preferences WHERE user_id = ?')
+    .get(req.user!.id) as { prefs_json: string } | undefined;
+
+  let current: Record<string, unknown> = {};
+  try {
+    if (row) current = JSON.parse(row.prefs_json) || {};
+  } catch {
+    current = {};
+  }
+
+  const sanitized: Record<string, unknown> = { ...current };
+  if (typeof incoming.darkMode === 'boolean') sanitized.darkMode = incoming.darkMode;
+  if (typeof incoming.activeTab === 'string') sanitized.activeTab = incoming.activeTab.slice(0, 32);
+  if (typeof incoming.cloudFolder === 'string') sanitized.cloudFolder = incoming.cloudFolder.slice(0, 200);
+  if (typeof incoming.domoticsFilter === 'string') sanitized.domoticsFilter = incoming.domoticsFilter.slice(0, 24);
+  if (typeof incoming.streamingFilterFav === 'boolean') sanitized.streamingFilterFav = incoming.streamingFilterFav;
+
+  db.prepare(
+    `INSERT INTO user_preferences (user_id, prefs_json, updated_at)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = datetime('now')`
+  ).run(req.user!.id, JSON.stringify(sanitized));
+
+  res.json(sanitized);
+});
+
+app.get('/api/system/backup/status', requireAuth, (_req, res) => {
+  res.json(getBackupSummary());
+});
+
+app.post('/api/system/backup/snapshot', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const file = createSqliteSnapshotBackup('manuel');
+  if (!file) {
+    res.status(500).json({ error: 'Impossible de créer la sauvegarde SQLite locale.' });
+    return;
+  }
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Système', `Sauvegarde locale créée (${file}).`);
+  res.json({ ok: true, file, summary: getBackupSummary() });
+});
+
+app.get('/api/system/backup', requireAuth, requireAdmin, (_req, res) => {
+  const tailscale = db.prepare('SELECT * FROM tailscale_config WHERE id = 1').get() as Record<string, unknown> | undefined;
+  const integrations = db
+    .prepare('SELECT tapo_email, camera_default_user FROM integrations_config WHERE id = 1')
+    .get() as Record<string, unknown> | undefined;
+  const devices = db
+    .prepare(
+      `SELECT name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness,
+              color_temp, signal_dbm, wifi_band, bandwidth_mbps, stream_url, snapshot_url, motion_enabled,
+              ptz_pan, ptz_tilt, night_mode, qos_priority, source, external_id, model, auth_user
+       FROM devices`
+    )
+    .all();
+  const routines = db
+    .prepare('SELECT name, trigger_phrase, echo_device, actions_summary, enabled FROM alexa_routines')
+    .all();
+  const containers = db
+    .prepare('SELECT name, container_name, category, https_url, local_port, notes FROM containers')
+    .all();
+  const preferences = db.prepare('SELECT user_id, prefs_json FROM user_preferences').all();
+
+  const payload = {
+    format: 'sysnest-backup-v1',
+    exportedAt: new Date().toISOString(),
+    summary: getBackupSummary(),
+    tailscaleConfig: tailscale || null,
+    integrations: integrations || null,
+    devices,
+    routines,
+    containers,
+    preferences,
+  };
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="sysnest-config-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+  res.send(JSON.stringify(payload, null, 2));
+});
+
+app.post('/api/system/restore', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  if (!body || body.format !== 'sysnest-backup-v1') {
+    res.status(400).json({ error: 'Format de sauvegarde SysNest invalide.' });
+    return;
+  }
+
+  createSqliteSnapshotBackup('pre-restore');
+
+  let restoredDevices = 0;
+  let restoredContainers = 0;
+  let restoredRoutines = 0;
+
+  const restoreTxn = db.transaction(() => {
+    const ts = body.tailscaleConfig as Record<string, unknown> | undefined;
+    if (ts && typeof ts === 'object') {
+      const host = normalizeTailscaleHostInput(String(ts.tailnet_hostname || '')).hostname;
+      if (host) {
+        db.prepare(
+          `UPDATE tailscale_config
+           SET tailnet_hostname = ?, funnel_enabled = ?, funnel_port = ?, expose_cloud = ?,
+               expose_streaming = ?, expose_music = ?, expose_cameras = ?, expose_domotics = ?,
+               windows_data_dir = ?, github_repo = ?, release_tag = ?, updated_at = datetime('now')
+           WHERE id = 1`
+        ).run(
+          host,
+          Number(ts.funnel_enabled ?? 1),
+          Number(ts.funnel_port ?? 443),
+          Number(ts.expose_cloud ?? 1),
+          Number(ts.expose_streaming ?? 1),
+          Number(ts.expose_music ?? 1),
+          Number(ts.expose_cameras ?? 1),
+          Number(ts.expose_domotics ?? 1),
+          String(ts.windows_data_dir || 'C:\\SysNest\\data').slice(0, 180),
+          String(ts.github_repo || 'mon-compte/sysnest').slice(0, 120),
+          String(ts.release_tag || 'v1.0.0').slice(0, 32)
+        );
+      }
+    }
+
+    const integ = body.integrations as Record<string, unknown> | undefined;
+    if (integ && typeof integ === 'object') {
+      const tapoEmail = typeof integ.tapo_email === 'string' ? integ.tapo_email.trim().slice(0, 120) : '';
+      const camUser = typeof integ.camera_default_user === 'string' ? integ.camera_default_user.trim().slice(0, 80) : '';
+      db.prepare(
+        `UPDATE integrations_config
+         SET tapo_email = CASE WHEN ? != '' THEN ? ELSE tapo_email END,
+             camera_default_user = CASE WHEN ? != '' THEN ? ELSE camera_default_user END,
+             updated_at = datetime('now')
+         WHERE id = 1`
+      ).run(tapoEmail, tapoEmail, camUser, camUser);
+    }
+
+    const devs = Array.isArray(body.devices) ? (body.devices as Array<Record<string, unknown>>) : [];
+    for (const d of devs) {
+      const name = typeof d.name === 'string' ? d.name.trim().slice(0, 80) : '';
+      const brand = String(d.brand || '');
+      const category = String(d.category || '');
+      if (!name || !['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'].includes(brand)) continue;
+      if (!['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'].includes(category)) continue;
+
+      const ip = String(d.ip_address || '').trim().slice(0, 45);
+      const mac = String(d.mac_address || '').trim().slice(0, 24);
+      const extId = String(d.external_id || '').trim().slice(0, 80);
+      const existing = db
+        .prepare('SELECT id FROM devices WHERE (external_id != \'\' AND external_id = ?) OR (ip_address = ? AND name = ?)')
+        .get(extId, ip, name) as { id: number } | undefined;
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO devices (
+            name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness,
+            color_temp, signal_dbm, wifi_band, bandwidth_mbps, stream_url, snapshot_url, motion_enabled,
+            ptz_pan, ptz_tilt, night_mode, qos_priority, source, external_id, model, auth_user
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          brand,
+          category,
+          String(d.room || 'Salon').slice(0, 50),
+          ip || '192.168.1.99',
+          mac || '00:11:22:33:44:55',
+          ['online', 'offline', 'standby'].includes(String(d.status)) ? String(d.status) : 'online',
+          Number(d.is_on ?? 1),
+          Number(d.power_watts ?? 0),
+          Number(d.brightness ?? 100),
+          Number(d.color_temp ?? 4000),
+          Number(d.signal_dbm ?? -52),
+          String(d.wifi_band || '2.4 GHz').slice(0, 16),
+          Number(d.bandwidth_mbps ?? 0),
+          isSafeHttpOrRtspUrl(String(d.stream_url || '')) ? String(d.stream_url || '').slice(0, 250) : '',
+          isSafeHttpOrRtspUrl(String(d.snapshot_url || '')) ? String(d.snapshot_url || '').slice(0, 250) : '',
+          Number(d.motion_enabled ?? 1),
+          Number(d.ptz_pan ?? 0),
+          Number(d.ptz_tilt ?? 0),
+          Number(d.night_mode ?? 0),
+          ['normal', 'high', 'blocked'].includes(String(d.qos_priority)) ? String(d.qos_priority) : 'normal',
+          String(d.source || 'manual').slice(0, 24),
+          extId,
+          String(d.model || '').slice(0, 60),
+          String(d.auth_user || '').slice(0, 80)
+        );
+        restoredDevices += 1;
+      }
+    }
+
+    const conts = Array.isArray(body.containers) ? (body.containers as Array<Record<string, unknown>>) : [];
+    for (const c of conts) {
+      const name = typeof c.name === 'string' ? c.name.trim().slice(0, 80) : '';
+      const urlCheck = validateContainerHttpsUrl(String(c.https_url || ''));
+      if (!name || !urlCheck.ok) continue;
+      const existing = db.prepare('SELECT id FROM containers WHERE https_url = ?').get(urlCheck.normalizedUrl);
+      if (!existing) {
+        const cat = ['web', 'media', 'cloud', 'domotics', 'infra', 'other'].includes(String(c.category))
+          ? String(c.category)
+          : 'web';
+        db.prepare(
+          `INSERT INTO containers (name, container_name, category, https_url, local_port, notes)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          String(c.container_name || '').slice(0, 80),
+          cat,
+          urlCheck.normalizedUrl,
+          Math.max(1, Math.min(65535, Number(c.local_port) || 443)),
+          String(c.notes || '').slice(0, 300)
+        );
+        restoredContainers += 1;
+      }
+    }
+
+    const rts = Array.isArray(body.routines) ? (body.routines as Array<Record<string, unknown>>) : [];
+    for (const r of rts) {
+      const name = typeof r.name === 'string' ? r.name.trim().slice(0, 80) : '';
+      if (!name) continue;
+      const existing = db.prepare('SELECT id FROM alexa_routines WHERE name = ?').get(name);
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO alexa_routines (name, trigger_phrase, echo_device, actions_summary, enabled)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          String(r.trigger_phrase || '').slice(0, 120),
+          String(r.echo_device || '').slice(0, 80),
+          String(r.actions_summary || '').slice(0, 240),
+          Number(r.enabled ?? 1)
+        );
+        restoredRoutines += 1;
+      }
+    }
+
+    const prefs = Array.isArray(body.preferences) ? (body.preferences as Array<Record<string, unknown>>) : [];
+    for (const p of prefs) {
+      const uid = Number(p.user_id);
+      const jsonStr = typeof p.prefs_json === 'string' ? p.prefs_json : '';
+      if (!Number.isInteger(uid) || uid < 0 || !jsonStr) continue;
+      db.prepare(
+        `INSERT INTO user_preferences (user_id, prefs_json, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(user_id) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = datetime('now')`
+      ).run(uid, jsonStr);
+    }
+  });
+
+  restoreTxn();
+  broadcastEvent('devices:reload', {});
+  broadcastEvent('tailscale:updated', {});
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Système',
+    `Configuration restaurée (${restoredDevices} appareils, ${restoredContainers} containers, ${restoredRoutines} routines).`
+  );
+  res.json({ ok: true, restoredDevices, restoredContainers, restoredRoutines });
 });
 
 async function startServer(): Promise<void> {
