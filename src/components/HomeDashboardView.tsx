@@ -610,7 +610,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [alexaError, setAlexaError] = useState('');
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
-  const [cameraTick, setCameraTick] = useState(Date.now());
+  const [cameraStreamErrors, setCameraStreamErrors] = useState<Record<number, boolean>>({});
   const [phoneStatusError, setPhoneStatusError] = useState('');
   const enabledWidgetIds = new Set(widgets.map((widget) => widget.widgetId));
 
@@ -725,12 +725,6 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
       active = false;
     };
   }, [enabledWidgetIds.has('phone'), onPhoneRelayStatus, token]);
-
-  useEffect(() => {
-    if (!enabledWidgetIds.has('cameras')) return;
-    const timer = window.setInterval(() => setCameraTick(Date.now()), 20_000);
-    return () => window.clearInterval(timer);
-  }, [enabledWidgetIds.has('cameras')]);
 
   function removeWidget(instanceId: string) {
     setWidgets((current) => current.filter((widget) => widget.instanceId !== instanceId));
@@ -1024,14 +1018,29 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                         {cameras.slice(0, 4).map((camera) => (
                           <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
                             <img
-                              src={`/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}&t=${cameraTick}`}
+                              src={`/api/cameras/${camera.id}/live.mjpg?token=${encodeURIComponent(token)}`}
                               alt={`Aperçu de ${camera.name}`}
                               loading="lazy"
                               className="h-full w-full object-cover transition-opacity group-hover:opacity-80"
                               onError={(event) => {
-                                event.currentTarget.style.visibility = 'hidden';
+                                setCameraStreamErrors((current) => (
+                                  current[camera.id] ? current : { ...current, [camera.id]: true }
+                                ));
+                              }}
+                              onLoad={() => {
+                                setCameraStreamErrors((current) => {
+                                  if (!current[camera.id]) return current;
+                                  const next = { ...current };
+                                  delete next[camera.id];
+                                  return next;
+                                });
                               }}
                             />
+                            {cameraStreamErrors[camera.id] && (
+                              <span className="absolute inset-0 grid place-items-center bg-slate-950/85 px-3 text-center text-[10px] text-red-200">
+                                Flux indisponible — vérifiez le RTSP et le compte caméra
+                              </span>
+                            )}
                             <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 p-2 text-[11px] font-medium text-white">{camera.name}</span>
                           </button>
                         ))}

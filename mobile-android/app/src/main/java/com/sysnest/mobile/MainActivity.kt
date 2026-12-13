@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.app.role.RoleManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Telephony
@@ -51,6 +52,22 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { }
 
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) {
+            val captureIntent = Intent(this, PhoneScreenCaptureService::class.java).apply {
+                putExtra(PhoneScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(PhoneScreenCaptureService.EXTRA_RESULT_DATA, data)
+            }
+            ContextCompat.startForegroundService(this, captureIntent)
+            relayStatus.text = "Partage d’écran actif. Vous pouvez revenir à SysNest."
+        } else {
+            relayStatus.text = "Autorisation de partage d’écran refusée."
+        }
+    }
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -75,6 +92,8 @@ class MainActivity : AppCompatActivity() {
         val smsRoleButton: Button = findViewById(R.id.smsRoleButton)
         val notificationAccessButton: Button = findViewById(R.id.notificationAccessButton)
         val relayLogoutButton: Button = findViewById(R.id.relayLogoutButton)
+        val screenShareButton: Button = findViewById(R.id.screenShareButton)
+        val stopScreenShareButton: Button = findViewById(R.id.stopScreenShareButton)
 
         val prefs = getSharedPreferences("sysnest_prefs", MODE_PRIVATE)
         val savedUrl = prefs.getString("server_url", "https://sysnest-windows.tailnet-home.ts.net")
@@ -136,6 +155,7 @@ class MainActivity : AppCompatActivity() {
             val oldUrl = prefs.getString("server_url", null)
             if (oldUrl != null && oldUrl != normalized) {
                 SecureTokenStore.clear(this)
+                stopService(Intent(this, PhoneScreenCaptureService::class.java))
                 stopService(Intent(this, PhoneRelayService::class.java))
                 PhoneRelaySocket.disconnect()
             }
@@ -151,9 +171,22 @@ class MainActivity : AppCompatActivity() {
         }
         relayLogoutButton.setOnClickListener {
             SecureTokenStore.clear(this)
+            stopService(Intent(this, PhoneScreenCaptureService::class.java))
             stopService(Intent(this, PhoneRelayService::class.java))
             PhoneRelaySocket.disconnect()
             relayStatus.text = "Relais téléphone déconnecté"
+        }
+        screenShareButton.setOnClickListener {
+            if (SecureTokenStore.read(this) == null) {
+                relayStatus.text = "Connectez d’abord le relais SysNest avant le partage d’écran."
+                return@setOnClickListener
+            }
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        }
+        stopScreenShareButton.setOnClickListener {
+            stopService(Intent(this, PhoneScreenCaptureService::class.java))
+            relayStatus.text = "Partage d’écran arrêté."
         }
         updateSmsRoleStatus()
         if (
@@ -202,6 +235,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("sysnest_prefs", MODE_PRIVATE)
         if (prefs.getString("server_url", null)?.trimEnd('/') != normalizedServerUrl) {
             SecureTokenStore.clear(this)
+            stopService(Intent(this, PhoneScreenCaptureService::class.java))
             stopService(Intent(this, PhoneRelayService::class.java))
             PhoneRelaySocket.disconnect()
         }
@@ -275,5 +309,21 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         loginExecutor.shutdown()
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isVisible = true
+    }
+
+    override fun onPause() {
+        isVisible = false
+        super.onPause()
+    }
+
+    companion object {
+        @Volatile
+        var isVisible = false
+            private set
     }
 }

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../lib/api';
 import type { PlayOnMonitoring, StreamBridgeIntegrationStatus, StreamBridgeUsage } from '../types';
+import { PasswordInput } from './PasswordInput';
 
 interface IntegrationsViewProps {
   token: string;
@@ -364,8 +365,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({ token }) => 
           </label>
           <label className="text-xs text-slate-600 dark:text-slate-300">
             Clé de service générée dans PlayOn
-            <input
-              type="password"
+            <PasswordInput
               value={playOnKey}
               onChange={(event) => setPlayOnKey(event.target.value)}
               autoComplete="new-password"

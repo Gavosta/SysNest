@@ -16,6 +16,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
+import { PasswordInput } from './PasswordInput';
 import type {
   AlexaRemoteCommand,
   AlexaRemoteDevice,
@@ -135,6 +136,8 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [alexaRemoteStatus, setAlexaRemoteStatus] = useState<AlexaRemoteStatus | null>(null);
   const [alexaRemoteDevices, setAlexaRemoteDevices] = useState<AlexaRemoteDevice[]>([]);
   const [alexaCommandError, setAlexaCommandError] = useState('');
+  const [alexaCommandMessage, setAlexaCommandMessage] = useState('');
+  const [alexaCommandInFlight, setAlexaCommandInFlight] = useState('');
   const [alexaLoading, setAlexaLoading] = useState(false);
   const [alexaVolumeValues, setAlexaVolumeValues] = useState<Record<string, number>>({});
   const [alexaLoginUrl, setAlexaLoginUrl] = useState('');
@@ -225,7 +228,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         setAlexaRemoteStatus(status);
         setAlexaAmazonPage(status.amazonPage);
         setAlexaLoginUrl(status.loginUrl || '');
-        if (status.loginState === 'waiting') delay = 2500;
+        if (status.loginState === 'waiting' || (status.configured && !status.connected)) delay = 2500;
         if (status.configured) {
           const remoteDevices = await onLoadAlexaDevices();
           if (!active) return;
@@ -375,11 +378,21 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     command: AlexaRemoteCommand,
     value?: number
   ) {
+    const commandKey = `${serialNumber}:${command}`;
+    setAlexaCommandInFlight(commandKey);
     setAlexaCommandError('');
+    setAlexaCommandMessage('');
     try {
       await onAlexaCommand(serialNumber, command, value);
+      setAlexaCommandMessage(
+        command === 'volume'
+          ? `Volume réglé à ${value} %.`
+          : `Commande « ${{ play: 'Lecture', pause: 'Pause', previous: 'Précédent', next: 'Suivant' }[command]} » envoyée à Alexa.`
+      );
     } catch (error) {
       setAlexaCommandError(error instanceof Error ? error.message : 'La commande Alexa a échoué.');
+    } finally {
+      setAlexaCommandInFlight('');
     }
   }
 
@@ -854,6 +867,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             {alexaCommandError && (
               <p role="alert" className="text-xs text-red-700 dark:text-red-300">{alexaCommandError}</p>
             )}
+            {alexaCommandMessage && (
+              <p role="status" aria-live="polite" className="text-xs text-emerald-700 dark:text-emerald-300">{alexaCommandMessage}</p>
+            )}
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {alexaRemoteDevices.length === 0 ? (
                 <div className="py-5 text-xs text-slate-500 dark:text-slate-400">
@@ -880,11 +896,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         <button
                           key={command}
                           type="button"
-                          disabled={!device.controllable || !device.online}
+                          disabled={!device.controllable || !device.online || alexaCommandInFlight === `${device.serialNumber}:${command}`}
                           onClick={() => void handleAlexaRemoteCommand(device.serialNumber, command)}
                           className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs disabled:opacity-50"
                         >
-                          {{ play: 'Lecture', pause: 'Pause', previous: 'Précédent', next: 'Suivant' }[command]}
+                          {alexaCommandInFlight === `${device.serialNumber}:${command}` ? 'Envoi…' : { play: 'Lecture', pause: 'Pause', previous: 'Précédent', next: 'Suivant' }[command]}
                         </button>
                       ))}
                     </div>
@@ -894,7 +910,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         type="range"
                         min={0}
                         max={100}
-                        disabled={!device.controllable || !device.online}
+                        disabled={!device.controllable || !device.online || alexaCommandInFlight === `${device.serialNumber}:volume`}
                         value={alexaVolumeValues[device.serialNumber] ?? 30}
                         aria-label={`Volume ${device.name}`}
                         onChange={(event) => setAlexaVolumeValues((current) => ({
@@ -1022,8 +1038,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               </label>
               <label className="text-[11px] text-slate-600 dark:text-slate-400">
                 Mot de passe administrateur du routeur
-                <input
-                  type="password"
+                <PasswordInput
                   required={!integrations?.hasGigaHubPassword}
                   value={gigaHubPassword}
                   onChange={(event) => setGigaHubPassword(event.target.value)}
@@ -1305,8 +1320,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Mot de passe TP-Link / Tapo {integrations?.hasTapoPassword ? '(laisser vide pour conserver)' : ''}
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
                   required={!integrations?.hasTapoPassword}
                   value={tapoPassword}
                   onChange={(e) => setTapoPassword(e.target.value)}
@@ -1329,8 +1343,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                     placeholder="Identifiant caméra"
                     className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
-                  <input
-                    type="password"
+                  <PasswordInput
                     value={camDefPass}
                     onChange={(e) => setCamDefPass(e.target.value)}
                     placeholder="Mot de passe caméra"

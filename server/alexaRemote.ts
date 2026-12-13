@@ -139,15 +139,14 @@ function persistRegistrationData(data: AlexaRegistrationData): void {
 }
 
 function initializeRemote(): Promise<AlexaRemoteClient> {
-  if (remoteClient) return Promise.resolve(remoteClient);
   if (remotePromise) return remotePromise;
+  if (remoteClient) return Promise.resolve(remoteClient);
   const config = getStoredAlexaConfig();
   if (!config?.registration_data_encrypted) {
     return Promise.reject(new Error('Connectez d’abord votre compte Amazon Alexa.'));
   }
   const registrationData = decryptRegistrationData(config.registration_data_encrypted);
   const remote = new AlexaRemote();
-  remoteClient = remote;
   const pending = new Promise<AlexaRemoteClient>((resolve, reject) => {
     let settled = false;
     const saveRefreshedRegistration = () => {
@@ -161,7 +160,6 @@ function initializeRemote(): Promise<AlexaRemoteClient> {
       if (error) {
         if (!settled) {
           settled = true;
-          remoteClient = null;
           remotePromise = null;
           remote.stop();
           reject(new Error('Connexion à Amazon Alexa impossible. Vérifiez la connexion Internet et reconnectez le compte si nécessaire.'));
@@ -171,6 +169,9 @@ function initializeRemote(): Promise<AlexaRemoteClient> {
       saveRefreshedRegistration();
       if (!settled) {
         settled = true;
+        remoteClient = remote;
+        loginState = 'connected';
+        loginError = '';
         resolve(remote);
       }
     };
@@ -188,6 +189,7 @@ function initializeRemote(): Promise<AlexaRemoteClient> {
     }, finish, finish);
   });
   const initialized = pending.catch((error: unknown) => {
+    if (remoteClient === remote) remoteClient = null;
     remotePromise = null;
     throw error;
   });
@@ -277,7 +279,6 @@ export async function startAlexaLogin(amazonPage: string): Promise<{ loginUrl: s
       }
       try {
         persistRegistrationData(result);
-        loginState = 'connected';
         loginError = '';
         alexaCookie.stopProxyServer();
         void initializeRemote().catch(() => {
@@ -305,10 +306,7 @@ export async function getAlexaDevices(): Promise<Array<{
   controllable: boolean;
 }>> {
   const remote = await initializeRemote();
-  await new Promise<void>((resolve, reject) => {
-    remote.initDeviceState((error) => error ? reject(error) : resolve());
-  });
-  return Object.values(remote.serialNumbers)
+  const devices = Object.values(remote.serialNumbers)
     .filter((device) => {
       const family = (device.deviceFamily || '').toLowerCase();
       const model = (device.deviceTypeFriendlyName || '').toLowerCase();
@@ -318,10 +316,14 @@ export async function getAlexaDevices(): Promise<Array<{
       serialNumber: device.serialNumber,
       name: device.accountName || device.deviceTypeFriendlyName || 'Echo',
       model: device.deviceTypeFriendlyName || 'Amazon Echo',
-      online: device.online === true,
-      controllable: device.isControllable !== false,
+      online: device.online !== false,
+      controllable: device.isControllable === true,
     }))
     .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  if (devices.length === 0 && Object.keys(remote.serialNumbers).length === 0) {
+    throw new Error('Amazon est connecté, mais n’a retourné aucun appareil. Vérifiez la région de votre compte Alexa et actualisez.');
+  }
+  return devices;
 }
 
 export async function sendAlexaCommand(

@@ -47,6 +47,8 @@ import type {
   MediaItem,
   NetworkScanSummary,
   PlaybackSyncState,
+  PhoneApp,
+  PhoneAppLaunchResult,
   PhoneNotification,
   PhoneSmsMessage,
   TailscaleConfig,
@@ -113,8 +115,10 @@ export default function App() {
   const [recordingToast, setRecordingToast] = useState('');
   const [phoneMessages, setPhoneMessages] = useState<PhoneSmsMessage[]>([]);
   const [phoneNotifications, setPhoneNotifications] = useState<PhoneNotification[]>([]);
+  const [phoneApps, setPhoneApps] = useState<PhoneApp[]>([]);
   const [phoneRelayConnected, setPhoneRelayConnected] = useState(false);
   const [phoneSendResult, setPhoneSendResult] = useState<{ id: string; ok: boolean; error: string } | null>(null);
+  const [phoneAppLaunchResult, setPhoneAppLaunchResult] = useState<PhoneAppLaunchResult | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -251,9 +255,17 @@ export default function App() {
           break;
         }
         case 'phone:relay-status': {
-          setPhoneRelayConnected((evt.payload as { connected: boolean }).connected);
+          const connected = (evt.payload as { connected: boolean }).connected;
+          setPhoneRelayConnected(connected);
+          if (!connected) setPhoneApps([]);
           break;
         }
+        case 'phone:apps':
+          setPhoneApps(evt.payload as PhoneApp[]);
+          break;
+        case 'phone:app-launch-result':
+          setPhoneAppLaunchResult(evt.payload as PhoneAppLaunchResult);
+          break;
         case 'phone:sms': {
           const message = evt.payload as PhoneSmsMessage;
           setPhoneMessages((previous) => [
@@ -360,8 +372,10 @@ export default function App() {
     if (!token) {
       setPhoneMessages([]);
       setPhoneNotifications([]);
+      setPhoneApps([]);
       setPhoneRelayConnected(false);
       setPhoneSendResult(null);
+      setPhoneAppLaunchResult(null);
     }
   }, [token]);
 
@@ -808,8 +822,10 @@ export default function App() {
               token={token}
               messages={phoneMessages}
               notifications={phoneNotifications}
+              apps={phoneApps}
               relayConnected={phoneRelayConnected}
               sendResult={phoneSendResult}
+              appLaunchResult={phoneAppLaunchResult}
               onRelayStatus={setPhoneRelayConnected}
             />
           )}

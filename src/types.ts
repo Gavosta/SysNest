@@ -109,6 +109,18 @@ export interface PhoneNotification {
   date: number;
 }
 
+export interface PhoneApp {
+  packageName: string;
+  label: string;
+}
+
+export interface PhoneAppLaunchResult {
+  id: string;
+  packageName: string;
+  ok: boolean;
+  error: string;
+}
+
 export interface IntegrationsStatus {
   tapoEmail: string;
   hasTapoPassword: boolean;

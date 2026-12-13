@@ -4,7 +4,7 @@ import os from 'os';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
 import { cloudLogin, loginDeviceByIp } from 'tp-link-tapo-connect';
@@ -1148,4 +1148,30 @@ export async function grabCameraLiveJpeg(opts: {
       ? 'Identifiant caméra requis (dans l’app Tapo : Paramètres > Avancés > Compte caméra) ou ffmpeg manquant sur l’hôte.'
       : 'Flux vidéo local injoignable depuis cet hôte.',
   };
+}
+
+export function startCameraMjpegStream(opts: {
+  streamUrl: string;
+  authUser: string;
+  authPass: string;
+}) {
+  if (!opts.streamUrl.startsWith('rtsp://')) {
+    throw new Error('Une adresse de flux RTSP est requise pour la vidéo en direct.');
+  }
+
+  const streamUrl = injectRtspCredentials(opts.streamUrl, opts.authUser, opts.authPass);
+  return spawn(ffmpegPath || 'ffmpeg', [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-rtsp_transport', 'tcp',
+    '-i', streamUrl,
+    '-an',
+    '-vf', "fps=3,scale='min(800,iw)':-2",
+    '-q:v', '7',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    'pipe:1',
+  ], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
 }

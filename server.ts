@@ -56,6 +56,7 @@ import {
   syncTapoCloudDevices,
   controlPhysicalDevice,
   grabCameraLiveJpeg,
+  startCameraMjpegStream,
   normalizeMac,
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
@@ -365,6 +366,8 @@ interface WsSession {
   phoneRelay: boolean;
 }
 const activeSessions = new Map<string, WsSession>();
+const phoneAppsByUser = new Map<number, Array<{ packageName: string; label: string }>>();
+const phoneDisplaysByUser = new Map<number, { jpeg: Buffer; capturedAt: number }>();
 
 function getConnectedClients(): ConnectedClient[] {
   return Array.from(activeSessions.values()).map((s) => s.client);
@@ -809,6 +812,36 @@ wss.on('connection', (ws, req) => {
         ) {
           broadcastUserEvent(user.id, 'phone:send-result', { id, ok, error: error || '' });
         }
+      } else if (phoneRelay && msg.type === 'phone:apps' && isRecord(msg.payload) && Array.isArray(msg.payload.apps)) {
+        const apps: Array<{ packageName: string; label: string }> = [];
+        const seen = new Set<string>();
+        for (const item of msg.payload.apps.slice(0, 150)) {
+          if (!isRecord(item)) continue;
+          const packageName = typeof item.packageName === 'string' ? item.packageName : '';
+          const label = typeof item.label === 'string' ? item.label.trim().slice(0, 100) : '';
+          if (!/^[a-zA-Z0-9._]{1,200}$/.test(packageName) || !label || seen.has(packageName)) continue;
+          seen.add(packageName);
+          apps.push({ packageName, label });
+        }
+        phoneAppsByUser.set(user.id, apps);
+        broadcastUserEvent(user.id, 'phone:apps', apps);
+      } else if (phoneRelay && msg.type === 'phone:app-launch-result' && isRecord(msg.payload)) {
+        const { id, packageName, ok, error } = msg.payload;
+        if (
+          typeof id === 'string' && id.length <= 80 &&
+          typeof packageName === 'string' && /^[a-zA-Z0-9._]{1,200}$/.test(packageName) &&
+          typeof ok === 'boolean' &&
+          (error === undefined || (typeof error === 'string' && error.length <= 300))
+        ) {
+          broadcastUserEvent(user.id, 'phone:app-launch-result', {
+            id,
+            packageName,
+            ok,
+            error: error || '',
+          });
+        }
+      } else if (phoneRelay && msg.type === 'phone:screen-stopped') {
+        phoneDisplaysByUser.delete(user.id);
       } else if (!phoneRelay && msg.type === 'phone:request-snapshot') {
         const phoneSession = Array.from(activeSessions.values()).find(
           (session) => session.userId === user.id && session.phoneRelay &&
@@ -819,6 +852,8 @@ wss.on('connection', (ws, req) => {
           payload: {},
           timestamp: new Date().toISOString(),
         }));
+        const apps = phoneAppsByUser.get(user.id);
+        if (apps) broadcastUserEvent(user.id, 'phone:apps', apps);
       }
     } catch {
       // Ignore malformed WS packets
@@ -833,6 +868,10 @@ wss.on('connection', (ws, req) => {
         (session) => session.userId === user.id && session.phoneRelay
       );
       if (!stillConnected) broadcastUserEvent(user.id, 'phone:relay-status', { connected: false });
+      if (!stillConnected) {
+        phoneAppsByUser.delete(user.id);
+        phoneDisplaysByUser.delete(user.id);
+      }
     }
   });
 });
@@ -1167,6 +1206,74 @@ app.get('/api/mobile/phone/status', requireAuth, (req: AuthenticatedRequest, res
     (session) => session.userId === req.user!.id && session.phoneRelay
   );
   res.json({ connected });
+});
+
+app.post(
+  '/api/mobile/phone/display',
+  requireAuth,
+  express.raw({ type: 'image/jpeg', limit: '1mb' }),
+  (req: AuthenticatedRequest, res) => {
+    const relayConnected = Array.from(activeSessions.values()).some(
+      (session) => session.userId === req.user!.id && session.phoneRelay
+    );
+    if (!relayConnected) {
+      res.status(409).json({ error: 'Le relais Android est hors ligne.' });
+      return;
+    }
+    const jpeg = req.body;
+    if (
+      !Buffer.isBuffer(jpeg) ||
+      jpeg.length < 4 ||
+      jpeg[0] !== 0xff || jpeg[1] !== 0xd8 ||
+      jpeg[jpeg.length - 2] !== 0xff || jpeg[jpeg.length - 1] !== 0xd9
+    ) {
+      res.status(400).json({ error: 'Image d’écran JPEG invalide.' });
+      return;
+    }
+    phoneDisplaysByUser.set(req.user!.id, { jpeg, capturedAt: Date.now() });
+    res.status(204).end();
+  }
+);
+
+app.get('/api/mobile/phone/display', requireAuth, (req: AuthenticatedRequest, res) => {
+  const display = phoneDisplaysByUser.get(req.user!.id);
+  if (!display || Date.now() - display.capturedAt > 10_000) {
+    phoneDisplaysByUser.delete(req.user!.id);
+    res.status(404).json({ error: 'Aucun écran partagé. Activez le partage d’écran dans l’application SysNest Android.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Captured-At', new Date(display.capturedAt).toISOString());
+  res.send(display.jpeg);
+});
+
+app.post('/api/mobile/phone/apps/launch', requireAuth, (req: AuthenticatedRequest, res) => {
+  const packageName = typeof req.body?.packageName === 'string' ? req.body.packageName : '';
+  if (!/^[a-zA-Z0-9._]{1,200}$/.test(packageName)) {
+    res.status(400).json({ error: 'Application Android invalide.' });
+    return;
+  }
+  if (!phoneAppsByUser.get(req.user!.id)?.some((app) => app.packageName === packageName)) {
+    res.status(404).json({ error: 'Cette application n’est pas disponible sur le téléphone connecté.' });
+    return;
+  }
+  const phoneSession = Array.from(activeSessions.values()).find(
+    (session) => session.userId === req.user!.id && session.phoneRelay &&
+      session.ws.readyState === WebSocket.OPEN
+  );
+  if (!phoneSession) {
+    res.status(409).json({ error: 'Le téléphone Android est hors ligne.' });
+    return;
+  }
+
+  const id = crypto.randomUUID();
+  phoneSession.ws.send(JSON.stringify({
+    type: 'phone:launch-app',
+    payload: { id, packageName },
+    timestamp: new Date().toISOString(),
+  }));
+  res.status(202).json({ id, packageName });
 });
 
 app.post('/api/mobile/phone/reply', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1844,6 +1951,118 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'no-store');
   res.send(result.buffer);
+});
+
+app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
+  if (!cam) {
+    res.status(404).json({ error: 'Caméra introuvable.' });
+    return;
+  }
+
+  const ipAddress = String(cam.ip_address || '');
+  const configuredStreamUrl = String(cam.stream_url || '');
+  const streamUrl = configuredStreamUrl || (net.isIPv4(ipAddress) ? `rtsp://${ipAddress}:554/stream1` : '');
+  if (!streamUrl.startsWith('rtsp://')) {
+    res.status(424).json({ error: 'Aucun flux RTSP configuré. Ajoutez l’adresse RTSP et le compte caméra dans les paramètres.' });
+    return;
+  }
+
+  const cfg = db.prepare('SELECT camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
+    camera_default_user: string;
+    camera_default_pass: string;
+  };
+  let child;
+  try {
+    child = startCameraMjpegStream({
+      streamUrl,
+      authUser: String(cam.auth_user || cfg?.camera_default_user || ''),
+      authPass: String(cam.auth_pass || cfg?.camera_default_pass || ''),
+    });
+  } catch (error) {
+    res.status(424).json({ error: error instanceof Error ? error.message : 'Impossible de démarrer le flux caméra.' });
+    return;
+  }
+
+  let frameBuffer = Buffer.alloc(0);
+  let sentFirstFrame = false;
+  let closed = false;
+  let responseBlocked = false;
+  const frameTimeout = setTimeout(() => {
+    if (sentFirstFrame || closed) return;
+    res.status(504).json({ error: 'Aucune image reçue. Vérifiez le réseau local, l’adresse RTSP et le compte caméra Tapo.' });
+    child.kill('SIGTERM');
+  }, 12_000);
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(frameTimeout);
+    if (!child.killed) child.kill('SIGTERM');
+  };
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.on('drain', () => { responseBlocked = false; });
+  res.on('close', cleanup);
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (closed) return;
+    frameBuffer = Buffer.concat([frameBuffer, chunk]);
+
+    while (!closed) {
+      const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
+      if (start < 0) {
+        frameBuffer = frameBuffer.subarray(Math.max(0, frameBuffer.length - 1));
+        return;
+      }
+      if (start > 0) frameBuffer = frameBuffer.subarray(start);
+      const end = frameBuffer.indexOf(Buffer.from([0xff, 0xd9]), 2);
+      if (end < 0) {
+        if (frameBuffer.length > 8 * 1024 * 1024) frameBuffer = frameBuffer.subarray(-1);
+        return;
+      }
+
+      const jpeg = frameBuffer.subarray(0, end + 2);
+      frameBuffer = frameBuffer.subarray(end + 2);
+      if (responseBlocked) continue;
+
+      if (!sentFirstFrame) {
+        sentFirstFrame = true;
+        clearTimeout(frameTimeout);
+        res.writeHead(200, {
+          'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+          Connection: 'keep-alive',
+        });
+      }
+      const wroteHeader = res.write(
+        `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+      );
+      const wroteFrame = res.write(jpeg);
+      const wroteSeparator = res.write('\r\n');
+      responseBlocked = !wroteHeader || !wroteFrame || !wroteSeparator;
+    }
+  });
+
+  child.once('error', () => {
+    if (!sentFirstFrame && !res.headersSent) {
+      clearTimeout(frameTimeout);
+      res.status(502).json({ error: 'Impossible de démarrer FFmpeg pour le flux caméra.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+    cleanup();
+  });
+  child.once('close', () => {
+    if (!sentFirstFrame && !res.headersSent && !closed) {
+      clearTimeout(frameTimeout);
+      res.status(502).json({ error: 'Le flux RTSP caméra ne répond pas.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+    cleanup();
+  });
 });
 
 app.get('/api/cameras/recordings', requireAuth, requireAdmin, (_req, res) => {
@@ -3743,7 +3962,7 @@ app.post('/api/system/restore', requireAuth, requireAdmin, (req: AuthenticatedRe
       const name = typeof c.name === 'string' ? c.name.trim().slice(0, 80) : '';
       const urlCheck = validateContainerHttpsUrl(String(c.https_url || ''));
       if (!name || !urlCheck.ok) continue;
-      const existing = db.prepare('SELECT id FROM containers WHERE https_url = ?').get(urlCheck.normalizedUrl);
+      const existing = db.prepare('SELECT id FROM containers WHERE https_url = ?').get(urlCheck.url);
       if (!existing) {
         const cat = ['web', 'media', 'cloud', 'domotics', 'infra', 'other'].includes(String(c.category))
           ? String(c.category)
@@ -3755,7 +3974,7 @@ app.post('/api/system/restore', requireAuth, requireAdmin, (req: AuthenticatedRe
           name,
           String(c.container_name || '').slice(0, 80),
           cat,
-          urlCheck.normalizedUrl,
+          urlCheck.url,
           Math.max(1, Math.min(65535, Number(c.local_port) || 443)),
           String(c.notes || '').slice(0, 300)
         );

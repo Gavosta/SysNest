@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Lock, Monitor, Smartphone, ShieldCheck, ArrowRight, KeyRound, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type { AuthUser, ClientPlatform } from '../types';
+import { PasswordInput } from './PasswordInput';
 
 const REMEMBER_USERNAME_KEY = 'sysnest_remembered_username';
 const REMEMBER_PREF_KEY = 'sysnest_remember_pref';
@@ -336,10 +337,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             <label htmlFor="hub-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Mot de passe
             </label>
-            <input
+            <PasswordInput
               id="hub-password"
               name="password"
-              type="password"
               autoComplete={status?.needsSetup ? 'new-password' : 'current-password'}
               required
               minLength={6}
@@ -355,10 +355,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <label htmlFor="hub-confirm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Confirmer le mot de passe
               </label>
-              <input
+              <PasswordInput
                 id="hub-confirm"
                 name="confirmPassword"
-                type="password"
                 autoComplete="new-password"
                 required
                 minLength={6}

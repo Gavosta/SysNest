@@ -4,15 +4,20 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
@@ -56,6 +61,7 @@ object PhoneRelaySocket {
                     connecting = false
                     sendSmsSnapshot(context.applicationContext)
                     PhoneNotificationListener.sendActiveNotifications()
+                    sendLaunchableApps(context.applicationContext)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -71,9 +77,18 @@ object PhoneRelaySocket {
                                     payload.optString("text"),
                                 )
                             }
+                            "phone:launch-app" -> {
+                                val payload = packet.optJSONObject("payload") ?: return
+                                launchApp(
+                                    context.applicationContext,
+                                    payload.optString("id"),
+                                    payload.optString("packageName"),
+                                )
+                            }
                             "phone:request-snapshot" -> {
                                 sendSmsSnapshot(context.applicationContext)
                                 PhoneNotificationListener.sendActiveNotifications()
+                                sendLaunchableApps(context.applicationContext)
                             }
                         }
                     } catch (error: Exception) {
@@ -148,6 +163,10 @@ object PhoneRelaySocket {
         })
     }
 
+    fun sendScreenCaptureStopped() {
+        send(JSONObject().put("type", "phone:screen-stopped").put("payload", JSONObject()))
+    }
+
     fun sendResult(id: String, ok: Boolean, error: String = "") {
         send(JSONObject().apply {
             put("type", "phone:send-result")
@@ -155,6 +174,98 @@ object PhoneRelaySocket {
                 put("id", id)
                 put("ok", ok)
                 put("error", error.take(300))
+            })
+        })
+    }
+
+    private fun sendLaunchableApps(context: Context) {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val matches = queryLaunchableActivities(context.packageManager, intent)
+            .mapNotNull { activity ->
+                val packageName = activity.activityInfo?.packageName ?: return@mapNotNull null
+                if (packageName == context.packageName) return@mapNotNull null
+                packageName to activity.loadLabel(context.packageManager).toString().take(100)
+            }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+            .take(150)
+        val apps = JSONArray()
+        matches.forEach { (packageName, label) ->
+            apps.put(JSONObject().put("packageName", packageName).put("label", label))
+        }
+        send(JSONObject().apply {
+            put("type", "phone:apps")
+            put("payload", JSONObject().put("apps", apps))
+        })
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryLaunchableActivities(packageManager: PackageManager, intent: Intent): List<ResolveInfo> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            packageManager.queryIntentActivities(intent, 0)
+        }
+
+    private fun launchApp(context: Context, id: String, packageName: String) {
+        if (id.isBlank() || packageName.isBlank()) return
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent == null) {
+            sendAppLaunchResult(id, packageName, false, "Application introuvable ou non ouvrable.")
+            return
+        }
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            if (MainActivity.isVisible) {
+                context.startActivity(launchIntent)
+                sendAppLaunchResult(id, packageName, true)
+                return
+            }
+
+            val channelId = "sysnest_app_launch"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = context.getSystemService(android.app.NotificationManager::class.java)
+                manager.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        channelId,
+                        "Ouverture d’applications",
+                        android.app.NotificationManager.IMPORTANCE_HIGH,
+                    ),
+                )
+            }
+            val label = context.packageManager.getApplicationLabel(
+                context.packageManager.getApplicationInfo(packageName, 0),
+            ).toString()
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                id.hashCode(),
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            NotificationManagerCompat.from(context).notify(
+                id.hashCode(),
+                NotificationCompat.Builder(context, channelId)
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .setContentTitle("Ouvrir $label")
+                    .setContentText("Touchez cette notification pour ouvrir l’application.")
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+            sendAppLaunchResult(id, packageName, true, "Touchez la notification SysNest sur le téléphone pour ouvrir l’application.")
+        } catch (error: Exception) {
+            sendAppLaunchResult(id, packageName, false, error.message ?: "Android a refusé l’ouverture de l’application.")
+        }
+    }
+
+    private fun sendAppLaunchResult(id: String, packageName: String, ok: Boolean, message: String = "") {
+        send(JSONObject().apply {
+            put("type", "phone:app-launch-result")
+            put("payload", JSONObject().apply {
+                put("id", id)
+                put("packageName", packageName)
+                put("ok", ok)
+                put("error", message.take(300))
             })
         })
     }

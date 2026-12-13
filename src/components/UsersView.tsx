@@ -3,6 +3,7 @@ import { UserPlus, Pencil, Trash2, Shield, Search, X, Check, KeyRound, Clock3 } 
 import { apiFetch } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
 import type { AuthUser, ConnectedClient, MediaPlayHistoryItem, UserAccount, UserRole } from '../types';
+import { PasswordInput } from './PasswordInput';
 
 interface UsersViewProps {
   token: string;
@@ -652,8 +653,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Nouveau mot de passe (optionnel)
               </label>
-              <input
-                type="password"
+              <PasswordInput
                 minLength={6}
                 value={profilePassword}
                 onChange={(e) => setProfilePassword(e.target.value)}
@@ -719,9 +719,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Mot de passe
                 </label>
-                <input
+                <PasswordInput
                   required
-                  type="password"
                   minLength={6}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
@@ -822,8 +821,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Nouveau mot de passe (optionnel)
                 </label>
-                <input
-                  type="password"
+                <PasswordInput
                   minLength={6}
                   value={editPassword}
                   onChange={(e) => setEditPassword(e.target.value)}
