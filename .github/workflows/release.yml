@@ -1,4 +1,4 @@
-name: Release Windows & Android APK
+name: Release Windows, macOS & Android APK
 
 on:
   push:
@@ -139,9 +139,55 @@ jobs:
           name: windows-app
           path: desktop-windows/release-out/*.exe
 
+  build-macos-client:
+    name: Compiler Application macOS
+    needs: prepare-release-meta
+    runs-on: macos-latest
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v6
+
+      - name: Installer Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Installer les dépendances et builder l'application
+        run: |
+          set -e
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+
+          mkdir -p desktop-windows/app-server
+          rm -rf desktop-windows/app-server/*
+          npx esbuild server.ts --bundle --platform=node --format=cjs --outfile=desktop-windows/app-server/server.cjs --external=better-sqlite3 --external=vite
+          cp -R dist desktop-windows/app-server/dist
+          cp RELEASE_NOTES.md desktop-windows/app-server/RELEASE_NOTES.md
+          printf '%s' '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0"}}' > desktop-windows/app-server/package.json
+
+          cd desktop-windows/app-server
+          npm install --omit=dev --no-audit --no-fund
+
+      - name: Empaqueter Electron pour macOS
+        working-directory: desktop-windows
+        run: |
+          set -e
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run package:mac
+          mkdir -p release-out
+          cd dist-mac
+          zip -r "../release-out/SysNest-${{ needs.prepare-release-meta.outputs.tag }}-macOS.zip" "SysNest-darwin-x64"
+
+      - name: Exporter l'artefact macOS
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-app
+          path: desktop-windows/release-out/*.zip
+
   publish-github-release:
     name: Publier la Release GitHub
-    needs: [prepare-release-meta, build-android-apk, build-windows-app]
+    needs: [prepare-release-meta, build-android-apk, build-windows-app, build-macos-client]
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le dépôt
@@ -149,21 +195,51 @@ jobs:
 
       - name: Télécharger APK Android
         uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: android-apk
+          path: dist-release
+
+      - name: Retenter téléchargement APK Android
+        uses: actions/download-artifact@v7
+        continue-on-error: true
         with:
           name: android-apk
           path: dist-release
 
       - name: Télécharger exécutable Windows
         uses: actions/download-artifact@v7
+        continue-on-error: true
         with:
           name: windows-app
+          path: dist-release
+
+      - name: Retenter téléchargement exécutable Windows
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: windows-app
+          path: dist-release
+
+      - name: Télécharger application macOS
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: macos-app
+          path: dist-release
+
+      - name: Retenter téléchargement application macOS
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: macos-app
           path: dist-release
 
       - name: Publier la Release GitHub avec notes détaillées
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare-release-meta.outputs.tag }}
-          name: "SysNest ${{ needs.prepare-release-meta.outputs.tag }} (Windows & Android APK)"
+          name: "SysNest ${{ needs.prepare-release-meta.outputs.tag }} (Windows, macOS & Android APK)"
           body_path: RELEASE_NOTES.md
           files: |
             dist-release/*
