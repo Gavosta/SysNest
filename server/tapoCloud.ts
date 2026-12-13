@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import type { DeviceCategory } from '../src/types.ts';
 
-const TAPO_CLOUD_URL = 'https://eu-wap.tplinkcloud.com/';
+const TAPO_CLOUD_URLS = [
+  process.env.TAPO_CLOUD_URL?.trim(),
+  'https://eu-wap.tplinkcloud.com/',
+  'https://wap.tplinkcloud.com/',
+  'https://use-wap.tplinkcloud.com/',
+].filter((url, index, urls): url is string => Boolean(url) && urls.indexOf(url) === index);
 
 type TapoCloudDevice = {
   deviceId: string;
@@ -12,6 +17,7 @@ type TapoCloudDevice = {
   deviceName?: string;
   deviceModel?: string;
   deviceType?: string;
+  status?: number;
 };
 
 type TapoCloudResponse = {
@@ -69,6 +75,35 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
     throw new Error(`code ${errorCode}${message ? ` : ${message}` : ''}`);
   }
   return data as TapoCloudResponse;
+}
+
+export async function listTapoCloudDevices(email: string, password: string): Promise<TapoCloudDevice[]> {
+  let loginError: unknown;
+  for (const url of TAPO_CLOUD_URLS) {
+    try {
+      const login = await postCloudRequest(url, {
+        method: 'login',
+        params: {
+          appType: 'Tapo_Android',
+          cloudUserName: email,
+          cloudPassword: password,
+          terminalUUID: crypto.randomUUID(),
+        },
+      });
+      const token = login.result?.token;
+      if (typeof token !== 'string' || !token) throw new Error('jeton de session TP-Link manquant');
+
+      const devicesResponse = await postCloudRequest(url, { method: 'getDeviceList' }, token);
+      const deviceList = devicesResponse.result?.deviceList;
+      if (!Array.isArray(deviceList)) throw new Error('liste des appareils TP-Link invalide');
+      return deviceList.filter(isTapoCloudDevice);
+    } catch (error) {
+      loginError = error;
+    }
+  }
+  throw loginError instanceof Error
+    ? loginError
+    : new Error('connexion TP-Link Tapo indisponible');
 }
 
 export function buildTapoCloudCommand(category: DeviceCategory, patch: TapoCommandPatch): Record<string, unknown> {
@@ -130,19 +165,48 @@ export async function controlTapoCloudDevice(options: {
   model: string;
   patch: TapoCommandPatch;
 }): Promise<void> {
-  const login = await postCloudRequest(TAPO_CLOUD_URL, {
-    method: 'login',
-    params: {
-      appType: 'Tapo_Android',
-      cloudUserName: options.email,
-      cloudPassword: options.password,
-      terminalUUID: crypto.randomUUID(),
-    },
-  });
-  const token = login.result?.token;
-  if (typeof token !== 'string' || !token) throw new Error('jeton de session manquant');
+  let login: TapoCloudResponse | undefined;
+  let loginError: unknown;
+  for (const url of TAPO_CLOUD_URLS) {
+    try {
+      login = await postCloudRequest(url, {
+        method: 'login',
+        params: {
+          appType: 'Tapo_Android',
+          cloudUserName: options.email,
+          cloudPassword: options.password,
+          terminalUUID: crypto.randomUUID(),
+        },
+      });
+      break;
+    } catch (error) {
+      loginError = error;
+    }
+  }
+  const token = login?.result?.token;
+  if (typeof token !== 'string' || !token) {
+    throw loginError instanceof Error
+      ? loginError
+      : new Error('jeton de session TP-Link manquant');
+  }
 
-  const devicesResponse = await postCloudRequest(TAPO_CLOUD_URL, { method: 'getDeviceList' }, token);
+  let devicesResponse: TapoCloudResponse | undefined;
+  let devicesError: unknown;
+  for (const url of TAPO_CLOUD_URLS) {
+    try {
+      devicesResponse = await postCloudRequest(url, { method: 'getDeviceList' }, token);
+      break;
+    } catch (error) {
+      devicesError = error;
+    }
+  }
+  if (!devicesResponse) {
+    throw devicesError instanceof Error
+      ? devicesError
+      : loginError instanceof Error
+        ? loginError
+        : new Error('connexion TP-Link indisponible');
+  }
   const deviceList = devicesResponse.result?.deviceList;
   if (!Array.isArray(deviceList)) throw new Error('liste des appareils TP-Link invalide');
 

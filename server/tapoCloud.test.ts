@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildTapoCloudCommand, controlTapoCloudDevice } from './tapoCloud.ts';
+import { buildTapoCloudCommand, controlTapoCloudDevice, listTapoCloudDevices } from './tapoCloud.ts';
 
 test('builds relay and smart-bulb cloud commands', () => {
   assert.deepEqual(buildTapoCloudCommand('plug', { isOn: true }), {
@@ -101,4 +101,28 @@ test('finds a synced device by its decoded cloud alias when stored IDs are stale
 
   const passthrough = requests[2].body.params as Record<string, unknown>;
   assert.equal(passthrough.deviceId, 'current-cloud-id');
+});
+
+test('falls back to another TP-Link cloud region', async (t) => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'eu-wap.tplinkcloud.com') {
+      return new Response(JSON.stringify({ error_code: -1, msg: 'wrong region' }), { status: 200 });
+    }
+    if (url.hostname === 'wap.tplinkcloud.com') {
+      return new Response(JSON.stringify({
+        error_code: 0,
+        result: url.searchParams.has('token')
+          ? { deviceList: [{ deviceId: 'device-us', appServerUrl: 'https://device-us.example.test/' }] }
+          : { token: 'us-token' },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error_code: -1 }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const devices = await listTapoCloudDevices('user@example.test', 'password');
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].deviceId, 'device-us');
 });

@@ -7,9 +7,9 @@ import crypto from 'crypto';
 import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
-import { cloudLogin, loginDeviceByIp } from 'tp-link-tapo-connect';
+import { loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
-import { controlTapoCloudDevice } from './tapoCloud.ts';
+import { controlTapoCloudDevice, listTapoCloudDevices } from './tapoCloud.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -76,6 +76,26 @@ export function normalizeMac(raw: string): string {
 function usableDeviceName(name: string, fallback: string): string {
   const clean = name.replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
   return clean && !clean.includes('\uFFFD') ? clean.slice(0, 80) : fallback;
+}
+
+function decodeTapoAlias(alias: string): string {
+  if (!alias) return '';
+  try {
+    const decoded = Buffer.from(alias, 'base64').toString('utf8');
+    return decoded && /[\p{L}\p{N}]/u.test(decoded) ? decoded : alias;
+  } catch {
+    return alias;
+  }
+}
+
+function humanizeTapoLocalError(error: string): string {
+  if (/legacy login not supported/i.test(error)) {
+    return 'cet appareil utilise un ancien protocole non pris en charge localement';
+  }
+  if (/klap protocol/i.test(error)) {
+    return 'connexion locale KLAP refusée par cet appareil';
+  }
+  return error;
 }
 
 function getOui(mac: string): string {
@@ -876,8 +896,7 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
   devices: DiscoveredHardware[];
   cloudTotal: number;
 }> {
-  const cloudApi = await cloudLogin(email, password);
-  const rawDevices = await cloudApi.listDevices();
+  const rawDevices = await listTapoCloudDevices(email, password);
   const arpMacs = await readSystemArpTable();
 
   const ipByMac = new Map<string, string>();
@@ -932,7 +951,7 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     const brand: DeviceBrand = isCamera ? 'camera' : 'tapo';
     const category: DeviceCategory = isCamera ? 'camera' : isBulb ? 'bulb' : isSensor ? 'sensor' : 'plug';
 
-    const alias = typeof d.alias === 'string' ? d.alias.trim() : '';
+    const alias = typeof d.alias === 'string' ? decodeTapoAlias(d.alias.trim()) : '';
 
     mapped.push({
       key: mac,
@@ -1050,7 +1069,7 @@ export async function controlPhysicalDevice(opts: {
       return { applied: true, detail: 'TP-Link Cloud' };
     } catch (error) {
       const cloudError = error instanceof Error ? error.message : String(error);
-      const localDetail = localError ? ` (réseau local : ${localError})` : '';
+      const localDetail = localError ? ` (réseau local : ${humanizeTapoLocalError(localError)})` : '';
       return { applied: false, detail: `TP-Link Cloud : ${cloudError}${localDetail}` };
     }
   }
