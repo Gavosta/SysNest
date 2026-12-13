@@ -16,6 +16,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.appcompat.app.AlertDialog
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -24,12 +25,14 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.app.NotificationManagerCompat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -40,17 +43,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var passwordInput: EditText
     private lateinit var relayStatus: TextView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pairingPermissionsPending = false
+    private var awaitingNotificationSettings = false
+    private var notificationPermissionRequested = false
+    private var smsRoleRequestCompleted = false
     private val loginExecutor = Executors.newSingleThreadExecutor()
 
     private val smsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
         updateSmsRoleStatus()
+        if (pairingPermissionsPending) {
+            smsRoleRequestCompleted = true
+            continuePairingPermissions()
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) {
+        notificationPermissionRequested = true
+        if (pairingPermissionsPending) continuePairingPermissions()
+    }
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -96,9 +110,16 @@ class MainActivity : AppCompatActivity() {
         val stopScreenShareButton: Button = findViewById(R.id.stopScreenShareButton)
 
         val prefs = getSharedPreferences("sysnest_prefs", MODE_PRIVATE)
-        val savedUrl = prefs.getString("server_url", "https://sysnest-windows.tailnet-home.ts.net")
-            ?: "https://sysnest-windows.tailnet-home.ts.net"
+        val storedUrl = prefs.getString("server_url", "").orEmpty()
+        val savedHost = storedUrl.toHttpUrlOrNull()?.host
+        val savedUrl = if (savedHost.equals("sysnest-windows.tailnet-home.ts.net", ignoreCase = true)) {
+            prefs.edit().remove("server_url").apply()
+            ""
+        } else {
+            storedUrl
+        }
         urlInput.setText(savedUrl)
+        userInput.setText(prefs.getString("sysnest_username", "").orEmpty())
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -116,6 +137,21 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 return false
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: android.webkit.WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame != true) return
+                val host = request.url.host.orEmpty()
+                relayStatus.text = if (error?.errorCode == WebViewClient.ERROR_HOST_LOOKUP) {
+                    "Serveur introuvable : $host. Vérifiez le nom Tailscale et que Windows et Android sont connectés au même réseau Tailscale."
+                } else {
+                    "Impossible de joindre SysNest à $host. Vérifiez l’adresse et la connexion réseau."
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -142,14 +178,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         connectButton.setOnClickListener {
-            val raw = urlInput.text.toString().trim()
-            val normalized = when {
-                raw.startsWith("https://") || raw.startsWith("http://") -> raw
-                raw.isNotEmpty() -> "https://$raw"
-                else -> ""
-            }
-            if (normalized.isEmpty()) {
-                Toast.makeText(this, "Saisissez l'URL Tailscale ou IP locale Windows.", Toast.LENGTH_SHORT).show()
+            val normalized = normalizeSecureServerUrl(urlInput.text.toString())
+            if (normalized == null) {
+                relayStatus.text = "Saisissez l’adresse HTTPS exacte affichée dans SysNest sur Windows ou dans Tailscale."
                 return@setOnClickListener
             }
             val oldUrl = prefs.getString("server_url", null)
@@ -160,6 +191,8 @@ class MainActivity : AppCompatActivity() {
                 PhoneRelaySocket.disconnect()
             }
             prefs.edit().putString("server_url", normalized).apply()
+            urlInput.setText(normalized)
+            relayStatus.text = "Adresse enregistrée. Connexion à SysNest…"
             webView.loadUrl(normalized)
         }
 
@@ -167,6 +200,7 @@ class MainActivity : AppCompatActivity() {
         smsInboxButton.setOnClickListener { startActivity(Intent(this, SmsInboxActivity::class.java)) }
         smsRoleButton.setOnClickListener { requestSmsRole() }
         notificationAccessButton.setOnClickListener {
+            awaitingNotificationSettings = true
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
         relayLogoutButton.setOnClickListener {
@@ -188,16 +222,11 @@ class MainActivity : AppCompatActivity() {
             stopService(Intent(this, PhoneScreenCaptureService::class.java))
             relayStatus.text = "Partage d’écran arrêté."
         }
-        updateSmsRoleStatus()
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
         if (SecureTokenStore.read(this) != null) {
+            relayStatus.text = "Connexion mémorisée. Reconnexion automatique au relais SysNest."
             ContextCompat.startForegroundService(this, Intent(this, PhoneRelayService::class.java))
+        } else {
+            updateSmsRoleStatus()
         }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -206,7 +235,8 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        webView.loadUrl(savedUrl)
+        if (savedUrl.isNotBlank()) webView.loadUrl(savedUrl)
+        else relayStatus.text = "Entrez l’adresse HTTPS exacte de SysNest sur Windows pour connecter ce téléphone."
         if (intent.action == Intent.ACTION_SENDTO) {
             val recipient = intent.data?.schemeSpecificPart
             startActivity(
@@ -218,9 +248,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loginPhoneRelay() {
-        val rawUrl = urlInput.text.toString().trim()
-        val base = rawUrl.toHttpUrlOrNull()
-        if (base == null || base.scheme != "https") {
+        val normalizedServerUrl = normalizeSecureServerUrl(urlInput.text.toString())
+        val base = normalizedServerUrl?.toHttpUrlOrNull()
+        if (base == null) {
             relayStatus.text = "Le relais SMS exige une URL HTTPS (ex. Tailscale)."
             return
         }
@@ -231,7 +261,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val normalizedServerUrl = base.toString().trimEnd('/')
         val prefs = getSharedPreferences("sysnest_prefs", MODE_PRIVATE)
         if (prefs.getString("server_url", null)?.trimEnd('/') != normalizedServerUrl) {
             SecureTokenStore.clear(this)
@@ -262,25 +291,108 @@ class MainActivity : AppCompatActivity() {
                 val token = parsed.optString("token")
                 if (token.isBlank()) throw IllegalStateException("Le serveur n’a pas renvoyé de session.")
                 SecureTokenStore.save(this, token)
-                ContextCompat.startForegroundService(this, Intent(this, PhoneRelayService::class.java))
                 runOnUiThread {
+                    prefs.edit().putString("sysnest_username", username).apply()
                     passwordInput.text.clear()
-                    relayStatus.text = "Session active. Activez App SMS et Alertes pour autoriser le relais."
+                    ContextCompat.startForegroundService(this, Intent(this, PhoneRelayService::class.java))
+                    relayStatus.text = "Connexion mémorisée. Autorisez les accès Android demandés pour activer SMS et notifications."
                     Toast.makeText(this, "Téléphone connecté à SysNest.", Toast.LENGTH_SHORT).show()
+                    requestPhoneAccessAfterPairing()
                 }
             } catch (error: Exception) {
                 runOnUiThread {
-                    relayStatus.text = error.message ?: "Connexion au relais impossible."
+                    relayStatus.text = connectionErrorMessage(error, normalizedServerUrl)
                 }
             }
         }
     }
 
+    private fun normalizeSecureServerUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        val candidate = if (value.startsWith("https://", ignoreCase = true)) value else "https://$value"
+        val parsed = candidate.toHttpUrlOrNull() ?: return null
+        if (parsed.scheme != "https" || parsed.host.isBlank()) return null
+        return parsed.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().trimEnd('/')
+    }
+
+    private fun connectionErrorMessage(error: Exception, serverUrl: String): String {
+        val unknownHost = generateSequence(error as Throwable?) { it.cause }
+            .filterIsInstance<UnknownHostException>()
+            .firstOrNull()
+        if (unknownHost != null) {
+            val host = serverUrl.toHttpUrlOrNull()?.host.orEmpty()
+            return "Serveur introuvable : $host. Vérifiez l’adresse Tailscale de Windows et que les deux appareils sont connectés au même réseau Tailscale."
+        }
+        return error.message ?: "Connexion au relais impossible."
+    }
+
+    private fun requestPhoneAccessAfterPairing() {
+        pairingPermissionsPending = true
+        notificationPermissionRequested = false
+        smsRoleRequestCompleted = false
+        continuePairingPermissions()
+    }
+
+    private fun continuePairingPermissions() {
+        if (!pairingPermissionsPending) return
+        if (Telephony.Sms.getDefaultSmsPackage(this) != packageName && !smsRoleRequestCompleted) {
+            requestSmsRole()
+            return
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            !notificationPermissionRequested
+        ) {
+            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        if (!hasNotificationAccess()) {
+            AlertDialog.Builder(this)
+                .setTitle("Autoriser les notifications")
+                .setMessage("Pour afficher les notifications du téléphone dans SysNest sur Windows, activez l’accès aux notifications pour SysNest dans les réglages Android.")
+                .setPositiveButton("Ouvrir les réglages") { _, _ ->
+                    awaitingNotificationSettings = true
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }
+                .setNegativeButton("Plus tard") { _, _ ->
+                    finishPairingPermissions("Connexion mémorisée. L’accès aux notifications peut être activé plus tard.")
+                }
+                .setOnCancelListener {
+                    finishPairingPermissions("Connexion mémorisée. L’accès aux notifications peut être activé plus tard.")
+                }
+                .show()
+            return
+        }
+        finishPairingPermissions("Téléphone connecté. Connexion mémorisée et relais actif.")
+    }
+
+    private fun finishPairingPermissions(message: String) {
+        pairingPermissionsPending = false
+        val smsNote = if (Telephony.Sms.getDefaultSmsPackage(this) == packageName) {
+            ""
+        } else {
+            " Les SMS nécessitent SysNest comme application SMS par défaut."
+        }
+        relayStatus.text = message + smsNote
+    }
+
+    private fun hasNotificationAccess(): Boolean =
+        NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+
     private fun requestSmsRole() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = getSystemService(RoleManager::class.java)
             if (roleManager == null || !roleManager.isRoleAvailable(RoleManager.ROLE_SMS)) {
-                relayStatus.text = "Le rôle SMS n’est pas disponible sur cet appareil."
+                val message = "Le rôle SMS n’est pas disponible sur cet appareil."
+                if (pairingPermissionsPending) {
+                    smsRoleRequestCompleted = true
+                    continuePairingPermissions()
+                } else {
+                    relayStatus.text = message
+                }
                 return
             }
             if (!roleManager.isRoleHeld(RoleManager.ROLE_SMS)) {
@@ -289,21 +401,29 @@ class MainActivity : AppCompatActivity() {
                 relayStatus.text = "SysNest est l’application SMS par défaut. Pour changer, utilisez Réglages Android > Applications par défaut > SMS."
             }
         } else {
-            @Suppress("DEPRECATION")
-            smsRoleLauncher.launch(
-                Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
-                    .putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName),
-            )
+            try {
+                @Suppress("DEPRECATION")
+                smsRoleLauncher.launch(
+                    Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT)
+                        .putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName),
+                )
+            } catch (error: Exception) {
+                val message = error.message ?: "Impossible de demander le rôle SMS."
+                if (pairingPermissionsPending) {
+                    smsRoleRequestCompleted = true
+                    continuePairingPermissions()
+                } else {
+                    relayStatus.text = message
+                }
+            }
         }
     }
 
     private fun updateSmsRoleStatus() {
         val isDefault = Telephony.Sms.getDefaultSmsPackage(this) == packageName
-        if (isDefault) {
-            relayStatus.text = "SysNest est l’application SMS par défaut."
-        } else {
-            relayStatus.text = "Autorisez SysNest comme application SMS par défaut pour répondre aux SMS."
-        }
+        val access = if (isDefault) "SMS autorisés." else "Autorisez SysNest comme application SMS par défaut."
+        val remembered = if (SecureTokenStore.read(this) != null) "Connexion SysNest mémorisée. " else ""
+        relayStatus.text = "$remembered$access"
     }
 
     override fun onDestroy() {
@@ -314,6 +434,17 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isVisible = true
+        if (awaitingNotificationSettings) {
+            awaitingNotificationSettings = false
+            if (hasNotificationAccess()) {
+                if (pairingPermissionsPending) continuePairingPermissions()
+                else updateSmsRoleStatus()
+            } else if (pairingPermissionsPending) {
+                finishPairingPermissions("Connexion mémorisée. Activez l’accès aux notifications dans Réglages > Accès aux notifications.")
+            } else {
+                updateSmsRoleStatus()
+            }
+        }
     }
 
     override fun onPause() {
