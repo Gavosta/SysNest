@@ -21,6 +21,16 @@ import {
 } from './server/db.ts';
 import { getGigaHubWifiTraffic } from './server/gigaHub.ts';
 import {
+  deleteCameraRecording,
+  getCameraRecordingFilePath,
+  getCameraRecordingState,
+  initializeCameraRecordingService,
+  setCameraRecordingNotifier,
+  setCameraRecordingStorage,
+  startCameraRecording,
+  stopCameraRecording,
+} from './server/cameraRecording.ts';
+import {
   disconnectAlexa,
   getAlexaDevices,
   getAlexaRemoteStatus,
@@ -75,6 +85,7 @@ import type {
 } from './src/types.ts';
 
 const PORT = Number(process.env.HUB_PORT || process.env.PORT || 3000);
+initializeCameraRecordingService();
 const APP_STARTED_AT = new Date().toISOString();
 let previousNetworkCounters: NetworkCounters | null = null;
 let previousNetworkSampleAt = 0;
@@ -341,6 +352,8 @@ function broadcastEvent(type: string, payload: unknown): void {
     }
   }
 }
+
+setCameraRecordingNotifier((recording) => broadcastEvent('camera:recording', recording));
 
 function logActivity(actor: string, clientType: string, category: string, message: string): void {
   const info = db
@@ -1495,6 +1508,112 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'no-store');
   res.send(result.buffer);
+});
+
+app.get('/api/cameras/recordings', requireAuth, requireAdmin, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getCameraRecordingState());
+});
+
+app.put('/api/cameras/recordings/storage', requireAuth, requireAdmin, (req, res) => {
+  const mount = req.body?.mount;
+  if (typeof mount !== 'string') {
+    res.status(400).json({ error: 'Choisissez un disque de destination.' });
+    return;
+  }
+  try {
+    setCameraRecordingStorage(mount);
+    res.json(getCameraRecordingState());
+  } catch (error) {
+    res.status(400).json({
+      error: error instanceof Error ? error.message : 'Impossible d’utiliser ce disque.',
+    });
+  }
+});
+
+app.post('/api/cameras/:id/recording', requireAuth, requireAdmin, async (req, res) => {
+  const cameraId = Number(req.params.id);
+  if (!Number.isSafeInteger(cameraId) || cameraId < 1) {
+    res.status(400).json({ error: 'Identifiant de caméra invalide.' });
+    return;
+  }
+  try {
+    res.status(201).json(await startCameraRecording(cameraId));
+  } catch (error) {
+    res.status(409).json({
+      error: error instanceof Error ? error.message : 'Impossible de démarrer cet enregistrement.',
+    });
+  }
+});
+
+app.delete('/api/cameras/:id/recording', requireAuth, requireAdmin, async (req, res) => {
+  const cameraId = Number(req.params.id);
+  if (!Number.isSafeInteger(cameraId) || cameraId < 1) {
+    res.status(400).json({ error: 'Identifiant de caméra invalide.' });
+    return;
+  }
+  try {
+    res.json(await stopCameraRecording(cameraId));
+  } catch (error) {
+    res.status(409).json({
+      error: error instanceof Error ? error.message : 'Impossible d’arrêter cet enregistrement.',
+    });
+  }
+});
+
+app.get('/api/camera-recordings/:id/file', requireMediaQueryOrBearerAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: 'Identifiant d’enregistrement invalide.' });
+    return;
+  }
+  try {
+    const filePath = getCameraRecordingFilePath(id);
+    res.download(filePath, path.basename(filePath), (error) => {
+      if (error && !res.headersSent) res.status(404).json({ error: error.message });
+    });
+  } catch (error) {
+    res.status(404).json({
+      error: error instanceof Error ? error.message : 'Vidéo introuvable.',
+    });
+  }
+});
+
+app.get('/api/camera-recordings/:id/stream', requireMediaQueryOrBearerAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: 'Identifiant d’enregistrement invalide.' });
+    return;
+  }
+  try {
+    const filePath = getCameraRecordingFilePath(id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(filePath, {
+      headers: { 'Content-Disposition': 'inline' },
+    }, (error) => {
+      if (error && !res.headersSent) res.status(404).json({ error: error.message });
+    });
+  } catch (error) {
+    res.status(404).json({
+      error: error instanceof Error ? error.message : 'Vidéo introuvable.',
+    });
+  }
+});
+
+app.delete('/api/camera-recordings/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: 'Identifiant d’enregistrement invalide.' });
+    return;
+  }
+  try {
+    deleteCameraRecording(id);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(409).json({
+      error: error instanceof Error ? error.message : 'Impossible de supprimer cette vidéo.',
+    });
+  }
 });
 
 // ==================== REAL LAN WIFI SCAN & TP-LINK TAPO SYNC ====================

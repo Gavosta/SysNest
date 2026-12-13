@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   ChevronLeft,
@@ -17,12 +17,18 @@ import {
   Settings,
   AlertCircle,
   CheckCircle2,
+  Download,
+  HardDrive,
+  Play,
+  Square,
 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiFetch, formatBytes } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
 import type {
   DeviceBrand,
   DeviceCategory,
+  CameraRecording,
+  CameraRecordingState,
   HomeDevice,
   IntegrationsStatus,
   NetworkScanSummary,
@@ -30,6 +36,7 @@ import type {
 
 interface CamerasViewProps {
   token: string;
+  isAdmin: boolean;
   devices: HomeDevice[];
   integrations: IntegrationsStatus | null;
   onUpdateDevice: (id: number, patch: Partial<HomeDevice & { authPass?: string }>) => Promise<void>;
@@ -65,6 +72,7 @@ interface CamerasViewProps {
 
 export const CamerasView: React.FC<CamerasViewProps> = ({
   token,
+  isAdmin,
   devices,
   integrations,
   onUpdateDevice,
@@ -91,6 +99,17 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
   const liveFrameUrls = useRef(new Map<number, string>());
+  const [recordingState, setRecordingState] = useState<CameraRecordingState>({
+    disks: [],
+    storageMount: '',
+    recordings: [],
+  });
+  const [storageMount, setStorageMount] = useState('');
+  const [recordingError, setRecordingError] = useState('');
+  const [recordingMessage, setRecordingMessage] = useState('');
+  const [recordingBusy, setRecordingBusy] = useState(false);
+  const [playingRecordingId, setPlayingRecordingId] = useState<number | null>(null);
+  const previousRecordingStatuses = useRef(new Map<number, CameraRecording['status']>());
 
   // Add camera modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -117,6 +136,50 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [defUser, setDefUser] = useState(integrations?.cameraDefaultUser || '');
   const [defPass, setDefPass] = useState('');
   const [syncing, setSyncing] = useState(false);
+
+  const loadRecordingState = useCallback(async () => {
+    const updated = await apiFetch<CameraRecordingState>('/api/cameras/recordings', token);
+    const previous = previousRecordingStatuses.current;
+    const finished = updated.recordings.filter(
+      (recording) =>
+        recording.status === 'complete' &&
+        previous.get(recording.id) === 'recording'
+    );
+    const failed = updated.recordings.filter(
+      (recording) =>
+        (recording.status === 'error' || recording.status === 'interrupted') &&
+        previous.get(recording.id) === 'recording'
+    );
+    if (finished.length > 0) {
+      setRecordingMessage(
+        `Enregistrement terminé : ${finished.map((recording) => recording.cameraName).join(', ')}.`
+      );
+    }
+    previousRecordingStatuses.current = new Map(
+      updated.recordings.map((recording) => [recording.id, recording.status])
+    );
+    setRecordingState(updated);
+    setStorageMount(updated.storageMount);
+    if (failed.length > 0) {
+      setRecordingError(
+        failed.map((recording) => `${recording.cameraName} : ${recording.error || 'enregistrement interrompu'}`).join(' · ')
+      );
+    }
+  }, [token]);
+
+  const hasActiveRecordings = recordingState.recordings.some((recording) => recording.status === 'recording');
+  useEffect(() => {
+    if (!isAdmin) return;
+    void loadRecordingState().catch((error: unknown) => {
+      setRecordingError(error instanceof Error ? error.message : 'Impossible de charger les enregistrements.');
+    });
+    const timer = window.setInterval(() => {
+      void loadRecordingState().catch((error: unknown) => {
+        setRecordingError(error instanceof Error ? error.message : 'Impossible d’actualiser les enregistrements.');
+      });
+    }, hasActiveRecordings ? 3000 : 30_000);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, loadRecordingState, hasActiveRecordings]);
 
   useEffect(() => {
     let active = true;
@@ -320,6 +383,99 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     setEditingCam(null);
   }
 
+  async function saveRecordingStorage() {
+    setRecordingBusy(true);
+    setRecordingError('');
+    setRecordingMessage('');
+    try {
+      const updated = await apiFetch<CameraRecordingState>('/api/cameras/recordings/storage', token, {
+        method: 'PUT',
+        body: JSON.stringify({ mount: storageMount }),
+      });
+      setRecordingState(updated);
+      setStorageMount(updated.storageMount);
+      setRecordingMessage(`Les vidéos seront enregistrées sur ${updated.storageMount}.`);
+    } catch (error) {
+      setRecordingError(error instanceof Error ? error.message : 'Impossible d’utiliser ce disque.');
+    } finally {
+      setRecordingBusy(false);
+    }
+  }
+
+  async function startSelectedRecordings() {
+    if (selectedCamIds.length === 0) {
+      setRecordingError('Sélectionnez au moins une caméra.');
+      return;
+    }
+    setRecordingBusy(true);
+    setRecordingError('');
+    setRecordingMessage('');
+    try {
+      const results = await Promise.all(selectedCamIds.map(async (cameraId) => {
+        try {
+          await apiFetch<CameraRecording>(`/api/cameras/${cameraId}/recording`, token, {
+            method: 'POST',
+          });
+          return null;
+        } catch (error) {
+          const cameraName = cameras.find((camera) => camera.id === cameraId)?.name || `Caméra ${cameraId}`;
+          return `${cameraName} : ${error instanceof Error ? error.message : 'démarrage impossible'}`;
+        }
+      }));
+      await loadRecordingState();
+      const failures = results.filter((result): result is string => result !== null);
+      if (failures.length > 0) {
+        setRecordingError(failures.join(' · '));
+      } else {
+        setRecordingMessage(`Enregistrement démarré pour ${selectedCamIds.length} caméra(s). Arrêt automatique après 10 minutes.`);
+      }
+    } catch (error) {
+      setRecordingError(error instanceof Error ? error.message : 'Impossible de démarrer les enregistrements.');
+    } finally {
+      setRecordingBusy(false);
+    }
+  }
+
+  async function stopRecording(cameraId: number) {
+    setRecordingBusy(true);
+    setRecordingError('');
+    try {
+      const stopped = await apiFetch<CameraRecording>(`/api/cameras/${cameraId}/recording`, token, {
+        method: 'DELETE',
+      });
+      await loadRecordingState();
+      setRecordingMessage(
+        stopped.status === 'complete'
+          ? `Vidéo enregistrée : ${stopped.fileName} (${formatBytes(stopped.sizeBytes)}).`
+          : stopped.error || 'L’enregistrement s’est terminé sans fichier vidéo.'
+      );
+    } catch (error) {
+      setRecordingError(error instanceof Error ? error.message : 'Impossible d’arrêter cet enregistrement.');
+    } finally {
+      setRecordingBusy(false);
+    }
+  }
+
+  async function deleteRecording(recording: CameraRecording) {
+    if (!window.confirm(`Supprimer définitivement ${recording.fileName} du disque?`)) return;
+    setRecordingBusy(true);
+    setRecordingError('');
+    try {
+      await apiFetch(`/api/camera-recordings/${recording.id}`, token, { method: 'DELETE' });
+      if (playingRecordingId === recording.id) setPlayingRecordingId(null);
+      await loadRecordingState();
+      setRecordingMessage(`${recording.fileName} supprimé.`);
+    } catch (error) {
+      setRecordingError(error instanceof Error ? error.message : 'Impossible de supprimer cette vidéo.');
+    } finally {
+      setRecordingBusy(false);
+    }
+  }
+
+  const activeRecordings = recordingState.recordings.filter((recording) => recording.status === 'recording');
+  const savedRecordings = recordingState.recordings.filter((recording) => recording.status !== 'recording');
+  const selectedDisk = recordingState.disks.find((disk) => disk.mount === storageMount);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -398,6 +554,202 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
           )}
           <span>{notice.text}</span>
         </div>
+      )}
+
+      {isAdmin && (
+        <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <Video className="h-4 w-4 text-sky-600" />
+                Enregistrement manuel
+              </h3>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Aucune caméra n’enregistre automatiquement. Seules les caméras sélectionnées enregistrent, avec arrêt automatique après 10 minutes.
+              </p>
+            </div>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Vidéos enregistrées dans <span className="font-mono">SysNest/Camera recordings</span>
+            </span>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              <span className="mb-1 flex items-center gap-1.5">
+                <HardDrive className="h-3.5 w-3.5" /> Disque du serveur
+              </span>
+              <select
+                value={storageMount}
+                disabled={recordingBusy || hasActiveRecordings}
+                onChange={(event) => setStorageMount(event.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">Choisir un disque…</option>
+                {storageMount && !recordingState.disks.some((disk) => disk.mount === storageMount) && (
+                  <option value={storageMount} disabled>{storageMount} (non disponible)</option>
+                )}
+                {recordingState.disks.map((disk) => (
+                  <option
+                    key={disk.mount}
+                    value={disk.mount}
+                    disabled={!disk.writable || disk.freeBytes < 100 * 1024 * 1024}
+                  >
+                    {disk.mount} · {formatBytes(disk.freeBytes)} libres
+                    {!disk.writable ? ' · lecture seule' : disk.freeBytes < 100 * 1024 * 1024 ? ' · espace insuffisant' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              {selectedDisk ? `${formatBytes(selectedDisk.freeBytes)} libres` : 'Disque non sélectionné'}
+            </div>
+            <button
+              type="button"
+              disabled={
+                recordingBusy ||
+                hasActiveRecordings ||
+                !storageMount ||
+                !selectedDisk?.writable ||
+                (selectedDisk?.freeBytes ?? 0) < 100 * 1024 * 1024 ||
+                storageMount === recordingState.storageMount
+              }
+              onClick={() => void saveRecordingStorage()}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Utiliser ce disque
+            </button>
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Sélectionnez une ou plusieurs caméras avec leurs cases, puis démarrez l’enregistrement.
+              {storageMount !== recordingState.storageMount && ' Enregistrez d’abord le disque choisi.'}
+            </p>
+            <button
+              type="button"
+              disabled={
+                recordingBusy ||
+                selectedCamIds.length === 0 ||
+                !recordingState.storageMount ||
+                storageMount !== recordingState.storageMount
+              }
+              onClick={() => void startSelectedRecordings()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              <span className="h-2 w-2 rounded-full bg-white" />
+              Enregistrer {selectedCamIds.length > 0 ? `(${selectedCamIds.length})` : ''}
+            </button>
+          </div>
+
+          {recordingMessage && (
+            <p role="status" aria-live="polite" className="rounded-lg bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200">
+              {recordingMessage}
+            </p>
+          )}
+          {recordingError && (
+            <div role="alert" className="flex items-start justify-between gap-3 rounded-lg bg-red-50 p-3 text-xs text-red-800 dark:bg-red-950/30 dark:text-red-200">
+              <span>{recordingError}</span>
+              <button type="button" onClick={() => setRecordingError('')} aria-label="Fermer le message" className="shrink-0">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {activeRecordings.length > 0 && (
+            <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">En cours</h4>
+              {activeRecordings.map((recording) => {
+                const elapsedSeconds = Math.max(
+                  0,
+                  Math.floor((Date.now() - Date.parse(recording.startedAt)) / 1000)
+                );
+                const remainingSeconds = Math.max(0, 600 - elapsedSeconds);
+                return (
+                  <div key={recording.id} className="flex flex-col gap-2 rounded-lg bg-slate-50 p-3 dark:bg-slate-950 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0 text-xs">
+                      <p className="truncate font-medium text-slate-900 dark:text-slate-100">{recording.cameraName}</p>
+                      <p className="text-slate-500 dark:text-slate-400">
+                        Arrêt auto dans {Math.floor(remainingSeconds / 60)}:{String(remainingSeconds % 60).padStart(2, '0')} · {recording.storageMount}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={recordingBusy}
+                      onClick={() => void stopRecording(recording.cameraId)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-md border border-red-200 px-3 py-2 text-xs font-medium text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300"
+                    >
+                      <Square className="h-3 w-3 fill-current" /> Arrêter
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {playingRecordingId && (
+            <div className="rounded-lg bg-black p-2">
+              <video
+                key={playingRecordingId}
+                controls
+                playsInline
+                className="max-h-[55vh] w-full"
+                src={`/api/camera-recordings/${playingRecordingId}/stream?token=${encodeURIComponent(token)}`}
+              />
+            </div>
+          )}
+
+          {savedRecordings.length > 0 && (
+            <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">Vidéos enregistrées</h4>
+              {savedRecordings.map((recording) => (
+                <div key={recording.id} className="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 text-xs">
+                    <p className="truncate font-medium text-slate-900 dark:text-slate-100">
+                      {recording.cameraName} · {new Date(recording.startedAt).toLocaleString('fr-CA')}
+                    </p>
+                    <p className="truncate text-slate-500 dark:text-slate-400">
+                      {recording.status === 'complete'
+                        ? `${recording.fileName} · ${formatBytes(recording.sizeBytes)} · ${recording.storageMount}`
+                        : recording.error || 'Enregistrement interrompu'}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {recording.status === 'complete' && recording.fileAvailable && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setPlayingRecordingId(
+                            playingRecordingId === recording.id ? null : recording.id
+                          )}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-2 text-xs text-slate-700 dark:border-slate-700 dark:text-slate-200"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          {playingRecordingId === recording.id ? 'Fermer' : 'Lire'}
+                        </button>
+                        <a
+                          href={`/api/camera-recordings/${recording.id}/file?token=${encodeURIComponent(token)}`}
+                          download={recording.fileName}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-2 text-xs text-slate-700 dark:border-slate-700 dark:text-slate-200"
+                        >
+                          <Download className="h-3.5 w-3.5" /> Télécharger
+                        </a>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={recordingBusy}
+                      onClick={() => void deleteRecording(recording)}
+                      aria-label={`Supprimer ${recording.fileName}`}
+                      className="inline-flex items-center justify-center rounded-md border border-red-200 p-2 text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       <SelectionBar

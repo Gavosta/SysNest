@@ -1047,7 +1047,7 @@ export async function controlPhysicalDevice(opts: {
 }
 
 // ==================== LIVE CAMERA SNAPSHOT / RTSP FRAME ====================
-function injectRtspCredentials(rtspUrl: string, user: string, pass: string): string {
+export function injectRtspCredentials(rtspUrl: string, user: string, pass: string): string {
   if (!user || !rtspUrl.startsWith('rtsp://')) return rtspUrl;
   try {
     const parsed = new URL(rtspUrl);

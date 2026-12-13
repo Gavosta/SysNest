@@ -60,6 +60,25 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS camera_recording_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    storage_mount TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS camera_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    camera_id INTEGER NOT NULL,
+    camera_name TEXT NOT NULL,
+    storage_mount TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('recording', 'complete', 'error', 'interrupted')),
+    started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    ended_at TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT ''
+  );
+
   CREATE TABLE IF NOT EXISTS integrations_config (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     tapo_email TEXT NOT NULL DEFAULT '',
@@ -262,6 +281,7 @@ db.prepare(`
   INSERT OR IGNORE INTO integrations_config (id, tapo_email, tapo_password, camera_default_user, camera_default_pass)
   VALUES (1, '', '', '', '')
 `).run();
+db.prepare("INSERT OR IGNORE INTO camera_recording_config (id, storage_mount) VALUES (1, '')").run();
 db.prepare(`
   INSERT OR IGNORE INTO gigahub_config (id, host, username, password_encrypted)
   VALUES (1, '192.168.2.1', 'admin', '')

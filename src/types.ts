@@ -56,6 +56,33 @@ export interface HomeDevice {
   updatedAt: string;
 }
 
+export interface CameraRecordingDisk {
+  mount: string;
+  totalBytes: number;
+  freeBytes: number;
+  writable: boolean;
+}
+
+export interface CameraRecording {
+  id: number;
+  cameraId: number;
+  cameraName: string;
+  fileName: string;
+  storageMount: string;
+  status: 'recording' | 'complete' | 'error' | 'interrupted';
+  startedAt: string;
+  endedAt: string | null;
+  sizeBytes: number;
+  error: string;
+  fileAvailable: boolean;
+}
+
+export interface CameraRecordingState {
+  disks: CameraRecordingDisk[];
+  storageMount: string;
+  recordings: CameraRecording[];
+}
+
 export interface IntegrationsStatus {
   tapoEmail: string;
   hasTapoPassword: boolean;

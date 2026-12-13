@@ -24,7 +24,7 @@ import { StreamingView } from './components/StreamingView';
 import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
-import { apiFetch, detectBrowserPlatform } from './lib/api';
+import { apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
   ActivityLog,
@@ -33,6 +33,7 @@ import type {
   AlexaRemoteStatus,
   AlexaRoutine,
   AuthUser,
+  CameraRecording,
   ClientPlatform,
   ConnectedClient,
   ContainerMonitor,
@@ -91,6 +92,7 @@ export default function App() {
   const [containers, setContainers] = useState<ContainerMonitor[]>([]);
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [recordingToast, setRecordingToast] = useState('');
 
   useEffect(() => {
     const root = document.documentElement;
@@ -208,6 +210,17 @@ export default function App() {
               return loadOverview(token);
             })
             .catch(() => {});
+          break;
+        }
+        case 'camera:recording': {
+          const recording = evt.payload as CameraRecording;
+          const message = recording.status === 'complete'
+            ? `Vidéo terminée : ${recording.cameraName} (${formatBytes(recording.sizeBytes)}).`
+            : `${recording.cameraName} : ${recording.error || 'enregistrement interrompu'}`;
+          setRecordingToast(message);
+          window.setTimeout(() => {
+            setRecordingToast((current) => current === message ? '' : current);
+          }, 12_000);
           break;
         }
         case 'routine:executed': {
@@ -481,6 +494,15 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+      {recordingToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-4 top-4 z-[100] max-w-sm rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900 shadow-lg dark:border-sky-900 dark:bg-sky-950 dark:text-sky-100"
+        >
+          {recordingToast}
+        </div>
+      )}
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
         <div className="px-6 py-5 border-b border-slate-200 dark:border-slate-800">
@@ -646,6 +668,7 @@ export default function App() {
           {activeTab === 'cameras' && (
             <CamerasView
               token={token}
+              isAdmin={user.role === 'admin'}
               devices={devices}
               integrations={integrations}
               onUpdateDevice={handleUpdateDevice}
