@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildTapoCloudCommand, controlTapoCloudDevice } from './tapoCloud.ts';
+
+test('builds relay and smart-bulb cloud commands', () => {
+  assert.deepEqual(buildTapoCloudCommand('plug', { isOn: true }), {
+    system: { set_relay_state: { state: 1 } },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { brightness: 45, colorTemp: 3200 }), {
+    'smartlife.iot.smartbulb.lightingservice': {
+      transition_light_state: { on_off: 1, brightness: 45, color_temp: 3200 },
+    },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { isOn: false }), {
+    'smartlife.iot.smartbulb.lightingservice': {
+      transition_light_state: { on_off: 0 },
+    },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { colorTemp: 4200 }), {
+    'smartlife.iot.smartbulb.lightingservice': {
+      transition_light_state: { color_temp: 4200 },
+    },
+  });
+});
+
+test('sends a cloud bulb command and surfaces device errors', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: URL; body: Record<string, unknown> }> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({ url, body });
+    const response = requests.length === 1
+      ? { error_code: 0, result: { token: 'test-token' } }
+      : requests.length === 2
+        ? { error_code: 0, result: { deviceList: [{
+            deviceId: 'device-1',
+            deviceMac: 'AA:BB:CC:DD:EE:FF',
+            appServerUrl: 'https://device-cloud.example.test/',
+          }] } }
+        : { error_code: 0, result: { responseData: JSON.stringify({
+            'smartlife.iot.smartbulb.lightingservice': {
+              transition_light_state: { err_code: -1 },
+            },
+          }) } };
+    return new Response(JSON.stringify(response), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await assert.rejects(controlTapoCloudDevice({
+    email: 'user@example.test',
+    password: 'not-a-real-password',
+    category: 'bulb',
+    externalId: 'device-1',
+    macAddress: 'AA:BB:CC:DD:EE:FF',
+    ipAddress: '',
+    deviceName: '',
+    model: '',
+    patch: { brightness: 40 },
+  }), /code -1/);
+
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].url.searchParams.get('token'), 'test-token');
+  const passthrough = requests[2].body.params as Record<string, unknown>;
+  assert.deepEqual(JSON.parse(String(passthrough.requestData)), buildTapoCloudCommand('bulb', { brightness: 40 }));
+});
+
+test('finds a synced device by its decoded cloud alias when stored IDs are stale', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ body: Record<string, unknown> }> = [];
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({ body });
+    const response = requests.length === 1
+      ? { error_code: 0, result: { token: 'test-token' } }
+      : requests.length === 2
+        ? { error_code: 0, result: { deviceList: [{
+            deviceId: 'current-cloud-id',
+            deviceMac: 'AA:BB:CC:DD:EE:FF',
+            deviceType: 'SMART.TAPOBULB',
+            deviceModel: 'L530',
+            alias: Buffer.from('Lampe salon').toString('base64'),
+            appServerUrl: 'https://device-cloud.example.test/',
+          }] } }
+        : { error_code: 0, result: { responseData: '{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"err_code":0}}}' } };
+    return new Response(JSON.stringify(response), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await controlTapoCloudDevice({
+    email: 'user@example.test',
+    password: 'not-a-real-password',
+    category: 'bulb',
+    externalId: 'stale-local-id',
+    macAddress: '00:00:00:00:00:00',
+    ipAddress: 'Tapo Cloud',
+    deviceName: 'Lampe salon',
+    model: 'L530',
+    patch: { isOn: true },
+  });
+
+  const passthrough = requests[2].body.params as Record<string, unknown>;
+  assert.equal(passthrough.deviceId, 'current-cloud-id');
+});

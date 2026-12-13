@@ -477,7 +477,9 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
       if (existing) {
         db.prepare(`
           UPDATE devices
-          SET name = ?, brand = ?, category = ?, ip_address = ?, mac_address = ?, status = 'online',
+          SET name = ?, brand = ?, category = ?,
+              ip_address = CASE WHEN ? IN ('', 'Tapo Cloud') THEN ip_address ELSE ? END,
+              mac_address = ?, status = 'online',
               is_on = ?, power_watts = ?, brightness = ?, signal_dbm = ?, wifi_band = ?,
               stream_url = CASE WHEN ? != '' THEN ? ELSE stream_url END,
               source = ?, external_id = CASE WHEN ? != '' THEN ? ELSE external_id END,
@@ -488,6 +490,7 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
           dev.name,
           dev.brand,
           dev.category,
+          dev.ipAddress,
           dev.ipAddress,
           normMac,
           dev.isOn ? 1 : 0,
@@ -1846,7 +1849,10 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       brand: existing.brand as DeviceBrand,
       category: existing.category as DeviceCategory,
       ipAddress,
+      macAddress: String(existing.mac_address || ''),
       externalId: String(existing.external_id || ''),
+      deviceName: String(existing.name || ''),
+      model: String(existing.model || ''),
       tapoEmail: cfg?.tapo_email || '',
       tapoPassword: cfg?.tapo_password || '',
       patch: {

@@ -9,6 +9,7 @@ import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
 import { cloudLogin, loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
+import { controlTapoCloudDevice } from './tapoCloud.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -962,12 +963,28 @@ export async function controlPhysicalDevice(opts: {
   brand: DeviceBrand;
   category: DeviceCategory;
   ipAddress: string;
+  macAddress: string;
   externalId: string;
+  deviceName: string;
+  model: string;
   tapoEmail: string;
   tapoPassword: string;
   patch: { isOn?: boolean; brightness?: number; colorTemp?: number };
 }): Promise<{ applied: boolean; detail?: string }> {
-  const { source, brand, category, ipAddress, externalId, tapoEmail, tapoPassword, patch } = opts;
+  const {
+    source,
+    brand,
+    category,
+    ipAddress,
+    macAddress,
+    externalId,
+    deviceName,
+    model,
+    tapoEmail,
+    tapoPassword,
+    patch,
+  } = opts;
+  let localError = '';
 
   if (source === 'kasa_lan' && net.isIPv4(ipAddress)) {
     if (typeof patch.isOn === 'boolean') {
@@ -977,7 +994,8 @@ export async function controlPhysicalDevice(opts: {
       const system = resp?.system as Record<string, unknown> | undefined;
       const result = system?.set_relay_state as Record<string, unknown> | undefined;
       const applied = Number(result?.err_code) === 0;
-      return { applied, detail: applied ? 'Kasa LAN' : resp ? 'Commande refusée par l’appareil Kasa' : 'Hôte Kasa injoignable' };
+      if (applied) return { applied: true, detail: 'Kasa LAN' };
+      localError = resp ? 'commande refusée par Kasa' : 'hôte Kasa injoignable';
     }
     if ((typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') && category === 'bulb') {
       const resp = await sendKasaTcpCommand(ipAddress, {
@@ -992,12 +1010,12 @@ export async function controlPhysicalDevice(opts: {
       const service = resp?.['smartlife.iot.smartbulb.lightingservice'] as Record<string, unknown> | undefined;
       const result = service?.transition_light_state as Record<string, unknown> | undefined;
       const applied = Number(result?.err_code) === 0;
-      return { applied, detail: applied ? 'Kasa LAN' : resp ? 'Commande refusée par l’ampoule Kasa' : 'Hôte Kasa injoignable' };
+      if (applied) return { applied: true, detail: 'Kasa LAN' };
+      localError = resp ? 'commande refusée par l’ampoule Kasa' : 'ampoule Kasa injoignable';
     }
   }
 
-  if ((brand === 'tapo' || source === 'tapo_cloud') && tapoEmail && tapoPassword) {
-    // Prefer direct local KLAP control if local IP is known
+  if ((brand === 'tapo' || source === 'tapo_cloud' || source === 'kasa_lan') && tapoEmail && tapoPassword) {
     if (net.isIPv4(ipAddress)) {
       try {
         const dev = await loginDeviceByIp(tapoEmail, tapoPassword, ipAddress);
@@ -1012,35 +1030,40 @@ export async function controlPhysicalDevice(opts: {
           await dev.setColour(patch.colorTemp < 3000 ? 'warmwhite' : patch.colorTemp < 5000 ? 'white' : 'daylightwhite');
         }
         return { applied: true, detail: 'Tapo KLAP local' };
-      } catch {
-        // Fallback to cloud control below
+      } catch (error) {
+        localError = error instanceof Error ? error.message : String(error);
       }
     }
 
-    if (externalId) {
-      try {
-        const cloud = await cloudLogin(tapoEmail, tapoPassword);
-        const list = await cloud.listDevices();
-        const normalizedMac = normalizeMac(externalId.replace(/^tapo-/i, ''));
-        const found = list.find((d) =>
-          d.deviceId === externalId ||
-          (normalizedMac.includes(':') && normalizeMac(d.deviceMac || '') === normalizedMac) ||
-          d.ip === ipAddress
-        );
-        if (found) {
-          if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') {
-            return { applied: false, detail: 'Le réglage de luminosité/couleur exige une connexion locale au Tapo.' };
-          }
-          const handle = cloud.getTapoDevice(found);
-          if (patch.isOn === true) await handle.turnOn();
-          else if (patch.isOn === false) await handle.turnOff();
-          return { applied: true, detail: 'Tapo Cloud' };
-        }
-        return { applied: false, detail: 'Appareil non trouvé dans le compte TP-Link. Relancez la synchronisation Tapo.' };
-      } catch {
-        return { applied: false, detail: 'Tapo Cloud indisponible' };
-      }
+    try {
+      await controlTapoCloudDevice({
+        email: tapoEmail,
+        password: tapoPassword,
+        category,
+        externalId,
+        macAddress,
+        ipAddress,
+        deviceName,
+        model,
+        patch,
+      });
+      return { applied: true, detail: 'TP-Link Cloud' };
+    } catch (error) {
+      const cloudError = error instanceof Error ? error.message : String(error);
+      const localDetail = localError ? ` (réseau local : ${localError})` : '';
+      return { applied: false, detail: `TP-Link Cloud : ${cloudError}${localDetail}` };
     }
+  }
+
+  if ((brand === 'tapo' || source === 'tapo_cloud' || source === 'kasa_lan') && (!tapoEmail || !tapoPassword)) {
+    return {
+      applied: false,
+      detail: 'Configurez votre adresse courriel et votre mot de passe TP-Link/Tapo dans les intégrations.',
+    };
+  }
+
+  if (brand === 'tplink') {
+    return { applied: false, detail: 'Le contrôle de cet appareil TP-Link n’est pas encore pris en charge.' };
   }
 
   return { applied: false };
