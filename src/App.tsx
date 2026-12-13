@@ -397,6 +397,10 @@ export default function App() {
     homeAssistantUrl?: string;
     homeAssistantToken?: string;
     clearHomeAssistant?: boolean;
+    gigaHubHost?: string;
+    gigaHubUsername?: string;
+    gigaHubPassword?: string;
+    clearGigaHub?: boolean;
   }) => {
     if (!token) return;
     await apiFetch('/api/integrations', token, {
@@ -412,9 +416,9 @@ export default function App() {
     return apiFetch<HomeAssistantMediaPlayer[]>('/api/integrations/home-assistant/players', token);
   };
 
-  const handleLoadHomeAssistantWifiTraffic = useCallback(async (): Promise<WifiTrafficSummary> => {
+  const handleLoadGigaHubWifiTraffic = useCallback(async (): Promise<WifiTrafficSummary> => {
     if (!token) throw new Error('Non authentifié');
-    return apiFetch<WifiTrafficSummary>('/api/integrations/home-assistant/wifi-traffic', token);
+    return apiFetch<WifiTrafficSummary>('/api/integrations/gigahub/wifi-traffic', token);
   }, [token]);
 
   const handleSetHomeAssistantVolume = async (entityId: string, volumeLevel: number) => {
@@ -603,7 +607,7 @@ export default function App() {
               onSyncTapo={handleSyncTapo}
               onSaveIntegrations={handleSaveIntegrations}
               onLoadHomeAssistantPlayers={handleLoadHomeAssistantPlayers}
-              onLoadHomeAssistantWifiTraffic={handleLoadHomeAssistantWifiTraffic}
+              onLoadGigaHubWifiTraffic={handleLoadGigaHubWifiTraffic}
               onSetHomeAssistantVolume={handleSetHomeAssistantVolume}
             />
           )}

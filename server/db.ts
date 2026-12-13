@@ -78,6 +78,14 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS gigahub_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    host TEXT NOT NULL DEFAULT '192.168.2.1',
+    username TEXT NOT NULL DEFAULT 'admin',
+    password_encrypted TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS alexa_routines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -246,6 +254,10 @@ try {
 db.prepare(`
   INSERT OR IGNORE INTO integrations_config (id, tapo_email, tapo_password, camera_default_user, camera_default_pass)
   VALUES (1, '', '', '', '')
+`).run();
+db.prepare(`
+  INSERT OR IGNORE INTO gigahub_config (id, host, username, password_encrypted)
+  VALUES (1, '192.168.2.1', 'admin', '')
 `).run();
 
 function ensureCoreDefaults(): void {

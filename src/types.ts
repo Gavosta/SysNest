@@ -63,6 +63,9 @@ export interface IntegrationsStatus {
   hasCameraDefaultPass: boolean;
   homeAssistantUrl: string;
   hasHomeAssistantToken: boolean;
+  gigaHubHost: string;
+  gigaHubUsername: string;
+  hasGigaHubPassword: boolean;
   lastLanScanAt: string | null;
   lastTapoSyncAt: string | null;
   isCloudSandbox: boolean;

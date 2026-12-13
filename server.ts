@@ -10,7 +10,16 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { readDiskUsage, readNetworkCounters, type NetworkCounters } from './server/systemTelemetry.ts';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db, DATA_DIR, CLOUD_DIR, MEDIA_DIR, createSqliteSnapshotBackup, getBackupSummary } from './server/db.ts';
+import {
+  db,
+  DATA_DIR,
+  CLOUD_DIR,
+  MEDIA_DIR,
+  createSqliteSnapshotBackup,
+  getBackupSummary,
+  getOrCreateSessionSecret,
+} from './server/db.ts';
+import { getGigaHubWifiTraffic } from './server/gigaHub.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -66,6 +75,29 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
 
 const PLAYON_INTEGRATION_PATH = path.join(DATA_DIR, 'playon-integration.json');
+
+function encryptGigaHubPassword(password: string): string {
+  const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptGigaHubPassword(value: string): string {
+  const [ivHex, tagHex, dataHex] = value.split(':');
+  if (!ivHex || !tagHex || !dataHex) throw new Error('Configuration chiffrée du Giga Hub invalide.');
+  const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+function isPrivateIpv4Address(value: string): boolean {
+  if (net.isIP(value) !== 4) return false;
+  const [a, b] = value.split('.').map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
 
 interface PlayOnIntegrationConfig {
   baseUrl: string;
@@ -1355,6 +1387,9 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
 app.get('/api/integrations', requireAuth, (_req, res) => {
   const cfg = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
   const homeAssistant = db.prepare('SELECT * FROM home_assistant_config WHERE id = 1').get() as Record<string, unknown> | undefined;
+  const gigaHub = db.prepare('SELECT host, username, password_encrypted FROM gigahub_config WHERE id = 1').get() as
+    | { host: string; username: string; password_encrypted: string }
+    | undefined;
   const netInfo = getLocalNetworkInfo();
   res.json({
     tapoEmail: String(cfg?.tapo_email || ''),
@@ -1363,6 +1398,9 @@ app.get('/api/integrations', requireAuth, (_req, res) => {
     hasCameraDefaultPass: Boolean(cfg?.camera_default_pass),
     homeAssistantUrl: String(homeAssistant?.base_url || ''),
     hasHomeAssistantToken: Boolean(homeAssistant?.access_token),
+    gigaHubHost: String(gigaHub?.host || '192.168.2.1'),
+    gigaHubUsername: String(gigaHub?.username || 'admin'),
+    hasGigaHubPassword: Boolean(gigaHub?.password_encrypted),
     lastLanScanAt: cfg?.last_lan_scan_at ? String(cfg.last_lan_scan_at) : null,
     lastTapoSyncAt: cfg?.last_tapo_sync_at ? String(cfg.last_tapo_sync_at) : null,
     isCloudSandbox: netInfo.isCloudSandbox,
@@ -1391,6 +1429,33 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
     : typeof req.body?.homeAssistantToken === 'string' && req.body.homeAssistantToken.length > 0
       ? req.body.homeAssistantToken.trim().slice(0, 2048)
       : String(homeAssistantCurrent?.access_token || '');
+  const gigaHubCurrent = db.prepare('SELECT host, username, password_encrypted FROM gigahub_config WHERE id = 1').get() as
+    | { host: string; username: string; password_encrypted: string }
+    | undefined;
+  const gigaHubHost = req.body?.clearGigaHub
+    ? '192.168.2.1'
+    : typeof req.body?.gigaHubHost === 'string'
+      ? req.body.gigaHubHost.trim()
+      : String(gigaHubCurrent?.host || '192.168.2.1');
+  const gigaHubUsername = req.body?.clearGigaHub
+    ? 'admin'
+    : typeof req.body?.gigaHubUsername === 'string'
+      ? req.body.gigaHubUsername.trim().slice(0, 128)
+      : String(gigaHubCurrent?.username || 'admin');
+  const suppliedGigaHubPassword = typeof req.body?.gigaHubPassword === 'string' ? req.body.gigaHubPassword : '';
+  if (!isPrivateIpv4Address(gigaHubHost)) {
+    res.status(400).json({ error: 'Entrez l’adresse IPv4 privée du routeur, par exemple 192.168.2.1.' });
+    return;
+  }
+  if (!gigaHubUsername || suppliedGigaHubPassword.length > 256) {
+    res.status(400).json({ error: 'Nom d’utilisateur ou mot de passe Giga Hub invalide.' });
+    return;
+  }
+  const gigaHubPasswordEncrypted = req.body?.clearGigaHub
+    ? ''
+    : suppliedGigaHubPassword
+      ? encryptGigaHubPassword(suppliedGigaHubPassword)
+      : String(gigaHubCurrent?.password_encrypted || '');
 
   if (homeAssistantUrl) {
     try {
@@ -1425,6 +1490,15 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
       access_token = excluded.access_token,
       updated_at = datetime('now')
   `).run(homeAssistantUrl, homeAssistantToken);
+  db.prepare(`
+    INSERT INTO gigahub_config (id, host, username, password_encrypted, updated_at)
+    VALUES (1, ?, ?, ?, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      host = excluded.host,
+      username = excluded.username,
+      password_encrypted = excluded.password_encrypted,
+      updated_at = datetime('now')
+  `).run(gigaHubHost, gigaHubUsername, gigaHubPasswordEncrypted);
 
   logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', 'Paramètres domotiques mis à jour.');
   res.json({
@@ -1435,6 +1509,9 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
     hasCameraDefaultPass: Boolean(cameraDefaultPass),
     homeAssistantUrl,
     hasHomeAssistantToken: Boolean(homeAssistantToken),
+    gigaHubHost,
+    gigaHubUsername,
+    hasGigaHubPassword: Boolean(gigaHubPasswordEncrypted),
   });
 });
 
@@ -1486,66 +1563,45 @@ app.get('/api/integrations/home-assistant/players', requireAuth, async (_req, re
   }
 });
 
-app.get('/api/integrations/home-assistant/wifi-traffic', requireAuth, async (_req, res) => {
-  const config = db.prepare('SELECT base_url, access_token FROM home_assistant_config WHERE id = 1').get() as
-    | { base_url: string; access_token: string }
+app.get('/api/integrations/gigahub/wifi-traffic', requireAuth, async (_req, res) => {
+  const config = db.prepare('SELECT host, username, password_encrypted FROM gigahub_config WHERE id = 1').get() as
+    | { host: string; username: string; password_encrypted: string }
     | undefined;
-  if (!config?.base_url || !config.access_token) {
-    res.status(400).json({ error: 'Configurez d’abord Home Assistant dans Domotique.' });
+  if (!config?.password_encrypted) {
+    res.status(400).json({ error: 'Saisissez les identifiants administrateur du Bell Giga Hub.' });
+    return;
+  }
+  if (!isPrivateIpv4Address(config.host)) {
+    res.status(400).json({ error: 'L’adresse du Giga Hub doit être une IPv4 privée du réseau local.' });
     return;
   }
 
   try {
-    const response = await fetch(`${config.base_url}/api/states`, {
-      headers: { Authorization: `Bearer ${config.access_token}` },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) {
-      res.status(502).json({ error: `Home Assistant a répondu avec le statut ${response.status}.` });
-      return;
-    }
-
-    const states = await response.json() as Array<{
-      entity_id?: unknown;
-      attributes?: { devices?: unknown };
-    }>;
-    const busiestSensor = states.find((entity) =>
-      typeof entity.entity_id === 'string' &&
-      entity.entity_id.startsWith('sensor.') &&
-      entity.entity_id.includes('busiest_wifi_device') &&
-      Array.isArray(entity.attributes?.devices)
-    );
-    if (!busiestSensor || !Array.isArray(busiestSensor.attributes?.devices)) {
-      res.status(424).json({
-        error: 'Capteur Wi-Fi du Bell Giga Hub introuvable. Installez l’intégration Bell Giga Hub dans Home Assistant et actualisez.',
-      });
-      return;
-    }
-
-    const devices = busiestSensor.attributes.devices.flatMap((entry) => {
-      if (!entry || typeof entry !== 'object') return [];
-      const row = entry as Record<string, unknown>;
-      if (typeof row.ip !== 'string' || !row.ip) return [];
-      return [{
-        name: typeof row.name === 'string' && row.name ? row.name : row.ip,
-        ip: row.ip,
-        mac: typeof row.mac === 'string' ? row.mac : '',
-        band: typeof row.band === 'string' ? row.band : null,
-        downloadMbps: typeof row.download_mbps === 'number' ? row.download_mbps : null,
-        uploadMbps: typeof row.upload_mbps === 'number' ? row.upload_mbps : null,
-        downloadedGb: typeof row.downloaded_gb === 'number' ? row.downloaded_gb : null,
-        uploadedGb: typeof row.uploaded_gb === 'number' ? row.uploaded_gb : null,
-        signalDbm: typeof row.signal_dbm === 'number' ? row.signal_dbm : null,
-      }];
-    }).sort((a, b) => ((b.downloadMbps || 0) + (b.uploadMbps || 0)) - ((a.downloadMbps || 0) + (a.uploadMbps || 0)));
-
+    const password = decryptGigaHubPassword(config.password_encrypted);
+    const result = await getGigaHubWifiTraffic(config.host, config.username, password);
+    const overrides = db.prepare(
+      "SELECT name_override, ip_address, mac_address FROM devices WHERE name_override <> ''"
+    ).all() as Array<{ name_override: string; ip_address: string; mac_address: string }>;
+    const namesByMac = new Map(overrides.map((device) => [
+      device.mac_address.replace(/[^a-fA-F0-9]/g, '').toUpperCase(),
+      device.name_override,
+    ]));
+    const namesByIp = new Map(overrides.map((device) => [device.ip_address, device.name_override]));
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
-      source: String(busiestSensor.entity_id),
-      updatedAt: new Date().toISOString(),
-      devices,
+      ...result,
+      devices: result.devices.map((device) => ({
+        ...device,
+        name: namesByMac.get(device.mac.replace(/[^a-fA-F0-9]/g, '').toUpperCase()) ||
+          namesByIp.get(device.ip) ||
+          device.name,
+      })),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Erreur de connexion Home Assistant.';
+    const rawMessage = err instanceof Error ? err.message : 'Erreur de connexion au Bell Giga Hub.';
+    const message = rawMessage.toLowerCase().includes('fetch failed')
+      ? 'SysNest ne joint pas le routeur. Vérifiez son IP et lancez SysNest sur le même réseau local.'
+      : rawMessage;
     res.status(502).json({ error: `Lecture du trafic Wi-Fi impossible : ${message}` });
   }
 });

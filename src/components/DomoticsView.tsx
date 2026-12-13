@@ -61,9 +61,13 @@ interface DomoticsViewProps {
     homeAssistantUrl?: string;
     homeAssistantToken?: string;
     clearHomeAssistant?: boolean;
+    gigaHubHost?: string;
+    gigaHubUsername?: string;
+    gigaHubPassword?: string;
+    clearGigaHub?: boolean;
   }) => Promise<void>;
   onLoadHomeAssistantPlayers: () => Promise<HomeAssistantMediaPlayer[]>;
-  onLoadHomeAssistantWifiTraffic: () => Promise<WifiTrafficSummary>;
+  onLoadGigaHubWifiTraffic: () => Promise<WifiTrafficSummary>;
   onSetHomeAssistantVolume: (entityId: string, volumeLevel: number) => Promise<void>;
 }
 
@@ -101,7 +105,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onSyncTapo,
   onSaveIntegrations,
   onLoadHomeAssistantPlayers,
-  onLoadHomeAssistantWifiTraffic,
+  onLoadGigaHubWifiTraffic,
   onSetHomeAssistantVolume,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
@@ -128,6 +132,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [homeAssistantPlayers, setHomeAssistantPlayers] = useState<HomeAssistantMediaPlayer[]>([]);
   const [loadingHomeAssistantPlayers, setLoadingHomeAssistantPlayers] = useState(false);
   const [homeAssistantError, setHomeAssistantError] = useState('');
+  const [gigaHubHost, setGigaHubHost] = useState(integrations?.gigaHubHost || '192.168.2.1');
+  const [gigaHubUsername, setGigaHubUsername] = useState(integrations?.gigaHubUsername || 'admin');
+  const [gigaHubPassword, setGigaHubPassword] = useState('');
+  const [savingGigaHub, setSavingGigaHub] = useState(false);
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [loadingWifiTraffic, setLoadingWifiTraffic] = useState(false);
   const [wifiTrafficError, setWifiTrafficError] = useState('');
@@ -147,24 +155,35 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   }, [devices]);
 
   useEffect(() => {
-    if (!integrations?.hasHomeAssistantToken) return;
+    if (integrations?.gigaHubHost) setGigaHubHost(integrations.gigaHubHost);
+    if (integrations?.gigaHubUsername) setGigaHubUsername(integrations.gigaHubUsername);
+  }, [integrations?.gigaHubHost, integrations?.gigaHubUsername]);
+
+  useEffect(() => {
+    if (!integrations?.hasGigaHubPassword) return;
     let active = true;
-    setLoadingWifiTraffic(true);
-    setWifiTrafficError('');
-    onLoadHomeAssistantWifiTraffic()
-      .then((summary) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const refresh = async () => {
+      setLoadingWifiTraffic(true);
+      setWifiTrafficError('');
+      try {
+        const summary = await onLoadGigaHubWifiTraffic();
         if (active) setWifiTraffic(summary);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (active) setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de charger le trafic Wi-Fi.');
-      })
-      .finally(() => {
-        if (active) setLoadingWifiTraffic(false);
-      });
+      } finally {
+        if (active) {
+          setLoadingWifiTraffic(false);
+          timer = setTimeout(() => void refresh(), 300_000);
+        }
+      }
+    };
+    void refresh();
     return () => {
       active = false;
+      if (timer) clearTimeout(timer);
     };
-  }, [integrations?.hasHomeAssistantToken, onLoadHomeAssistantWifiTraffic]);
+  }, [integrations?.hasGigaHubPassword, onLoadGigaHubWifiTraffic]);
 
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) =>
@@ -283,11 +302,45 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setLoadingWifiTraffic(true);
     setWifiTrafficError('');
     try {
-      setWifiTraffic(await onLoadHomeAssistantWifiTraffic());
+      setWifiTraffic(await onLoadGigaHubWifiTraffic());
     } catch (err) {
       setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de charger le trafic Wi-Fi.');
     } finally {
       setLoadingWifiTraffic(false);
+    }
+  }
+
+  async function handleSaveGigaHub(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingGigaHub(true);
+    setWifiTrafficError('');
+    const alreadyConfigured = Boolean(integrations?.hasGigaHubPassword);
+    try {
+      await onSaveIntegrations({
+        gigaHubHost: gigaHubHost.trim(),
+        gigaHubUsername: gigaHubUsername.trim(),
+        gigaHubPassword,
+      });
+      setGigaHubPassword('');
+      if (alreadyConfigured) await handleRefreshWifiTraffic();
+    } catch (err) {
+      setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de configurer le Bell Giga Hub.');
+    } finally {
+      setSavingGigaHub(false);
+    }
+  }
+
+  async function handleDisconnectGigaHub() {
+    setSavingGigaHub(true);
+    setWifiTrafficError('');
+    try {
+      await onSaveIntegrations({ clearGigaHub: true });
+      setWifiTraffic(null);
+      setGigaHubPassword('');
+    } catch (err) {
+      setWifiTrafficError(err instanceof Error ? err.message : 'Impossible de déconnecter le Bell Giga Hub.');
+    } finally {
+      setSavingGigaHub(false);
     }
   }
 
@@ -837,38 +890,76 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               <button
                 type="button"
                 onClick={() => void handleRefreshWifiTraffic()}
-                disabled={!integrations?.hasHomeAssistantToken || loadingWifiTraffic}
+                disabled={!integrations?.hasGigaHubPassword || loadingWifiTraffic}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-sky-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loadingWifiTraffic ? 'animate-spin' : ''}`} />
                 Actualiser
               </button>
             </div>
-            {!integrations?.hasHomeAssistantToken ? (
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Configurez Home Assistant, puis ajoutez l’intégration Bell Giga Hub depuis le Marketplace avec le lien{' '}
-                <a
-                  href="https://github.com/miskopisko/ha-gigahub"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="font-medium text-sky-700 underline dark:text-sky-300"
+            <form onSubmit={handleSaveGigaHub} className="mb-4 grid gap-2 sm:grid-cols-[1fr_1fr_1.2fr_auto]">
+              <label className="text-[11px] text-slate-600 dark:text-slate-400">
+                IP du routeur
+                <input
+                  type="text"
+                  required
+                  value={gigaHubHost}
+                  onChange={(event) => setGigaHubHost(event.target.value)}
+                  placeholder="192.168.2.1"
+                  className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <label className="text-[11px] text-slate-600 dark:text-slate-400">
+                Utilisateur
+                <input
+                  type="text"
+                  required
+                  value={gigaHubUsername}
+                  onChange={(event) => setGigaHubUsername(event.target.value)}
+                  autoComplete="username"
+                  className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <label className="text-[11px] text-slate-600 dark:text-slate-400">
+                Mot de passe administrateur du routeur
+                <input
+                  type="password"
+                  required={!integrations?.hasGigaHubPassword}
+                  value={gigaHubPassword}
+                  onChange={(event) => setGigaHubPassword(event.target.value)}
+                  autoComplete="new-password"
+                  placeholder={integrations?.hasGigaHubPassword ? 'Laisser vide pour conserver' : ''}
+                  className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <div className="flex items-end gap-2">
+                <button
+                  type="submit"
+                  disabled={savingGigaHub}
+                  className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-slate-700"
                 >
-                  github.com/miskopisko/ha-gigahub
-                </a>
-                . Elle demande l’adresse du routeur (souvent 192.168.2.1) et son mot de passe administrateur.
+                  {savingGigaHub ? 'Connexion…' : integrations?.hasGigaHubPassword ? 'Enregistrer' : 'Connecter'}
+                </button>
+                {integrations?.hasGigaHubPassword && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDisconnectGigaHub()}
+                    disabled={savingGigaHub}
+                    className="rounded-md border border-slate-300 px-2 py-1.5 text-xs text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    Déconnecter
+                  </button>
+                )}
+              </div>
+            </form>
+            {!integrations?.hasGigaHubPassword ? (
+              <p className="mb-3 text-xs text-slate-600 dark:text-slate-400">
+                Connexion directe au routeur, sans Home Assistant ni intégration à installer. Le mot de passe n’est jamais renvoyé à l’interface.
               </p>
-            ) : wifiTrafficError ? (
+            ) : null}
+            {wifiTrafficError ? (
               <p role="alert" className="text-xs text-amber-800 dark:text-amber-300">
-                {wifiTrafficError} Ajoutez l’intégration depuis le Marketplace Home Assistant avec le lien{' '}
-                <a
-                  href="https://github.com/miskopisko/ha-gigahub"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="font-medium underline"
-                >
-                  github.com/miskopisko/ha-gigahub
-                </a>
-                , puis actualisez.
+                {wifiTrafficError}
               </p>
             ) : wifiTraffic?.devices.length ? (
               <>
@@ -911,12 +1002,18 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   </table>
                 </div>
                 <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-                  Débits moyens sur 5 minutes · actualisé à {new Date(wifiTraffic.updatedAt).toLocaleTimeString('fr-CA')}. Les appareils sur les pods Wi-Fi Bell ne transmettent pas leurs débits.
+                  Débit moyen depuis la lecture précédente · actualisé à {new Date(wifiTraffic.updatedAt).toLocaleTimeString('fr-CA')}. Les appareils sur les pods Wi-Fi Bell ne transmettent pas leurs débits.
                 </p>
               </>
             ) : (
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                {loadingWifiTraffic ? 'Chargement des appareils et de leur débit…' : 'Aucun client Wi-Fi avec une adresse IP disponible.'}
+                {!integrations?.hasGigaHubPassword
+                  ? 'Saisissez les identifiants administrateur du Giga Hub pour détecter les clients Wi-Fi.'
+                  : loadingWifiTraffic
+                    ? 'Chargement des appareils et de leur débit…'
+                    : wifiTraffic
+                      ? 'Aucun client Wi-Fi actif avec une adresse IP disponible.'
+                      : 'Connectez-vous au routeur pour afficher ses clients Wi-Fi.'}
               </p>
             )}
           </div>
