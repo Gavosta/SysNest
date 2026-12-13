@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientPlatform } from '../types';
 
 export interface RealtimeEvent {
@@ -18,6 +18,13 @@ export function useRealtimeHub(
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
   const wsRef = useRef<WebSocket | null>(null);
+
+  const sendRealtimeMessage = useCallback((message: unknown): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(message));
+    return true;
+  }, []);
 
   useEffect(() => {
     if (!token) {
@@ -87,5 +94,5 @@ export function useRealtimeHub(
     };
   }, [token, platform]);
 
-  return { wsStatus };
+  return { wsStatus, sendRealtimeMessage };
 }

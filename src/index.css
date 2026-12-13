@@ -10,6 +10,12 @@
 
   body {
     font-family: var(--font-sans);
+    min-width: 320px;
+    min-height: 100vh;
+  }
+
+  ::selection {
+    background: rgb(139 92 246 / 28%);
   }
 
   h1, h2, h3, .font-display {
@@ -24,6 +30,21 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+.dark body {
+  background: #080d18;
+}
+
+* {
+  scrollbar-color: rgb(100 116 139 / 45%) transparent;
+  scrollbar-width: thin;
 }
 
 @media (prefers-reduced-motion: reduce) {

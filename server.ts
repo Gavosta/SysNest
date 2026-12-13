@@ -60,6 +60,13 @@ import {
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
 import {
+  controlFireTv,
+  pairSamsungTv,
+  sendSamsungTvCommand,
+  wakeTvByMac,
+  type TvAction,
+} from './server/tvRemote.ts';
+import {
   extractTailscaleHostFromRequest,
   isPlaceholderTailscaleHost,
   listLocalDockerContainers,
@@ -106,6 +113,23 @@ function encryptGigaHubPassword(password: string): string {
 function decryptGigaHubPassword(value: string): string {
   const [ivHex, tagHex, dataHex] = value.split(':');
   if (!ivHex || !tagHex || !dataHex) throw new Error('Configuration chiffrée du Giga Hub invalide.');
+  const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+function encryptTvSecret(value: string): string {
+  const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptTvSecret(value: string): string {
+  const [ivHex, tagHex, dataHex] = value.split(':');
+  if (!ivHex || !tagHex || !dataHex) throw new Error('Données d’association du téléviseur invalides.');
   const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
   decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
@@ -323,7 +347,7 @@ async function forwardPlayOnResponse(response: Response, res: import('express').
 }
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
 server.on('upgrade', (req, socket, head) => {
   const reqPath = (req.url || '').split('?')[0];
@@ -337,6 +361,8 @@ server.on('upgrade', (req, socket, head) => {
 interface WsSession {
   ws: WebSocket;
   client: ConnectedClient;
+  userId: number;
+  phoneRelay: boolean;
 }
 const activeSessions = new Map<string, WsSession>();
 
@@ -348,6 +374,15 @@ function broadcastEvent(type: string, payload: unknown): void {
   const message = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
   for (const session of activeSessions.values()) {
     if (session.ws.readyState === WebSocket.OPEN) {
+      session.ws.send(message);
+    }
+  }
+}
+
+function broadcastUserEvent(userId: number, type: string, payload: unknown): void {
+  const message = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
+  for (const session of activeSessions.values()) {
+    if (session.userId === userId && session.ws.readyState === WebSocket.OPEN) {
       session.ws.send(message);
     }
   }
@@ -680,6 +715,28 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
+  const phoneRelay = reqUrl.searchParams.get('phoneRelay') === '1';
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (phoneRelay && forwardedProto !== 'https') {
+    ws.close(4003, 'Phone relay requires HTTPS');
+    return;
+  }
+  if (phoneRelay && !/^[a-f0-9-]{36}$/i.test(reqUrl.searchParams.get('deviceId') || '')) {
+    ws.close(4004, 'Invalid phone device id');
+    return;
+  }
+  if (phoneRelay) {
+    for (const [id, session] of activeSessions) {
+      if (session.userId === user.id && session.phoneRelay) {
+        session.ws.close(4002, 'Phone relay replaced by a newer connection');
+        activeSessions.delete(id);
+      }
+    }
+  }
+
   const declaredPlatform = reqUrl.searchParams.get('platform') || undefined;
   const platform = detectClientPlatform(req.headers['user-agent'], declaredPlatform || user.clientPlatform);
   const clientId = crypto.randomUUID();
@@ -696,12 +753,17 @@ wss.on('connection', (ws, req) => {
     connectedAt: new Date().toISOString(),
   };
 
-  activeSessions.set(clientId, { ws, client: clientInfo });
+  activeSessions.set(clientId, { ws, client: clientInfo, userId: user.id, phoneRelay });
   broadcastEvent('clients:update', getConnectedClients());
+  if (phoneRelay) broadcastUserEvent(user.id, 'phone:relay-status', { connected: true });
 
   ws.on('message', (raw) => {
     try {
-      const msg = JSON.parse(raw.toString()) as { type?: string; platform?: ClientPlatform };
+      const msg = JSON.parse(raw.toString()) as {
+        type?: string;
+        platform?: ClientPlatform;
+        payload?: unknown;
+      };
       if (msg.type === 'client:platform' && msg.platform) {
         const session = activeSessions.get(clientId);
         if (session) {
@@ -710,6 +772,53 @@ wss.on('connection', (ws, req) => {
         }
       } else if (msg.type === 'ping') {
         ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+      } else if (phoneRelay && msg.type === 'phone:sms' && isRecord(msg.payload)) {
+        const { sourceId, address, body, date, direction } = msg.payload;
+        if (
+          typeof sourceId === 'string' && sourceId.length <= 80 &&
+          typeof address === 'string' && address.length <= 120 &&
+          typeof body === 'string' && body.length <= 10_000 &&
+          Number.isSafeInteger(date) && Number(date) > 0 &&
+          (direction === 'incoming' || direction === 'outgoing')
+        ) {
+          broadcastUserEvent(user.id, 'phone:sms', { sourceId, address, body, date, direction });
+        }
+      } else if (phoneRelay && msg.type === 'phone:notification' && isRecord(msg.payload)) {
+        const { sourceId, packageName, appName, title, body, date } = msg.payload;
+        if (
+          typeof sourceId === 'string' && sourceId.length <= 400 &&
+          typeof packageName === 'string' && packageName.length <= 200 &&
+          typeof appName === 'string' && appName.length <= 200 &&
+          typeof title === 'string' && title.length <= 500 &&
+          typeof body === 'string' && body.length <= 4000 &&
+          Number.isSafeInteger(date) && Number(date) > 0
+        ) {
+          broadcastUserEvent(user.id, 'phone:notification', { sourceId, packageName, appName, title, body, date });
+        }
+      } else if (phoneRelay && msg.type === 'phone:notification-removed' && isRecord(msg.payload)) {
+        const { sourceId } = msg.payload;
+        if (typeof sourceId === 'string' && sourceId.length <= 400) {
+          broadcastUserEvent(user.id, 'phone:notification-removed', { sourceId });
+        }
+      } else if (phoneRelay && msg.type === 'phone:send-result' && isRecord(msg.payload)) {
+        const { id, ok, error } = msg.payload;
+        if (
+          typeof id === 'string' && id.length <= 80 &&
+          typeof ok === 'boolean' &&
+          (error === undefined || (typeof error === 'string' && error.length <= 300))
+        ) {
+          broadcastUserEvent(user.id, 'phone:send-result', { id, ok, error: error || '' });
+        }
+      } else if (!phoneRelay && msg.type === 'phone:request-snapshot') {
+        const phoneSession = Array.from(activeSessions.values()).find(
+          (session) => session.userId === user.id && session.phoneRelay &&
+            session.ws.readyState === WebSocket.OPEN
+        );
+        phoneSession?.ws.send(JSON.stringify({
+          type: 'phone:request-snapshot',
+          payload: {},
+          timestamp: new Date().toISOString(),
+        }));
       }
     } catch {
       // Ignore malformed WS packets
@@ -719,6 +828,12 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     activeSessions.delete(clientId);
     broadcastEvent('clients:update', getConnectedClients());
+    if (phoneRelay) {
+      const stillConnected = Array.from(activeSessions.values()).some(
+        (session) => session.userId === user.id && session.phoneRelay
+      );
+      if (!stillConnected) broadcastUserEvent(user.id, 'phone:relay-status', { connected: false });
+    }
   });
 });
 
@@ -863,6 +978,227 @@ app.post('/api/auth/logout', (req, res) => {
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.user, connectedClients: getConnectedClients() });
+});
+
+app.get('/api/tvs', requireAuth, (_req, res) => {
+  const rows = db.prepare(`
+    SELECT id, name, brand, ip_address AS ipAddress, mac_address AS macAddress,
+      samsung_token_encrypted AS samsungTokenEncrypted
+    FROM tv_devices ORDER BY name COLLATE NOCASE
+  `).all() as Array<{
+    id: number;
+    name: string;
+    brand: 'fire_tv' | 'samsung';
+    ipAddress: string;
+    macAddress: string;
+    samsungTokenEncrypted: string;
+  }>;
+  res.json(rows.map(({ samsungTokenEncrypted, ...tv }) => ({
+    ...tv,
+    paired: Boolean(samsungTokenEncrypted),
+  })));
+});
+
+app.post('/api/tvs', requireAuth, requireAdmin, (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const brand = req.body?.brand;
+  const ipAddress = typeof req.body?.ipAddress === 'string' ? req.body.ipAddress.trim() : '';
+  const macAddress = typeof req.body?.macAddress === 'string' ? normalizeMac(req.body.macAddress) : '';
+  if (!name || name.length > 80 || !['fire_tv', 'samsung'].includes(brand) ||
+      !isPrivateIpv4Address(ipAddress) || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress)) {
+    res.status(400).json({ error: 'Nom, marque, adresse IP locale et adresse MAC valides requis.' });
+    return;
+  }
+  const typedBrand = brand as 'fire_tv' | 'samsung';
+  const controlPort = typedBrand === 'samsung' ? 8002 : 5555;
+  try {
+    db.prepare(`
+      INSERT INTO tv_devices (name, brand, ip_address, mac_address, control_port)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(brand, ip_address) DO UPDATE SET
+        name = excluded.name, mac_address = excluded.mac_address,
+        control_port = excluded.control_port, updated_at = datetime('now')
+    `).run(name, typedBrand, ipAddress, macAddress, controlPort);
+    const row = db.prepare(`
+      SELECT id, name, brand, ip_address AS ipAddress, mac_address AS macAddress,
+        samsung_token_encrypted AS samsungTokenEncrypted
+      FROM tv_devices WHERE brand = ? AND ip_address = ?
+    `).get(typedBrand, ipAddress) as {
+      id: number; name: string; brand: 'fire_tv' | 'samsung'; ipAddress: string;
+      macAddress: string; samsungTokenEncrypted: string;
+    };
+    const { samsungTokenEncrypted, ...tv } = row;
+    res.json({ ...tv, paired: Boolean(samsungTokenEncrypted) });
+  } catch {
+    res.status(409).json({ error: 'Ce téléviseur ne peut pas être enregistré.' });
+  }
+});
+
+app.put('/api/tvs/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const ipAddress = typeof req.body?.ipAddress === 'string' ? req.body.ipAddress.trim() : '';
+  const macAddress = typeof req.body?.macAddress === 'string' ? normalizeMac(req.body.macAddress) : '';
+  if (!Number.isSafeInteger(id) || id < 1 || !name || name.length > 80 ||
+      !isPrivateIpv4Address(ipAddress) || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(macAddress)) {
+    res.status(400).json({ error: 'Nom, adresse IP locale et adresse MAC valides requis.' });
+    return;
+  }
+  const current = db.prepare('SELECT ip_address FROM tv_devices WHERE id = ?').get(id) as
+    { ip_address: string } | undefined;
+  if (!current) {
+    res.status(404).json({ error: 'Téléviseur introuvable.' });
+    return;
+  }
+  try {
+    db.prepare(`
+      UPDATE tv_devices SET name = ?, ip_address = ?, mac_address = ?,
+        samsung_token_encrypted = CASE WHEN ip_address = ? THEN samsung_token_encrypted ELSE '' END,
+        samsung_certificate_encrypted = CASE WHEN ip_address = ? THEN samsung_certificate_encrypted ELSE '' END,
+        updated_at = datetime('now')
+      WHERE id = ?
+    `).run(name, ipAddress, macAddress, ipAddress, ipAddress, id);
+    const row = db.prepare(`
+      SELECT id, name, brand, ip_address AS ipAddress, mac_address AS macAddress,
+        samsung_token_encrypted AS samsungTokenEncrypted
+      FROM tv_devices WHERE id = ?
+    `).get(id) as {
+      id: number; name: string; brand: 'fire_tv' | 'samsung'; ipAddress: string;
+      macAddress: string; samsungTokenEncrypted: string;
+    };
+    const { samsungTokenEncrypted, ...tv } = row;
+    res.json({ ...tv, paired: Boolean(samsungTokenEncrypted) });
+  } catch {
+    res.status(409).json({ error: 'Cette adresse IP est déjà utilisée par un téléviseur de la même marque.' });
+  }
+});
+
+app.delete('/api/tvs/:id', requireAuth, requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: 'Identifiant de téléviseur invalide.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM tv_devices WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Téléviseur introuvable.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/tvs/:id/pair', requireAuth, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    res.status(400).json({ error: 'Identifiant de téléviseur invalide.' });
+    return;
+  }
+  const tv = db.prepare('SELECT brand, ip_address FROM tv_devices WHERE id = ?').get(id) as
+    { brand: 'fire_tv' | 'samsung'; ip_address: string } | undefined;
+  if (!tv) {
+    res.status(404).json({ error: 'Téléviseur introuvable.' });
+    return;
+  }
+  if (tv.brand !== 'samsung') {
+    res.status(400).json({ error: 'L’association de jeton est réservée aux téléviseurs Samsung.' });
+    return;
+  }
+  try {
+    const credentials = await pairSamsungTv(tv.ip_address);
+    db.prepare(`
+      UPDATE tv_devices SET samsung_token_encrypted = ?, samsung_certificate_encrypted = ?,
+        updated_at = datetime('now') WHERE id = ?
+    `).run(encryptTvSecret(credentials.token), encryptTvSecret(credentials.certificate), id);
+    res.json({ paired: true });
+  } catch (cause) {
+    res.status(502).json({ error: cause instanceof Error ? cause.message : 'Association Samsung impossible.' });
+  }
+});
+
+app.post('/api/tvs/:id/control', requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  const action = req.body?.action as TvAction;
+  const allowedActions: TvAction[] = ['power_on', 'power_off', 'volume_up', 'volume_down', 'mute'];
+  if (!Number.isSafeInteger(id) || id < 1 || !allowedActions.includes(action)) {
+    res.status(400).json({ error: 'Commande ou identifiant de téléviseur invalide.' });
+    return;
+  }
+  const tv = db.prepare(`
+    SELECT brand, ip_address, mac_address, samsung_token_encrypted, samsung_certificate_encrypted
+    FROM tv_devices WHERE id = ?
+  `).get(id) as {
+    brand: 'fire_tv' | 'samsung';
+    ip_address: string;
+    mac_address: string;
+    samsung_token_encrypted: string;
+    samsung_certificate_encrypted: string;
+  } | undefined;
+  if (!tv) {
+    res.status(404).json({ error: 'Téléviseur introuvable.' });
+    return;
+  }
+  try {
+    if (tv.brand === 'fire_tv') {
+      const state = await controlFireTv(tv.ip_address, tv.mac_address, action);
+      res.json({ ok: true, state });
+      return;
+    }
+    if (action === 'power_on') {
+      await wakeTvByMac(tv.mac_address);
+      res.json({ ok: true, state: 'on' });
+      return;
+    }
+    if (!tv.samsung_token_encrypted || !tv.samsung_certificate_encrypted) {
+      res.status(409).json({ error: 'Associez d’abord le téléviseur Samsung depuis son widget.' });
+      return;
+    }
+    await sendSamsungTvCommand(tv.ip_address, {
+      token: decryptTvSecret(tv.samsung_token_encrypted),
+      certificate: decryptTvSecret(tv.samsung_certificate_encrypted),
+    }, action);
+    res.json({ ok: true, state: action === 'power_off' ? 'off' : null });
+  } catch (cause) {
+    res.status(502).json({ error: cause instanceof Error ? cause.message : 'Commande TV impossible.' });
+  }
+});
+
+app.get('/api/mobile/phone/status', requireAuth, (req: AuthenticatedRequest, res) => {
+  const connected = Array.from(activeSessions.values()).some(
+    (session) => session.userId === req.user!.id && session.phoneRelay
+  );
+  res.json({ connected });
+});
+
+app.post('/api/mobile/phone/reply', requireAuth, (req: AuthenticatedRequest, res) => {
+  if (!isHttpsRequest(req)) {
+    res.status(426).json({ error: 'Le relais SMS exige une connexion HTTPS sécurisée.' });
+    return;
+  }
+  const recipient = typeof req.body?.recipient === 'string' ? req.body.recipient.trim() : '';
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!/^[+0-9().\-\s]{3,30}$/.test(recipient) || !text || text.length > 5000) {
+    res.status(400).json({ error: 'Numéro ou texte SMS invalide.' });
+    return;
+  }
+
+  const phoneSession = Array.from(activeSessions.values()).find(
+    (session) => session.userId === req.user!.id && session.phoneRelay &&
+      session.ws.readyState === WebSocket.OPEN
+  );
+  if (!phoneSession) {
+    res.status(409).json({
+      error: 'Le téléphone Android est hors ligne. Le SMS n’a pas été conservé ni mis en file.',
+    });
+    return;
+  }
+
+  const id = crypto.randomUUID();
+  phoneSession.ws.send(JSON.stringify({
+    type: 'phone:send',
+    payload: { id, recipient, text },
+    timestamp: new Date().toISOString(),
+  }));
+  res.status(202).json({ id, status: 'sending' });
 });
 
 app.patch('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {

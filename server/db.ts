@@ -60,6 +60,20 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS tv_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL CHECK(brand IN ('fire_tv', 'samsung')),
+    ip_address TEXT NOT NULL,
+    mac_address TEXT NOT NULL,
+    control_port INTEGER NOT NULL DEFAULT 8002,
+    samsung_token_encrypted TEXT NOT NULL DEFAULT '',
+    samsung_certificate_encrypted TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (brand, ip_address)
+  );
+
   CREATE TABLE IF NOT EXISTS camera_recording_config (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     storage_mount TEXT NOT NULL DEFAULT '',
@@ -241,6 +255,7 @@ db.exec(`
     prefs_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
 `);
 
 // Safe schema migration for existing sysnest.db files

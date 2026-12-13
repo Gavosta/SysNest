@@ -56,6 +56,15 @@ export interface HomeDevice {
   updatedAt: string;
 }
 
+export interface TelevisionDevice {
+  id: number;
+  name: string;
+  brand: 'fire_tv' | 'samsung';
+  ipAddress: string;
+  macAddress: string;
+  paired: boolean;
+}
+
 export interface CameraRecordingDisk {
   mount: string;
   totalBytes: number;
@@ -81,6 +90,23 @@ export interface CameraRecordingState {
   disks: CameraRecordingDisk[];
   storageMount: string;
   recordings: CameraRecording[];
+}
+
+export interface PhoneSmsMessage {
+  sourceId: string;
+  address: string;
+  body: string;
+  date: number;
+  direction: 'incoming' | 'outgoing';
+}
+
+export interface PhoneNotification {
+  sourceId: string;
+  packageName: string;
+  appName: string;
+  title: string;
+  body: string;
+  date: number;
 }
 
 export interface IntegrationsStatus {

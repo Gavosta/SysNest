@@ -1,34 +1,58 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createHomeWidget,
   defaultHomeWidgets,
   moveHomeWidget,
   normalizeHomeWidgetLayout,
 } from './homeDashboardLayout.ts';
 
-test('default widget sets include admin integrations only for administrators', () => {
-  assert.ok(defaultHomeWidgets(true).includes('playon'));
-  assert.ok(defaultHomeWidgets(true).includes('streambridge'));
-  assert.ok(!defaultHomeWidgets(false).includes('playon'));
-  assert.ok(!defaultHomeWidgets(false).includes('streambridge'));
+function hasWidget(widgets: ReturnType<typeof defaultHomeWidgets>, widgetId: string): boolean {
+  return widgets.some((widget) => widget.widgetId === widgetId);
+}
+
+test('default widget sets expose the full home catalog and restrict admin integrations', () => {
+  const adminWidgets = defaultHomeWidgets(true);
+  const memberWidgets = defaultHomeWidgets(false);
+  assert.ok(hasWidget(adminWidgets, 'televisions'));
+  assert.ok(hasWidget(memberWidgets, 'calendar'));
+  assert.ok(hasWidget(adminWidgets, 'playon'));
+  assert.ok(hasWidget(adminWidgets, 'streambridge'));
+  assert.ok(!hasWidget(memberWidgets, 'playon'));
+  assert.ok(!hasWidget(memberWidgets, 'streambridge'));
 });
 
-test('normalizes saved layouts and preserves an intentionally empty dashboard', () => {
+test('normalizes legacy layouts and preserves custom titles, sizes, duplicates, and empty layouts', () => {
   assert.deepEqual(
-    normalizeHomeWidgetLayout(['weather', 'weather', 'playon', 42, 'unknown'], false),
+    normalizeHomeWidgetLayout(['weather', 'weather', 'playon', 42, 'unknown'], false)
+      .map((widget) => widget.widgetId),
     ['weather']
   );
+  const custom = normalizeHomeWidgetLayout([
+    { instanceId: 'weather-main', widgetId: 'weather', title: 'Ma météo', size: 'wide' },
+    { instanceId: 'weather-room', widgetId: 'weather', title: 'Météo chambre', size: 'small' },
+    { instanceId: 'admin-widget', widgetId: 'playon', title: 'PlayOn', size: 'medium' },
+  ], false);
+  assert.deepEqual(custom.map(({ title, size }) => ({ title, size })), [
+    { title: 'Ma météo', size: 'wide' },
+    { title: 'Météo chambre', size: 'small' },
+  ]);
   assert.deepEqual(normalizeHomeWidgetLayout([], true), []);
   assert.ok(normalizeHomeWidgetLayout(null, false).length > 0);
 });
 
-test('moves a widget to the dropped widget position', () => {
+test('moves a widget instance to the dropped instance position', () => {
+  const widgets = [
+    createHomeWidget('weather', 'weather'),
+    createHomeWidget('server', 'server'),
+    createHomeWidget('tapo', 'tapo'),
+  ];
   assert.deepEqual(
-    moveHomeWidget(['weather', 'server', 'tapo'], 'tapo', 'weather'),
+    moveHomeWidget(widgets, 'tapo', 'weather').map((widget) => widget.instanceId),
     ['tapo', 'weather', 'server']
   );
   assert.deepEqual(
-    moveHomeWidget(['weather', 'server', 'tapo'], 'weather', 'tapo'),
+    moveHomeWidget(widgets, 'weather', 'tapo').map((widget) => widget.instanceId),
     ['server', 'weather', 'tapo']
   );
 });

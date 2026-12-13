@@ -13,6 +13,7 @@ import {
   LogOut,
   RefreshCw,
   Menu,
+  Smartphone,
   X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
@@ -24,6 +25,7 @@ import { StreamingView } from './components/StreamingView';
 import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
+import { PhoneView } from './components/PhoneView';
 import { apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
@@ -45,6 +47,8 @@ import type {
   MediaItem,
   NetworkScanSummary,
   PlaybackSyncState,
+  PhoneNotification,
+  PhoneSmsMessage,
   TailscaleConfig,
   TailscaleConnectionInfo,
   WifiTrafficSummary,
@@ -58,17 +62,25 @@ type TabId =
   | 'streaming'
   | 'containers'
   | 'tailscale'
-  | 'users';
+  | 'users'
+  | 'phone';
 
-const NAV_ITEMS: Array<{ id: TabId; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'home', label: 'Accueil', shortLabel: 'Accueil', icon: House },
-  { id: 'analytics', label: 'Analytique', shortLabel: 'Analyse', icon: LayoutDashboard },
-  { id: 'domotics', label: 'Domotique & Wi-Fi', shortLabel: 'Maison', icon: Cpu },
-  { id: 'cameras', label: 'Caméras IP', shortLabel: 'Caméras', icon: Camera },
-  { id: 'streaming', label: 'Serveur Streaming', shortLabel: 'Vidéo', icon: Film },
-  { id: 'containers', label: 'Container HTTPS', shortLabel: 'Container', icon: Box },
-  { id: 'tailscale', label: 'Tailscale & Releases', shortLabel: 'Tailscale', icon: Globe },
-  { id: 'users', label: 'Utilisateurs', shortLabel: 'Comptes', icon: Users },
+const NAV_ITEMS: Array<{
+  id: TabId;
+  label: string;
+  shortLabel: string;
+  section: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'home', label: 'Tableau de bord', shortLabel: 'Accueil', section: 'Espace maison', icon: House },
+  { id: 'domotics', label: 'Maison & Wi-Fi', shortLabel: 'Maison', section: 'Espace maison', icon: Cpu },
+  { id: 'cameras', label: 'Caméras', shortLabel: 'Caméras', section: 'Espace maison', icon: Camera },
+  { id: 'phone', label: 'Téléphone', shortLabel: 'Téléphone', section: 'Espace maison', icon: Smartphone },
+  { id: 'analytics', label: 'État du système', shortLabel: 'Système', section: 'Serveur', icon: LayoutDashboard },
+  { id: 'containers', label: 'Services HTTPS', shortLabel: 'Services', section: 'Serveur', icon: Box },
+  { id: 'tailscale', label: 'Tailscale & intégrations', shortLabel: 'Tailscale', section: 'Serveur', icon: Globe },
+  { id: 'streaming', label: 'Serveur streaming', shortLabel: 'Streaming', section: 'Applications', icon: Film },
+  { id: 'users', label: 'Comptes utilisateurs', shortLabel: 'Comptes', section: 'Applications', icon: Users },
 ];
 
 export default function App() {
@@ -77,7 +89,13 @@ export default function App() {
   const [skipAutoResume, setSkipAutoResume] = useState(false);
   const [platform, setPlatform] = useState<ClientPlatform>(() => detectBrowserPlatform());
   const [activeTab, setActiveTab] = useState<TabId>('home');
-  const [darkMode, setDarkMode] = useState(false);
+  const [darkMode, setDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem('sysnest.theme') !== 'light';
+    } catch {
+      return true;
+    }
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Domain State synced with SQLite + WebSocket
@@ -93,11 +111,20 @@ export default function App() {
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [recordingToast, setRecordingToast] = useState('');
+  const [phoneMessages, setPhoneMessages] = useState<PhoneSmsMessage[]>([]);
+  const [phoneNotifications, setPhoneNotifications] = useState<PhoneNotification[]>([]);
+  const [phoneRelayConnected, setPhoneRelayConnected] = useState(false);
+  const [phoneSendResult, setPhoneSendResult] = useState<{ id: string; ok: boolean; error: string } | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) root.classList.add('dark');
     else root.classList.remove('dark');
+    try {
+      localStorage.setItem('sysnest.theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // Theme selection remains usable when browser storage is disabled.
+    }
   }, [darkMode]);
 
   const loadOverview = useCallback(async (authToken: string) => {
@@ -223,6 +250,34 @@ export default function App() {
           }, 12_000);
           break;
         }
+        case 'phone:relay-status': {
+          setPhoneRelayConnected((evt.payload as { connected: boolean }).connected);
+          break;
+        }
+        case 'phone:sms': {
+          const message = evt.payload as PhoneSmsMessage;
+          setPhoneMessages((previous) => [
+            message,
+            ...previous.filter((item) => item.sourceId !== message.sourceId),
+          ].sort((a, b) => b.date - a.date).slice(0, 500));
+          break;
+        }
+        case 'phone:notification': {
+          const notification = evt.payload as PhoneNotification;
+          setPhoneNotifications((previous) => [
+            notification,
+            ...previous.filter((item) => item.sourceId !== notification.sourceId),
+          ].sort((a, b) => b.date - a.date).slice(0, 200));
+          break;
+        }
+        case 'phone:notification-removed': {
+          const { sourceId } = evt.payload as { sourceId: string };
+          setPhoneNotifications((previous) => previous.filter((item) => item.sourceId !== sourceId));
+          break;
+        }
+        case 'phone:send-result':
+          setPhoneSendResult(evt.payload as { id: string; ok: boolean; error: string });
+          break;
         case 'routine:executed': {
           const rt = evt.payload as AlexaRoutine;
           setRoutines((prev) => prev.map((r) => (r.id === rt.id ? rt : r)));
@@ -299,7 +354,22 @@ export default function App() {
     [token, loadOverview]
   );
 
-  const { wsStatus } = useRealtimeHub(token, platform, handleRealtimeEvent);
+  const { wsStatus, sendRealtimeMessage } = useRealtimeHub(token, platform, handleRealtimeEvent);
+
+  useEffect(() => {
+    if (!token) {
+      setPhoneMessages([]);
+      setPhoneNotifications([]);
+      setPhoneRelayConnected(false);
+      setPhoneSendResult(null);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (activeTab === 'phone' && wsStatus === 'connected') {
+      sendRealtimeMessage({ type: 'phone:request-snapshot' });
+    }
+  }, [activeTab, sendRealtimeMessage, wsStatus]);
 
   const handleUpdateDevice = async (id: number, patch: Partial<HomeDevice>) => {
     if (!token) return;
@@ -493,7 +563,8 @@ export default function App() {
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab)!;
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+    <div className="relative flex min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#080d18] dark:text-slate-100">
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 -z-0 hidden bg-[radial-gradient(ellipse_at_15%_0%,rgba(56,189,248,0.08),transparent_35%),radial-gradient(ellipse_at_85%_12%,rgba(139,92,246,0.10),transparent_32%)] dark:block" />
       {recordingToast && (
         <div
           role="status"
@@ -504,46 +575,59 @@ export default function App() {
         </div>
       )}
       {/* Desktop Sidebar (256px) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
-        <div className="px-6 py-5 border-b border-slate-200 dark:border-slate-800">
-          <span className="text-lg font-bold tracking-tight font-display text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            SysNest
+      <aside className="hidden lg:fixed lg:inset-y-0 lg:z-30 lg:flex lg:w-64 lg:flex-col border-r border-slate-200 bg-white/90 shadow-xl backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90 dark:shadow-[12px_0_40px_-32px_rgba(0,0,0,0.9)]">
+        <div className="flex items-center gap-3 border-b border-slate-200 px-5 py-5 dark:border-white/[0.07]">
+          <span className="grid h-10 w-10 place-items-center rounded-xl bg-gradient-to-br from-cyan-400 via-sky-500 to-violet-500 text-white shadow-lg shadow-sky-900/30">
+            <LayoutDashboard className="h-5 w-5" />
           </span>
+          <div>
+            <span className="block text-lg font-bold tracking-tight font-display text-slate-900 dark:text-white">SysNest</span>
+            <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-500 dark:text-slate-500">Maison connectée</span>
+          </div>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Navigation principale">
-          {NAV_ITEMS.map((item) => {
+        <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="Navigation principale">
+          {NAV_ITEMS.map((item, index) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
+              <React.Fragment key={item.id}>
+                {(index === 0 || NAV_ITEMS[index - 1].section !== item.section) && (
+                  <p className={`px-3 pb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-400 dark:text-slate-600 ${index === 0 ? '' : 'pt-4'}`}>
+                    {item.section}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`group relative flex w-full cursor-pointer items-center gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                    active
+                      ? 'bg-gradient-to-r from-sky-500/15 to-violet-500/10 text-sky-800 ring-1 ring-sky-400/15 dark:text-white dark:ring-white/5'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.04] dark:hover:text-slate-100'
+                  }`}
+                >
+                  {active && <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-gradient-to-b from-cyan-300 to-violet-400" />}
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-sky-500 dark:text-cyan-300' : 'text-slate-400 group-hover:text-sky-500 dark:text-slate-500'}`} />
+                  <span>{item.label}</span>
+                </button>
+              </React.Fragment>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+        <div className="space-y-3 border-t border-slate-200 p-4 text-xs dark:border-white/[0.07]">
           <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
             <span>Synchro temps réel</span>
             <span
               className={
                 wsStatus === 'connected'
-                  ? 'font-medium text-emerald-700 dark:text-emerald-400'
-                  : 'font-medium text-amber-700 dark:text-amber-400'
+                  ? 'font-medium text-emerald-600 dark:text-emerald-300'
+                  : 'font-medium text-amber-600 dark:text-amber-300'
               }
             >
-              {wsStatus === 'connected' ? 'Connecté' : 'Reconnexion'}
+              <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+              {wsStatus === 'connected' ? 'En direct' : 'Reconnexion'}
             </span>
           </div>
 
@@ -556,7 +640,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              className="flex-1 inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07]"
             >
               {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               <span>{darkMode ? 'Clair' : 'Sombre'}</span>
@@ -568,7 +652,7 @@ export default function App() {
                 setToken(null);
                 setUser(null);
               }}
-              className="inline-flex items-center justify-center gap-1.5 py-2 px-3 bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-700 dark:hover:text-red-300 rounded-lg text-slate-700 dark:text-slate-200 font-medium cursor-pointer"
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-red-950/40 dark:hover:text-red-300"
               aria-label="Se déconnecter"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -578,31 +662,30 @@ export default function App() {
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-16 lg:pb-0">
+      <div className="relative z-10 flex min-h-screen min-w-0 flex-1 flex-col pb-16 lg:pl-64 lg:pb-0">
         {/* Top Bar Contract (3 zones) */}
-        <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-8 py-4 flex items-center justify-between gap-8">
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/85 px-4 py-3.5 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/75 sm:px-8">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 -ml-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              className="lg:hidden -ml-1.5 cursor-pointer rounded-xl p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/5"
               aria-label="Ouvrir le menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="text-sm font-medium text-slate-500 dark:text-slate-400 truncate">
-              <span>SysNest</span>
-              <span className="mx-2" aria-hidden="true">/</span>
-              <span className="text-slate-900 dark:text-slate-100 font-semibold">
+            <div className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span className="hidden sm:inline">SysNest</span>
+              <span className="mx-2 hidden sm:inline" aria-hidden="true">/</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {activeNav.label}
               </span>
             </div>
           </div>
 
-          <div className="hidden md:flex items-center gap-6 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap shrink-0">
-            <span className="font-mono tabular-nums">
-              {connectedClients.length} terminal(aux) synchronisé(s)
-            </span>
+          <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50/80 px-3 py-2 text-[10px] text-slate-500 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-400 md:flex">
+            <span className={`h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-amber-400'}`} />
+            {connectedClients.length} appareil(s) synchronisé(s)
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -610,7 +693,7 @@ export default function App() {
               type="button"
               disabled={refreshing}
               onClick={() => loadAll(token)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-violet-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-violet-900/20 transition hover:brightness-110 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               <span>Actualiser</span>
@@ -619,7 +702,7 @@ export default function App() {
         </header>
 
         {/* Active Module Viewport */}
-        <main className="flex-1 px-4 sm:px-8 py-6 sm:py-8 max-w-[1440px] w-full mx-auto">
+        <main className="mx-auto w-full max-w-[1800px] flex-1 px-3 py-4 sm:px-6 sm:py-6 xl:px-8">
           {activeTab === 'home' && (
             <HomeDashboardView
               key={user.id}
@@ -632,6 +715,9 @@ export default function App() {
               logs={logs}
               containers={containers}
               connectedClientCount={connectedClients.length}
+              phoneRelayConnected={phoneRelayConnected}
+              onPhoneRelayStatus={setPhoneRelayConnected}
+              onUpdateDevice={handleUpdateDevice}
               onNavigate={setActiveTab}
             />
           )}
@@ -717,16 +803,26 @@ export default function App() {
               onCurrentUserUpdated={(updatedUser) => setUser(updatedUser)}
             />
           )}
+          {activeTab === 'phone' && (
+            <PhoneView
+              token={token}
+              messages={phoneMessages}
+              notifications={phoneNotifications}
+              relayConnected={phoneRelayConnected}
+              sendResult={phoneSendResult}
+              onRelayStatus={setPhoneRelayConnected}
+            />
+          )}
         </main>
       </div>
 
       {/* Mobile Bottom Navigation Bar (56px <= 15% mobile height) */}
       <nav
         aria-label="Navigation mobile"
-        className="lg:hidden fixed bottom-0 inset-x-0 h-14 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 z-40"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid h-16 grid-cols-5 border-t border-slate-200 bg-white/90 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90"
       >
         {(
-          ['home', 'domotics', 'cameras', 'containers', 'cloud'] as TabId[]
+          ['home', 'phone', 'domotics', 'cameras', 'containers'] as TabId[]
         ).map((tabId) => {
           const item = NAV_ITEMS.find((n) => n.id === tabId)!;
           const Icon = item.icon;
@@ -736,9 +832,9 @@ export default function App() {
               key={tabId}
               type="button"
               onClick={() => setActiveTab(tabId)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition ${
                 active
-                  ? 'text-sky-700 dark:text-sky-400'
+                  ? 'text-sky-700 dark:text-cyan-300'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             >
@@ -751,11 +847,11 @@ export default function App() {
 
       {/* Mobile Full Navigation Drawer */}
       {mobileMenuOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 bg-slate-950/60 flex">
-          <div className="w-72 max-w-[82vw] bg-white dark:bg-slate-900 h-full p-5 flex flex-col justify-between">
+        <div className="lg:hidden fixed inset-0 z-50 flex bg-slate-950/70 backdrop-blur-sm">
+          <div className="flex h-full w-72 max-w-[82vw] flex-col justify-between border-r border-white/10 bg-white p-5 shadow-2xl dark:bg-[#0b1220]">
             <div>
-              <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
-                <span className="text-lg font-bold font-display">SysNest</span>
+              <div className="flex items-center justify-between border-b border-slate-200 pb-4 dark:border-white/[0.07]">
+                <span className="flex items-center gap-2 text-lg font-bold font-display"><LayoutDashboard className="h-5 w-5 text-cyan-400" />SysNest</span>
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
@@ -765,7 +861,7 @@ export default function App() {
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <div className="py-4 space-y-1">
+              <div className="space-y-1 py-4">
                 {NAV_ITEMS.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
@@ -777,10 +873,10 @@ export default function App() {
                         setActiveTab(item.id);
                         setMobileMenuOpen(false);
                       }}
-                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                      className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-medium ${
                         active
-                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300'
-                          : 'text-slate-700 dark:text-slate-300'
+                          ? 'bg-gradient-to-r from-sky-500/15 to-violet-500/10 text-sky-800 dark:text-white'
+                          : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.04]'
                       }`}
                     >
                       <Icon className="w-4 h-4" />
@@ -791,7 +887,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+            <div className="space-y-2 border-t border-slate-200 pt-4 text-xs dark:border-white/[0.07]">
               <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
                 <span>{user.username} ({platform})</span>
                 <span>{wsStatus === 'connected' ? 'Connecté' : 'Hors ligne'}</span>

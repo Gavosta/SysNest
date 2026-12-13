@@ -1,32 +1,54 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
 import {
   Activity,
   ArrowDown,
   ArrowUp,
+  BarChart3,
+  Bell,
+  CalendarDays,
   Camera,
   CheckCircle2,
   Cloud,
   CloudLightning,
   CloudRain,
   CloudSnow,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  CopyPlus,
+  Cpu,
+  Film,
   GripVertical,
   HardDrive,
+  Home,
+  LayoutDashboard,
   type LucideIcon,
   MapPin,
   Plus,
+  Search,
   RefreshCw,
+  Settings2,
   Server,
+  Smartphone,
   Sun,
   Trash2,
+  Tv,
   Wifi,
+  X,
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatUptime } from '../lib/api';
+import { TelevisionsWidget } from './TelevisionsWidget';
 import {
+  createHomeWidget,
+  createHomeWidgetInstanceId,
   defaultHomeWidgets,
   HOME_WIDGETS,
   moveHomeWidget,
   normalizeHomeWidgetLayout,
+  type HomeWidgetAccent,
+  type HomeWidgetInstance,
   type HomeWidgetId,
+  type HomeWidgetSize,
 } from '../lib/homeDashboardLayout';
 import type {
   ActivityLog,
@@ -41,7 +63,7 @@ import type {
   WifiTrafficSummary,
 } from '../types';
 
-type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users';
+type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users' | 'phone';
 
 interface HomeDashboardViewProps {
   token: string;
@@ -53,6 +75,9 @@ interface HomeDashboardViewProps {
   logs: ActivityLog[];
   containers: ContainerMonitor[];
   connectedClientCount: number;
+  phoneRelayConnected: boolean;
+  onPhoneRelayStatus: (connected: boolean) => void;
+  onUpdateDevice: (id: number, patch: Partial<HomeDevice>) => Promise<void>;
   onNavigate: (tab: DestinationTab) => void;
 }
 
@@ -119,88 +144,256 @@ function getWeatherDescription(code: number): { label: string; Icon: LucideIcon 
   return { label: 'Conditions variables', Icon: Cloud };
 }
 
-function readHomeWidgetLayout(userId: number, isAdmin: boolean): HomeWidgetId[] {
+function readHomeWidgetLayout(userId: number, isAdmin: boolean): HomeWidgetInstance[] {
   try {
-    const saved = window.localStorage.getItem(`sysnest.home.widgets.v1.${userId}`);
-    return saved === null
+    const saved = window.localStorage.getItem(`sysnest.home.widgets.v2.${userId}`);
+    if (saved !== null) return normalizeHomeWidgetLayout(JSON.parse(saved) as unknown, isAdmin);
+    const legacy = window.localStorage.getItem(`sysnest.home.widgets.v1.${userId}`);
+    return legacy === null
       ? defaultHomeWidgets(isAdmin)
-      : normalizeHomeWidgetLayout(JSON.parse(saved) as unknown, isAdmin);
+      : normalizeHomeWidgetLayout(JSON.parse(legacy) as unknown, isAdmin);
   } catch {
     return defaultHomeWidgets(isAdmin);
   }
 }
 
 function WidgetCard({
-  id,
+  widget,
   title,
   index,
   count,
+  editing,
   onMove,
+  onUpdate,
+  onDuplicate,
   onRemove,
   onDragStart,
   onDragEnd,
   onDrop,
   children,
 }: {
-  id: HomeWidgetId;
+  widget: HomeWidgetInstance;
   title: string;
   index: number;
   count: number;
-  onMove: (id: HomeWidgetId, offset: -1 | 1) => void;
-  onRemove: (id: HomeWidgetId) => void;
-  onDragStart: (id: HomeWidgetId) => void;
+  editing: boolean;
+  onMove: (id: string, offset: -1 | 1) => void;
+  onUpdate: (widget: HomeWidgetInstance) => void;
+  onDuplicate: (id: string) => void;
+  onRemove: (id: string) => void;
+  onDragStart: (id: string) => void;
   onDragEnd: () => void;
-  onDrop: (id: HomeWidgetId) => void;
+  onDrop: (id: string) => void;
   children: React.ReactNode;
 }) {
+  const [customizing, setCustomizing] = useState(false);
+  const widgetDefinition = HOME_WIDGETS.find((entry) => entry.id === widget.widgetId);
+  const accentClasses: Record<HomeWidgetAccent, string> = {
+    blue: 'border-sky-400/25',
+    violet: 'border-violet-400/25',
+    cyan: 'border-cyan-400/25',
+    emerald: 'border-emerald-400/25',
+  };
+  const widthClass = widget.size === 'wide'
+    ? 'md:col-span-2 xl:col-span-4'
+    : widget.size === 'medium'
+      ? 'md:col-span-2 xl:col-span-2'
+      : 'md:col-span-1 xl:col-span-1';
   return (
     <article
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={(event) => {
-        event.preventDefault();
-        onDrop(id);
+      onDragOver={(event) => {
+        if (editing) event.preventDefault();
       }}
-      className={`min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${
-        id === 'weather' || id === 'cameras' ? 'md:col-span-2' : ''
-      }`}
+      onDrop={(event) => {
+        if (!editing) return;
+        event.preventDefault();
+        onDrop(widget.instanceId);
+      }}
+      className={`group min-w-0 overflow-hidden rounded-2xl border bg-white/80 p-4 shadow-sm backdrop-blur-xl transition duration-200 hover:-translate-y-0.5 hover:shadow-lg dark:bg-gradient-to-br dark:from-slate-800/85 dark:to-slate-900/80 dark:shadow-[0_16px_40px_-24px_rgba(0,0,0,0.8)] ${accentClasses[widget.accent]} ${widthClass}`}
     >
       <header className="mb-3 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <button
-            type="button"
-            draggable
-            onDragStart={(event) => {
-              event.dataTransfer.effectAllowed = 'move';
-              event.dataTransfer.setData('text/plain', id);
-              onDragStart(id);
-            }}
-            onDragEnd={onDragEnd}
-            aria-label={`Déplacer le widget ${title}`}
-            title="Glissez pour déplacer"
-            className="cursor-grab touch-none rounded p-1 text-slate-400 hover:bg-slate-100 active:cursor-grabbing dark:hover:bg-slate-800"
-          >
-            <GripVertical className="h-4 w-4" />
-          </button>
-          <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h2>
+          {editing && (
+            <button
+              type="button"
+              draggable
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', widget.instanceId);
+                onDragStart(widget.instanceId);
+              }}
+              onDragEnd={onDragEnd}
+              aria-label={`Déplacer le widget ${title}`}
+              title="Glissez pour déplacer"
+              className="cursor-grab touch-none rounded p-1 text-slate-400 hover:bg-slate-100 active:cursor-grabbing dark:hover:bg-slate-800"
+            >
+              <GripVertical className="h-4 w-4" />
+            </button>
+          )}
+          {widgetDefinition && <WidgetIcon id={widget.widgetId} />}
+          <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">{title || widgetDefinition?.label}</h2>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" onClick={() => onMove(id, -1)} disabled={index === 0} aria-label={`Déplacer ${title} vers le haut`} className="rounded p-1.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">
-            <ArrowUp className="h-3.5 w-3.5" />
-          </button>
-          <button type="button" onClick={() => onMove(id, 1)} disabled={index === count - 1} aria-label={`Déplacer ${title} vers le bas`} className="rounded p-1.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">
-            <ArrowDown className="h-3.5 w-3.5" />
-          </button>
-          <button type="button" onClick={() => onRemove(id)} aria-label={`Supprimer le widget ${title}`} className="rounded p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/40 dark:hover:text-red-300">
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        {editing && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button type="button" onClick={() => setCustomizing((value) => !value)} aria-expanded={customizing} aria-label={`Personnaliser ${title}`} className={`rounded p-1.5 ${customizing ? 'text-sky-500' : 'text-slate-500'} hover:bg-slate-100 dark:hover:bg-slate-800`}>
+              {customizing ? <X className="h-3.5 w-3.5" /> : <Settings2 className="h-3.5 w-3.5" />}
+            </button>
+            <button type="button" onClick={() => onMove(widget.instanceId, -1)} disabled={index === 0} aria-label={`Déplacer ${title} vers le haut`} className="rounded p-1.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" onClick={() => onMove(widget.instanceId, 1)} disabled={index === count - 1} aria-label={`Déplacer ${title} vers le bas`} className="rounded p-1.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:hover:bg-slate-800">
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" onClick={() => onDuplicate(widget.instanceId)} aria-label={`Dupliquer ${title}`} title="Dupliquer" className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-sky-600 dark:hover:bg-slate-800 dark:hover:text-cyan-300">
+              <CopyPlus className="h-3.5 w-3.5" />
+            </button>
+            <button type="button" onClick={() => onRemove(widget.instanceId)} aria-label={`Supprimer ${title}`} className="rounded p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/40 dark:hover:text-red-300">
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </header>
+      {editing && customizing && (
+        <div className="mb-3 grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-slate-950/60 sm:grid-cols-3">
+          <label className="text-[10px] font-medium text-slate-500">
+            Titre
+            <input value={widget.title} maxLength={80} onChange={(event) => onUpdate({ ...widget, title: event.target.value })} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100" />
+          </label>
+          <label className="text-[10px] font-medium text-slate-500">
+            Taille
+            <select value={widget.size} onChange={(event) => onUpdate({ ...widget, size: event.target.value as HomeWidgetSize })} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+              <option value="small">Petit</option>
+              <option value="medium">Moyen</option>
+              <option value="wide">Large</option>
+            </select>
+          </label>
+          <label className="text-[10px] font-medium text-slate-500">
+            Couleur
+            <select value={widget.accent} onChange={(event) => onUpdate({ ...widget, accent: event.target.value as HomeWidgetAccent })} className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+              <option value="blue">Bleu</option>
+              <option value="violet">Violet</option>
+              <option value="cyan">Cyan</option>
+              <option value="emerald">Vert</option>
+            </select>
+          </label>
+        </div>
+      )}
       {children}
     </article>
   );
 }
 
+const WIDGET_ICONS: Record<HomeWidgetId, LucideIcon> = {
+  weather: Cloud,
+  server: Server,
+  system: Cpu,
+  traffic: BarChart3,
+  network: Wifi,
+  devices: Home,
+  tapo: CheckCircle2,
+  cameras: Camera,
+  alexa: Smartphone,
+  televisions: Tv,
+  phone: Smartphone,
+  playon: Film,
+  streambridge: Activity,
+  containers: HardDrive,
+  alerts: Bell,
+  calendar: CalendarDays,
+  shortcuts: LayoutDashboard,
+  activity: Clock3,
+};
+
+function WidgetIcon({ id }: { id: HomeWidgetId }) {
+  const Icon = WIDGET_ICONS[id];
+  return <Icon className="h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />;
+}
+
+function CalendarWidget() {
+  const [month, setMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  const year = month.getFullYear();
+  const monthIndex = month.getMonth();
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const leadingDays = (new Date(year, monthIndex, 1).getDay() + 6) % 7;
+  const today = new Date();
+  const monthLabel = month.toLocaleDateString('fr-CA', { month: 'long', year: 'numeric' });
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <p className="text-sm font-semibold capitalize text-slate-800 dark:text-slate-100">{monthLabel}</p>
+        <div className="flex gap-1">
+          <button type="button" onClick={() => setMonth(new Date(year, monthIndex - 1, 1))} aria-label="Mois précédent" className="rounded-md p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"><ChevronLeft className="h-4 w-4" /></button>
+          <button type="button" onClick={() => setMonth(new Date(year, monthIndex + 1, 1))} aria-label="Mois suivant" className="rounded-md p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"><ChevronRight className="h-4 w-4" /></button>
+        </div>
+      </div>
+      <div className="grid grid-cols-7 gap-1 text-center">
+        {['L', 'M', 'M', 'J', 'V', 'S', 'D'].map((day, index) => <span key={`${day}-${index}`} className="py-1 text-[10px] font-medium text-slate-500">{day}</span>)}
+        {Array.from({ length: leadingDays }, (_, index) => <span key={`empty-${index}`} />)}
+        {Array.from({ length: daysInMonth }, (_, index) => {
+          const day = index + 1;
+          const isToday = today.getFullYear() === year && today.getMonth() === monthIndex && today.getDate() === day;
+          return <span key={day} className={`grid aspect-square place-items-center rounded-lg text-xs ${isToday ? 'bg-violet-600 font-semibold text-white shadow-lg shadow-violet-900/30' : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}>{day}</span>;
+        })}
+      </div>
+      <p className="text-[10px] text-slate-500">Calendrier local · aujourd’hui {today.toLocaleDateString('fr-CA', { day: 'numeric', month: 'short' })}</p>
+    </div>
+  );
+}
+
+function TrafficWidget({ analytics }: { analytics: DashboardAnalytics | null }) {
+  const gradientId = useId().replace(/:/g, '');
+  const series = analytics?.trafficSeries ?? [];
+  const maxTraffic = Math.max(1, ...series.map((point) => point.downloadMbps + point.uploadMbps));
+  const points = series.map((point, index) => ({
+    ...point,
+    x: series.length > 1 ? 12 + (index / (series.length - 1)) * 276 : 150,
+    y: 100 - ((point.downloadMbps + point.uploadMbps) / maxTraffic) * 78,
+  }));
+  const line = points.map((point) => `${point.x},${point.y}`).join(' ');
+  const area = points.length ? `12,110 ${line} 288,110` : '';
+  const latest = series[series.length - 1];
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-end justify-between gap-3">
+        <div>
+          <p className="text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+            {latest ? `${latest.downloadMbps + latest.uploadMbps} Mbps` : '—'}
+          </p>
+          <p className="text-[10px] text-slate-500">Trafic descendant + montant · échantillons récents</p>
+        </div>
+        <div className="flex gap-3 text-[10px] text-slate-500">
+          <span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-cyan-400" />↓ {latest?.downloadMbps ?? 0}</span>
+          <span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-violet-400" />↑ {latest?.uploadMbps ?? 0}</span>
+        </div>
+      </div>
+      <svg viewBox="0 0 300 120" role="img" aria-label="Graphique du trafic réseau" className="h-28 w-full overflow-visible">
+        <defs>
+          <linearGradient id={`${gradientId}-area`} x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0%" stopColor="#22d3ee" stopOpacity=".22" />
+            <stop offset="100%" stopColor="#a78bfa" stopOpacity=".28" />
+          </linearGradient>
+          <linearGradient id={`${gradientId}-line`} x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0%" stopColor="#22d3ee" />
+            <stop offset="100%" stopColor="#a78bfa" />
+          </linearGradient>
+        </defs>
+        {[25, 50, 75, 100].map((y) => <line key={y} x1="10" x2="290" y1={y} y2={y} stroke="currentColor" strokeOpacity=".12" strokeDasharray="3 5" />)}
+        {points.length > 1 && <polygon points={area} fill={`url(#${gradientId}-area)`} />}
+        {points.length > 1 && <polyline points={line} fill="none" stroke={`url(#${gradientId}-line)`} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />}
+        {points.map((point) => <circle key={point.hour} cx={point.x} cy={point.y} r="3.5" fill="#a78bfa" stroke="#0f172a" strokeWidth="2" />)}
+      </svg>
+      {series.length === 0 && <p className="text-xs text-slate-500">Aucune mesure de trafic disponible.</p>}
+      <div className="flex justify-between text-[9px] text-slate-500">
+        <span>{series[0]?.hour ?? ''}</span><span>{series[Math.floor(series.length / 2)]?.hour ?? ''}</span><span>{latest?.hour ?? ''}</span>
+      </div>
+    </div>
+  );
+}
+
 function WeatherWidget() {
+  const cityInputId = `weather-city-${useId().replace(/:/g, '')}`;
   const [location, setLocation] = useState<WeatherLocation | null>(readWeatherLocation);
   const [cityQuery, setCityQuery] = useState('');
   const [forecast, setForecast] = useState<ForecastDay[]>([]);
@@ -320,9 +513,9 @@ function WeatherWidget() {
   return (
     <div className="space-y-3">
       <form onSubmit={(event) => void searchCity(event)} className="flex gap-2">
-        <label className="sr-only" htmlFor="weather-city">Ville pour la météo</label>
+        <label className="sr-only" htmlFor={cityInputId}>Ville pour la météo</label>
         <input
-          id="weather-city"
+          id={cityInputId}
           value={cityQuery}
           onChange={(event) => setCityQuery(event.target.value)}
           placeholder={location ? `${location.name}, ${location.country}` : 'Entrez une ville'}
@@ -391,12 +584,20 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   logs,
   containers,
   connectedClientCount,
+  phoneRelayConnected,
+  onPhoneRelayStatus,
+  onUpdateDevice,
   onNavigate,
 }) => {
-  const storageKey = `sysnest.home.widgets.v1.${userId}`;
-  const [widgets, setWidgets] = useState<HomeWidgetId[]>(() => readHomeWidgetLayout(userId, isAdmin));
+  const storageKey = `sysnest.home.widgets.v2.${userId}`;
+  const [widgets, setWidgets] = useState<HomeWidgetInstance[]>(() => readHomeWidgetLayout(userId, isAdmin));
   const [widgetToAdd, setWidgetToAdd] = useState('');
-  const [draggingWidget, setDraggingWidget] = useState<HomeWidgetId | null>(null);
+  const [draggingWidget, setDraggingWidget] = useState<string | null>(null);
+  const [customizing, setCustomizing] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedRoom, setSelectedRoom] = useState('Tout');
+  const [deviceControlError, setDeviceControlError] = useState('');
+  const [controllingDeviceId, setControllingDeviceId] = useState<number | null>(null);
   const [storageError, setStorageError] = useState('');
   const [playOn, setPlayOn] = useState<PlayOnMonitoring | null>(null);
   const [playOnError, setPlayOnError] = useState('');
@@ -410,6 +611,8 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
   const [cameraTick, setCameraTick] = useState(Date.now());
+  const [phoneStatusError, setPhoneStatusError] = useState('');
+  const enabledWidgetIds = new Set(widgets.map((widget) => widget.widgetId));
 
   useEffect(() => {
     setWidgets((current) => normalizeHomeWidgetLayout(current, isAdmin));
@@ -436,11 +639,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   }, [token]);
 
   useEffect(() => {
-    if (!isAdmin || !widgets.includes('playon')) return;
+    if (!isAdmin || !enabledWidgetIds.has('playon')) return;
     void loadPlayOn();
     const timer = window.setInterval(() => void loadPlayOn(), 30_000);
     return () => window.clearInterval(timer);
-  }, [isAdmin, widgets, loadPlayOn]);
+  }, [isAdmin, enabledWidgetIds.has('playon'), loadPlayOn]);
 
   const loadStreamBridge = useCallback(async () => {
     try {
@@ -457,11 +660,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   }, [token]);
 
   useEffect(() => {
-    if (!isAdmin || !widgets.includes('streambridge')) return;
+    if (!isAdmin || !enabledWidgetIds.has('streambridge')) return;
     void loadStreamBridge();
     const timer = window.setInterval(() => void loadStreamBridge(), 30_000);
     return () => window.clearInterval(timer);
-  }, [isAdmin, widgets, loadStreamBridge]);
+  }, [isAdmin, enabledWidgetIds.has('streambridge'), loadStreamBridge]);
 
   const loadAlexaDevices = useCallback(async () => {
     if (!integrations?.hasAlexaAccount) {
@@ -478,11 +681,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   }, [integrations?.hasAlexaAccount, token]);
 
   useEffect(() => {
-    if (!widgets.includes('alexa')) return;
+    if (!enabledWidgetIds.has('alexa')) return;
     void loadAlexaDevices();
     const timer = window.setInterval(() => void loadAlexaDevices(), 30_000);
     return () => window.clearInterval(timer);
-  }, [widgets, loadAlexaDevices]);
+  }, [enabledWidgetIds.has('alexa'), loadAlexaDevices]);
 
   const loadWifiTraffic = useCallback(async () => {
     if (!integrations?.hasGigaHubPassword) {
@@ -499,83 +702,218 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   }, [integrations?.hasGigaHubPassword, token]);
 
   useEffect(() => {
-    if (!widgets.includes('network')) return;
+    if (!enabledWidgetIds.has('network')) return;
     void loadWifiTraffic();
     const timer = window.setInterval(() => void loadWifiTraffic(), 30_000);
     return () => window.clearInterval(timer);
-  }, [widgets, loadWifiTraffic]);
+  }, [enabledWidgetIds.has('network'), loadWifiTraffic]);
 
   useEffect(() => {
-    if (!widgets.includes('cameras')) return;
+    if (!enabledWidgetIds.has('phone')) return;
+    let active = true;
+    void apiFetch<{ connected: boolean }>('/api/mobile/phone/status', token)
+      .then((status) => {
+        if (active) {
+          onPhoneRelayStatus(status.connected);
+          setPhoneStatusError('');
+        }
+      })
+      .catch((cause: unknown) => {
+        if (active) setPhoneStatusError(cause instanceof Error ? cause.message : 'État du téléphone indisponible.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [enabledWidgetIds.has('phone'), onPhoneRelayStatus, token]);
+
+  useEffect(() => {
+    if (!enabledWidgetIds.has('cameras')) return;
     const timer = window.setInterval(() => setCameraTick(Date.now()), 20_000);
     return () => window.clearInterval(timer);
-  }, [widgets]);
+  }, [enabledWidgetIds.has('cameras')]);
 
-  function removeWidget(id: HomeWidgetId) {
-    setWidgets((current) => current.filter((widget) => widget !== id));
+  function removeWidget(instanceId: string) {
+    setWidgets((current) => current.filter((widget) => widget.instanceId !== instanceId));
   }
 
-  function moveWidget(id: HomeWidgetId, offset: -1 | 1) {
+  function moveWidget(instanceId: string, offset: -1 | 1) {
     setWidgets((current) => {
-      const index = current.indexOf(id);
+      const index = current.findIndex((widget) => widget.instanceId === instanceId);
       const target = current[index + offset];
-      return target ? moveHomeWidget(current, id, target) : current;
+      return target ? moveHomeWidget(current, instanceId, target.instanceId) : current;
     });
   }
 
   function addWidget() {
     const selected = HOME_WIDGETS.find((widget) => widget.id === widgetToAdd);
-    if (!selected || (selected.adminOnly && !isAdmin) || widgets.includes(selected.id)) return;
-    setWidgets((current) => [...current, selected.id]);
+    if (!selected || (selected.adminOnly && !isAdmin)) return;
+    setWidgets((current) => [...current, createHomeWidget(selected.id)]);
     setWidgetToAdd('');
   }
 
-  const availableWidgets = HOME_WIDGETS.filter(
-    (widget) => (isAdmin || !widget.adminOnly) && !widgets.includes(widget.id)
-  );
-  const cameras = devices.filter((device) => device.brand === 'camera');
-  const smartDevices = devices.filter((device) => device.brand === 'tapo' || device.brand === 'tplink');
+  function updateWidget(updated: HomeWidgetInstance) {
+    setWidgets((current) => current.map((widget) => widget.instanceId === updated.instanceId ? updated : widget));
+  }
+
+  function duplicateWidget(instanceId: string) {
+    setWidgets((current) => {
+      const source = current.find((widget) => widget.instanceId === instanceId);
+      if (!source) return current;
+      const sourceIndex = current.indexOf(source);
+      const copy = {
+        ...source,
+        instanceId: createHomeWidgetInstanceId(),
+        title: `${source.title || HOME_WIDGETS.find((entry) => entry.id === source.widgetId)?.label || 'Widget'} (copie)`,
+      };
+      return [...current.slice(0, sourceIndex + 1), copy, ...current.slice(sourceIndex + 1)];
+    });
+  }
+
+  function restoreDefaultWidgets() {
+    setWidgets(defaultHomeWidgets(isAdmin));
+    setSelectedRoom('Tout');
+  }
+
+  async function toggleDevice(device: HomeDevice) {
+    setControllingDeviceId(device.id);
+    setDeviceControlError('');
+    try {
+      await onUpdateDevice(device.id, { isOn: !device.isOn });
+    } catch (cause) {
+      setDeviceControlError(cause instanceof Error ? cause.message : `Impossible de commander ${device.name}.`);
+    } finally {
+      setControllingDeviceId(null);
+    }
+  }
+
+  const roomNames = [...new Set(devices.map((device) => device.room.trim()).filter((room) => room && room !== 'Tout' && room !== 'Serveur'))]
+    .sort((left, right) => left.localeCompare(right, 'fr'));
+  const roomDevices = selectedRoom === 'Tout' || selectedRoom === 'Serveur'
+    ? devices
+    : devices.filter((device) => device.room === selectedRoom);
+  const matchingDevices = roomDevices.filter((device) => {
+    const query = searchQuery.trim().toLocaleLowerCase('fr');
+    return !query || `${device.name} ${device.room} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
+  });
+  const cameras = matchingDevices.filter((device) => device.brand === 'camera');
+  const smartDevices = matchingDevices.filter((device) => device.brand === 'tapo' || device.brand === 'tplink');
   const sortedWifiClients = [...(wifiTraffic?.devices ?? [])].sort((a, b) =>
     ((b.downloadMbps ?? 0) + (b.uploadMbps ?? 0)) - ((a.downloadMbps ?? 0) + (a.uploadMbps ?? 0))
   );
+  const searchNeedle = searchQuery.trim().toLocaleLowerCase('fr');
+  const filteredWifiClients = sortedWifiClients.filter((client) =>
+    !searchNeedle || `${client.name} ${client.ip} ${client.mac}`.toLocaleLowerCase('fr').includes(searchNeedle)
+  );
   const onlineContainers = containers.filter((container) => container.status === 'online').length;
+  const roomScopedWidgetIds = new Set<HomeWidgetId>(['devices', 'tapo', 'cameras']);
+  const serverWidgetIds = new Set<HomeWidgetId>(['server', 'system', 'traffic', 'network', 'playon', 'streambridge', 'containers', 'activity', 'alerts']);
+  const visibleWidgets = widgets.filter((widget) => {
+    if (selectedRoom === 'Serveur' && !serverWidgetIds.has(widget.widgetId)) return false;
+    const query = searchQuery.trim().toLocaleLowerCase('fr');
+    if (!query) return true;
+    const definition = HOME_WIDGETS.find((entry) => entry.id === widget.widgetId);
+    if (`${widget.title} ${definition?.label ?? ''}`.toLocaleLowerCase('fr').includes(query)) return true;
+    if (roomScopedWidgetIds.has(widget.widgetId) && matchingDevices.length > 0) return true;
+    if (widget.widgetId === 'network' && filteredWifiClients.length > 0) return true;
+    return widget.widgetId === 'alexa' && alexaDevices.some((device) =>
+      device.name.toLocaleLowerCase('fr').includes(query)
+    );
+  });
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">Accueil personnalisé</h1>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Déplacez les widgets, retirez ceux qui ne servent pas et ajoutez vos raccourcis utiles.</p>
+      <section className="relative overflow-hidden rounded-3xl border border-slate-200 bg-white/80 p-4 shadow-xl backdrop-blur-xl dark:border-white/10 dark:bg-gradient-to-br dark:from-[#17243a]/95 dark:via-[#111b2d]/95 dark:to-[#101727]/95 sm:p-6">
+        <div aria-hidden="true" className="pointer-events-none absolute -right-14 -top-20 h-56 w-56 rounded-full bg-violet-500/10 blur-3xl" />
+        <div aria-hidden="true" className="pointer-events-none absolute -bottom-28 left-1/3 h-48 w-48 rounded-full bg-cyan-400/10 blur-3xl" />
+        <div className="relative flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+          <div className="min-w-0">
+            <div className="mb-2 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-sky-600 dark:text-cyan-300">
+              <span className="grid h-6 w-6 place-items-center rounded-lg bg-gradient-to-br from-cyan-400 to-violet-500 text-white shadow-lg shadow-violet-900/30"><Home className="h-3.5 w-3.5" /></span>
+              SysNest · Maison intelligente
+            </div>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
+              {selectedRoom === 'Tout' ? 'Vue d’ensemble' : selectedRoom}
+            </h1>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {connectedClientCount} session(s) connectée(s) · widgets enregistrés dans ce navigateur
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {customizing && (
+              <>
+                <label className="sr-only" htmlFor="add-home-widget">Choisir un widget</label>
+                <select
+                  id="add-home-widget"
+                  value={widgetToAdd}
+                  onChange={(event) => setWidgetToAdd(event.target.value)}
+                  className="min-w-48 rounded-xl border border-slate-300 bg-white/80 px-3 py-2.5 text-xs text-slate-800 shadow-sm dark:border-white/10 dark:bg-white/5 dark:text-slate-100"
+                >
+                  <option value="">Ajouter un widget…</option>
+                  {HOME_WIDGETS.filter((widget) => isAdmin || !widget.adminOnly).map((widget) => (
+                    <option key={widget.id} value={widget.id}>{widget.label}</option>
+                  ))}
+                </select>
+                <button type="button" onClick={addWidget} disabled={!widgetToAdd} className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-violet-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-violet-900/20 transition hover:brightness-110 disabled:opacity-40">
+                  <Plus className="h-3.5 w-3.5" /> Ajouter
+                </button>
+                <button type="button" onClick={restoreDefaultWidgets} className="rounded-xl border border-slate-300 px-3 py-2.5 text-xs font-medium text-slate-600 hover:bg-white dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/5">
+                  Réinitialiser
+                </button>
+              </>
+            )}
+            <button type="button" onClick={() => setCustomizing((value) => !value)} aria-pressed={customizing} className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${customizing ? 'border-violet-400/40 bg-violet-500/15 text-violet-700 dark:text-violet-200' : 'border-slate-300 bg-white/70 text-slate-700 hover:bg-white dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10'}`}>
+              {customizing ? <X className="h-3.5 w-3.5" /> : <Settings2 className="h-3.5 w-3.5" />}
+              {customizing ? 'Terminer' : 'Personnaliser'}
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <label className="sr-only" htmlFor="add-home-widget">Ajouter un widget</label>
-          <select
-            id="add-home-widget"
-            value={widgetToAdd}
-            onChange={(event) => setWidgetToAdd(event.target.value)}
-            disabled={availableWidgets.length === 0}
-            className="max-w-56 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
-          >
-            <option value="">Choisir un widget…</option>
-            {availableWidgets.map((widget) => <option key={widget.id} value={widget.id}>{widget.label}</option>)}
-          </select>
-          <button type="button" onClick={addWidget} disabled={!widgetToAdd} className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3 py-2 text-xs font-medium text-white disabled:opacity-50">
-            <Plus className="h-3.5 w-3.5" /> Ajouter
-          </button>
+        <div className="relative mt-5 flex flex-col gap-3 border-t border-slate-200 pt-4 dark:border-white/10 lg:flex-row lg:items-center lg:justify-between">
+          <nav aria-label="Pièces" className="flex min-w-0 items-center gap-1 overflow-x-auto pb-1">
+            {['Tout', 'Serveur', ...roomNames].map((room, index) => (
+              <button
+                key={`${room}-${index}`}
+                type="button"
+                onClick={() => setSelectedRoom(room)}
+                aria-pressed={selectedRoom === room}
+                className={`shrink-0 rounded-full px-3.5 py-2 text-xs font-medium transition ${
+                  selectedRoom === room
+                    ? 'bg-gradient-to-r from-sky-500 to-violet-500 text-white shadow-md shadow-violet-900/20'
+                    : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-white/5'
+                }`}
+              >
+                {room === 'Tout' ? 'Toutes les pièces' : room}
+              </button>
+            ))}
+          </nav>
+          <label className="relative block w-full lg:max-w-xs">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Rechercher widgets et appareils…"
+              className="w-full rounded-full border border-slate-300 bg-white/70 py-2.5 pl-9 pr-3 text-xs text-slate-800 outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 dark:border-white/10 dark:bg-white/5 dark:text-slate-100 dark:placeholder:text-slate-500"
+            />
+          </label>
         </div>
-      </div>
+      </section>
       {storageError && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{storageError}</p>}
       {widgets.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-slate-700">
-          Aucun widget sur l’accueil. Choisissez-en un dans la liste ci-dessus.
+        <div className="rounded-2xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-white/15 dark:bg-white/[0.02]">
+          Aucun widget sur l’accueil. Activez le mode personnalisation pour en ajouter.
+        </div>
+      ) : visibleWidgets.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-white/15 dark:bg-white/[0.02]">
+          Aucun widget ne correspond à cette recherche.
         </div>
       ) : (
-        <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {widgets.map((id, index) => {
-            const definition = HOME_WIDGETS.find((widget) => widget.id === id);
+        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {visibleWidgets.map((widget) => {
+            const index = widgets.findIndex((entry) => entry.instanceId === widget.instanceId);
+            const definition = HOME_WIDGETS.find((entry) => entry.id === widget.widgetId);
             if (!definition) return null;
             let content: React.ReactNode = null;
-            switch (id) {
+            switch (widget.widgetId) {
               case 'weather':
                 content = <WeatherWidget />;
                 break;
@@ -593,15 +931,36 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                   </div>
                 ) : <p className="text-xs text-slate-500">Chargement des données du serveur…</p>;
                 break;
+              case 'system':
+                content = analytics ? (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xl font-semibold text-slate-900 dark:text-slate-100">{analytics.telemetry.hostname}</p>
+                        <p className="text-[10px] text-slate-500">{analytics.telemetry.platform} · {formatUptime(analytics.telemetry.uptimeSeconds)}</p>
+                      </div>
+                      <span className="rounded-full bg-emerald-500/10 px-2.5 py-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-300">Système actif</span>
+                    </div>
+                    <div className="space-y-3">
+                      <SystemMeter label="CPU" value={analytics.telemetry.cpuLoadPercent} detail={`${analytics.telemetry.cpuCores} cœurs`} color="from-cyan-400 to-sky-500" />
+                      <SystemMeter label="RAM" value={analytics.telemetry.ramPercent} detail={`${analytics.telemetry.ramUsedGb} / ${analytics.telemetry.ramTotalGb} Go`} color="from-violet-400 to-fuchsia-500" />
+                    </div>
+                    <button type="button" onClick={() => onNavigate('analytics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-cyan-300">Ouvrir l’état complet →</button>
+                  </div>
+                ) : <p className="text-xs text-slate-500">Chargement des données système…</p>;
+                break;
+              case 'traffic':
+                content = <TrafficWidget analytics={analytics} />;
+                break;
               case 'network':
                 content = (
                   <div className="space-y-3">
                     {wifiError ? <WidgetError message={wifiError} /> : !integrations?.hasGigaHubPassword ? (
                       <p className="text-xs text-slate-500">Configurez le Bell Giga Hub dans Domotique &amp; Wi-Fi pour afficher les clients.</p>
-                    ) : sortedWifiClients.length ? (
+                    ) : filteredWifiClients.length ? (
                       <>
                         <div className="flex items-center gap-2 text-xs text-slate-500"><Wifi className="h-4 w-4" /> {wifiTraffic?.devices.length} clients Wi-Fi · {wifiTraffic?.source}</div>
-                        {sortedWifiClients.slice(0, 4).map((client) => (
+                        {filteredWifiClients.slice(0, 5).map((client) => (
                           <div key={`${client.mac}-${client.ip}`} className="flex items-center justify-between gap-3 text-xs">
                             <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{client.name}<span className="ml-1 text-slate-400">{client.ip}</span></span>
                             <span className="shrink-0 font-mono text-slate-500">↓ {client.downloadMbps ?? 0} · ↑ {client.uploadMbps ?? 0} Mbps</span>
@@ -613,14 +972,40 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                   </div>
                 );
                 break;
+              case 'devices':
+                content = (
+                  <div className="space-y-3">
+                    <div className="flex items-end justify-between">
+                      <div>
+                        <p className="text-2xl font-semibold text-slate-900 dark:text-slate-100">{matchingDevices.length}</p>
+                        <p className="text-[10px] text-slate-500">appareils · {selectedRoom === 'Tout' ? 'toutes les pièces' : selectedRoom}</p>
+                      </div>
+                      <span className="rounded-full bg-emerald-500/10 px-2.5 py-1 text-[10px] text-emerald-600 dark:text-emerald-300">{matchingDevices.filter((device) => device.status === 'online').length} en ligne</span>
+                    </div>
+                    {matchingDevices.slice(0, 5).map((device) => (
+                      <div key={device.id} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 dark:border-white/5">
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">{device.name}</p>
+                          <p className="truncate text-[10px] text-slate-500">{device.room} · {device.category}</p>
+                        </div>
+                        <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] ${device.status === 'online' ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300' : 'bg-slate-500/10 text-slate-500'}`}>{device.status === 'online' ? 'En ligne' : 'Hors ligne'}</span>
+                      </div>
+                    ))}
+                    <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-cyan-300">Gérer les appareils →</button>
+                  </div>
+                );
+                break;
               case 'tapo':
                 content = (
                   <div className="space-y-3">
                     <div className="flex items-center gap-2 text-xs text-slate-500"><CheckCircle2 className="h-4 w-4" /> {smartDevices.filter((device) => device.status === 'online').length} en ligne · {smartDevices.length} appareil(s)</div>
+                    {deviceControlError && <WidgetError message={deviceControlError} />}
                     {smartDevices.length ? smartDevices.slice(0, 5).map((device) => (
-                      <div key={device.id} className="flex items-center justify-between gap-3 text-xs">
+                      <div key={device.id} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
                         <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}<span className="ml-1 text-slate-400">{device.room}</span></span>
-                        <span className={device.status === 'online' ? 'shrink-0 text-emerald-700 dark:text-emerald-400' : 'shrink-0 text-slate-500'}>{device.status === 'online' ? (device.isOn ? 'Allumé' : 'Éteint') : 'Hors ligne'}</span>
+                        <button type="button" disabled={device.status !== 'online' || controllingDeviceId !== null} onClick={() => void toggleDevice(device)} className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'}`}>
+                          {controllingDeviceId === device.id ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
+                        </button>
                       </div>
                     )) : <p className="text-xs text-slate-500">Aucun appareil Tapo/TP-Link détecté.</p>}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer les appareils →</button>
@@ -671,6 +1056,24 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                       ))
                     ) : <p className="text-xs text-slate-500">Aucun appareil Echo disponible.</p>}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer Alexa →</button>
+                  </div>
+                );
+                break;
+              case 'televisions':
+                content = <TelevisionsWidget token={token} isAdmin={isAdmin} />;
+                break;
+              case 'phone':
+                content = (
+                  <div className="space-y-3">
+                    {phoneStatusError && <WidgetError message={phoneStatusError} />}
+                    <div className="flex items-center gap-3">
+                      <span className={`grid h-10 w-10 place-items-center rounded-xl ${phoneRelayConnected ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/10 text-slate-400'}`}><Smartphone className="h-5 w-5" /></span>
+                      <div>
+                        <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{phoneRelayConnected ? 'Téléphone connecté' : 'Téléphone hors ligne'}</p>
+                        <p className="text-[10px] text-slate-500">Relais direct · aucune donnée enregistrée sur le serveur</p>
+                      </div>
+                    </div>
+                    <button type="button" onClick={() => onNavigate('phone')} className="text-xs font-medium text-sky-700 hover:underline dark:text-cyan-300">Ouvrir les SMS et notifications →</button>
                   </div>
                 );
                 break;
@@ -761,15 +1164,54 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                   </div>
                 );
                 break;
+              case 'alerts':
+                content = (
+                  <div className="space-y-2.5">
+                    {logs.length ? logs.slice(0, 4).map((log) => (
+                      <div key={log.id} className="flex gap-2.5 border-b border-slate-200/70 pb-2 last:border-0 dark:border-white/5">
+                        <span className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-violet-500/10 text-violet-400"><Bell className="h-3.5 w-3.5" /></span>
+                        <div className="min-w-0">
+                          <p className="line-clamp-2 text-xs font-medium text-slate-800 dark:text-slate-200">{log.message}</p>
+                          <p className="mt-1 text-[10px] text-slate-500">{log.category} · {new Date(log.createdAt).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' })}</p>
+                        </div>
+                      </div>
+                    )) : <p className="py-3 text-center text-xs text-slate-500">Aucune alerte récente.</p>}
+                    <button type="button" onClick={() => onNavigate('analytics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-cyan-300">Voir l’activité complète →</button>
+                  </div>
+                );
+                break;
+              case 'calendar':
+                content = <CalendarWidget />;
+                break;
+              case 'shortcuts':
+                content = (
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { label: 'Maison', tab: 'domotics' as const, icon: Home, color: 'text-cyan-300 bg-cyan-400/10' },
+                      { label: 'Caméras', tab: 'cameras' as const, icon: Camera, color: 'text-violet-300 bg-violet-400/10' },
+                      { label: 'Serveur', tab: 'analytics' as const, icon: Server, color: 'text-emerald-300 bg-emerald-400/10' },
+                      { label: 'Téléphone', tab: 'phone' as const, icon: Smartphone, color: 'text-sky-300 bg-sky-400/10' },
+                    ]).map(({ label, tab, icon: Icon, color }) => (
+                      <button key={tab} type="button" onClick={() => onNavigate(tab)} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-sky-400/40 hover:bg-white dark:border-white/5 dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07]">
+                        <span className={`grid h-8 w-8 place-items-center rounded-lg ${color}`}><Icon className="h-4 w-4" /></span>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                );
+                break;
             }
             return (
               <WidgetCard
-                key={id}
-                id={id}
-                title={definition.label}
+                key={widget.instanceId}
+                widget={widget}
+                title={widget.title || definition.label}
                 index={index}
                 count={widgets.length}
+                editing={customizing}
                 onMove={moveWidget}
+                onUpdate={updateWidget}
+                onDuplicate={duplicateWidget}
                 onRemove={removeWidget}
                 onDragStart={setDraggingWidget}
                 onDragEnd={() => setDraggingWidget(null)}
@@ -795,6 +1237,31 @@ function Metric({ label, value, detail }: { label: string; value: string; detail
       <p className="text-[10px] text-slate-500">{label}</p>
       <p className="mt-1 truncate text-sm font-semibold text-slate-900 dark:text-slate-100">{value}</p>
       {detail && <p className="mt-0.5 truncate text-[10px] text-slate-500">{detail}</p>}
+    </div>
+  );
+}
+
+function SystemMeter({
+  label,
+  value,
+  detail,
+  color,
+}: {
+  label: string;
+  value: number;
+  detail: string;
+  color: string;
+}) {
+  const percent = Math.max(0, Math.min(100, value));
+  return (
+    <div>
+      <div className="mb-1.5 flex items-center justify-between text-xs">
+        <span className="font-medium text-slate-600 dark:text-slate-300">{label}</span>
+        <span className="font-mono tabular-nums text-slate-800 dark:text-slate-100">{percent}% <span className="ml-1 text-[10px] text-slate-500">{detail}</span></span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-white/10">
+        <div className={`h-full rounded-full bg-gradient-to-r ${color} transition-[width] duration-700`} style={{ width: `${percent}%` }} />
+      </div>
     </div>
   );
 }
