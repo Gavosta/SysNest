@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const http = require('http');
+const releaseVersion = require('./package.json').version;
 
 const PORT = process.env.HUB_PORT || '3000';
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
@@ -38,6 +39,7 @@ function startLocalServer() {
         NODE_ENV: 'production',
         HUB_PORT: PORT,
         SYSNEST_DATA_DIR: persistentDataDir,
+        SYSNEST_RELEASE_VERSION: releaseVersion,
       },
       stdio: 'ignore',
       windowsHide: true,
@@ -55,6 +57,7 @@ function startLocalServer() {
       NODE_ENV: 'production',
       HUB_PORT: PORT,
       SYSNEST_DATA_DIR: persistentDataDir,
+      SYSNEST_RELEASE_VERSION: releaseVersion,
     },
     stdio: 'ignore',
     windowsHide: true,

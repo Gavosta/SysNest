@@ -40,8 +40,12 @@ export function useRealtimeHub(
     function connect() {
       if (cancelled) return;
       setWsStatus('connecting');
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token!)}&platform=${encodeURIComponent(platform)}`;
+      const base = document.querySelector('base')?.href || window.location.href;
+      const serverUrl = new URL('/ws', base);
+      serverUrl.protocol = serverUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      serverUrl.searchParams.set('token', token!);
+      serverUrl.searchParams.set('platform', platform);
+      const url = serverUrl.toString();
       const ws = new WebSocket(url);
       wsRef.current = ws;
 

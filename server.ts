@@ -99,9 +99,34 @@ let previousNetworkCounters: NetworkCounters | null = null;
 let previousNetworkSampleAt = 0;
 const app = express();
 app.set('trust proxy', 1);
+const MOBILE_WEB_ORIGIN = 'https://appassets.androidplatform.net';
+const SERVER_RELEASE_VERSION = process.env.SYSNEST_RELEASE_VERSION || '0.0.0';
+app.use((req, res, next) => {
+  if (req.headers.origin !== MOBILE_WEB_ORIGIN) {
+    next();
+    return;
+  }
+  res.setHeader('Access-Control-Allow-Origin', MOBILE_WEB_ORIGIN);
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Authorization, Content-Type, Range, X-Requested-With, X-Media-Filename, X-Media-Title, X-Media-Auto-Enrich, X-Media-Target-Directory'
+  );
+  res.setHeader('Vary', 'Origin');
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
 
 const PLAYON_INTEGRATION_PATH = path.join(DATA_DIR, 'playon-integration.json');
+
+app.get('/api/version', (_req, res) => {
+  res.json({ version: SERVER_RELEASE_VERSION });
+});
 
 function encryptGigaHubPassword(password: string): string {
   const key = crypto.createHash('sha256').update(getOrCreateSessionSecret()).digest();

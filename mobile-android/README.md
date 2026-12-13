@@ -10,6 +10,8 @@ The phone relay streams SMS, active Android notifications, a temporary screen pr
 4. In SysNest's **Téléphone** tab, choose **Partager l’écran** in the Android app and approve Android's separate screen-capture prompt. Stop sharing with **Arrêter le partage**.
 5. Keep the relay service running; Android shows an ongoing notification while it is active.
 
+The Android release includes a local copy of the SysNest web interface. When the connected Windows server is running the same version as the latest GitHub release, the app offers a verified OTA update for that interface. This updates web assets only; Android-native changes still require installing a new APK. If a local Android build has no bundled `web` assets, it falls back to opening the server-hosted interface.
+
 If Android reports that the server cannot be found, verify the exact Windows Tailscale DNS name and that both devices are connected to the same tailnet. The placeholder `nom-windows.nom-tailnet.ts.net` is only an example and is not a real server address.
 
 The native SMS inbox remains on the phone. The dashboard can show the latest 300 SMS from that inbox when it requests a live snapshot, and active notifications are relayed while present. SysNest lists only apps with a launcher activity. Android may require tapping a SysNest notification to open an app when SysNest is in the background. The screen preview is sent over HTTPS and is not recorded or stored on disk. The browser keeps only its current in-memory view; it is cleared when closed or refreshed, then can be repopulated from the phone's local SMS inbox. MMS is not currently supported.

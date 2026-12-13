@@ -43,6 +43,24 @@ jobs:
       - name: Récupérer le dépôt
         uses: actions/checkout@v6
 
+      - name: Installer Node.js 24 et construire le bundle Web OTA
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Builder le bundle Web versionné
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare-release-meta.outputs.tag }}"
+          npm install --legacy-peer-deps --no-audit --no-fund
+          VITE_APP_VERSION="$TAG" npm run build
+          printf '{"version":"%s"}\n' "$TAG" > dist/web-version.json
+          mkdir -p mobile-android/app/src/main/assets/web release-artifacts
+          cp -R dist/. mobile-android/app/src/main/assets/web/
+          (cd dist && zip -qr "../release-artifacts/SysNest-Web-OTA-${TAG}.zip" .)
+
       - name: Installer JDK 17
         uses: actions/setup-java@v5
         with:
@@ -69,7 +87,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: android-apk
-          path: release-artifacts/*.apk
+          path: |
+            release-artifacts/*.apk
+            release-artifacts/*.zip
 
   build-windows-app:
     name: Compiler Application Windows (.exe)
@@ -91,6 +111,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           npm install --legacy-peer-deps --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseVersion = "${{ needs.prepare-release-meta.outputs.tag }}".TrimStart("v")
+          $desktopPackagePath = "desktop-windows/package.json"
+          $desktopPackage = Get-Content $desktopPackagePath -Raw | ConvertFrom-Json
+          $desktopPackage.version = $releaseVersion
+          $desktopPackage | ConvertTo-Json -Depth 20 | Set-Content $desktopPackagePath
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -157,6 +182,7 @@ jobs:
         run: |
           set -e
           npm install --legacy-peer-deps --no-audit --no-fund
+          node -e "const fs=require('fs');const p='desktop-windows/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version='${{ needs.prepare-release-meta.outputs.tag }}'.replace(/^v/,'');fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');"
           npm run build
 
           mkdir -p desktop-windows/app-server
@@ -234,6 +260,12 @@ jobs:
         with:
           name: macos-app
           path: dist-release
+
+      - name: Ajouter les sommes de contrôle
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum ./* > SHA256SUMS.txt
 
       - name: Publier la Release GitHub avec notes détaillées
         uses: softprops/action-gh-release@v3

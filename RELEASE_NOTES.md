@@ -4,6 +4,7 @@
 Chaque nouvelle release publie automatiquement les deux exécutables prêts à l'emploi :
 - **Application Windows (`SysNest-Windows-v1.0.0-x64.exe`)** : Installeur et version portable Windows hébergeant votre base SQLite locale, le serveur Express/WebSocket et l'interface complète.
 - **Application Mobile Android (`SysNest-Mobile-v1.0.0.apk`)** : Client Android natif avec barre de connexion rapide vers votre URL Tailscale Funnel (`https://...ts.net`) ou IP locale Wi-Fi, prise en charge WebSockets temps réel, lecture média et transfert de fichiers vers votre Cloud local.
+- **Interface Web Android OTA (`SysNest-Web-OTA-v1.0.0.zip`)** : mise à jour vérifiée de l’interface mobile intégrée, proposée lorsque la version du serveur connecté correspond à celle de la release. Les changements natifs Android nécessitent toujours une nouvelle APK.
 
 ---
 

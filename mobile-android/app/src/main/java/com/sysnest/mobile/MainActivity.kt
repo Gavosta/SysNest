@@ -16,6 +16,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import androidx.appcompat.app.AlertDialog
 import android.widget.Button
 import android.widget.EditText
@@ -32,6 +33,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.io.File
 import java.net.UnknownHostException
 import java.util.concurrent.Executors
 
@@ -42,6 +44,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var userInput: EditText
     private lateinit var passwordInput: EditText
     private lateinit var relayStatus: TextView
+    private lateinit var webBundleUpdater: WebBundleUpdater
+    private lateinit var webAssetLoader: WebViewAssetLoader
+    private var localBundleAvailable = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pairingPermissionsPending = false
     private var awaitingNotificationSettings = false
@@ -100,6 +105,16 @@ class MainActivity : AppCompatActivity() {
         userInput = findViewById(R.id.userInput)
         passwordInput = findViewById(R.id.passwordInput)
         relayStatus = findViewById(R.id.relayStatus)
+        webBundleUpdater = WebBundleUpdater(this)
+        try {
+            webBundleUpdater.ensureInstalled()
+            localBundleAvailable = true
+        } catch (_: Exception) {
+            localBundleAvailable = false
+        }
+        webAssetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/ota/", WebViewAssetLoader.InternalStoragePathHandler(this, webBundleUpdater.webRoot))
+            .build()
         val connectButton: Button = findViewById(R.id.connectButton)
         val smsInboxButton: Button = findViewById(R.id.smsInboxButton)
         val loginButton: Button = findViewById(R.id.loginButton)
@@ -129,12 +144,22 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             userAgentString = "$userAgentString SysNestMobile/1.0"
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): android.webkit.WebResourceResponse? {
+                val url = request?.url ?: return null
+                return webAssetLoader.shouldInterceptRequest(url)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 return false
             }
@@ -193,7 +218,8 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putString("server_url", normalized).apply()
             urlInput.setText(normalized)
             relayStatus.text = "Adresse enregistrée. Connexion à SysNest…"
-            webView.loadUrl(normalized)
+            loadAppWebUi()
+            checkForWebUpdate(normalized)
         }
 
         loginButton.setOnClickListener { loginPhoneRelay() }
@@ -235,7 +261,10 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        if (savedUrl.isNotBlank()) webView.loadUrl(savedUrl)
+        if (savedUrl.isNotBlank()) {
+            loadAppWebUi()
+            checkForWebUpdate(savedUrl)
+        }
         else relayStatus.text = "Entrez l’adresse HTTPS exacte de SysNest sur Windows pour connecter ce téléphone."
         if (intent.action == Intent.ACTION_SENDTO) {
             val recipient = intent.data?.schemeSpecificPart
@@ -269,7 +298,7 @@ class MainActivity : AppCompatActivity() {
             PhoneRelaySocket.disconnect()
         }
         prefs.edit().putString("server_url", normalizedServerUrl).apply()
-        webView.loadUrl(normalizedServerUrl)
+        loadAppWebUi()
         relayStatus.text = "Connexion sécurisée à SysNest…"
         val loginUrl = base.newBuilder().encodedPath("/api/auth/login").query(null).build()
         val requestBody = JSONObject()
@@ -314,6 +343,75 @@ class MainActivity : AppCompatActivity() {
         val parsed = candidate.toHttpUrlOrNull() ?: return null
         if (parsed.scheme != "https" || parsed.host.isBlank()) return null
         return parsed.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().trimEnd('/')
+    }
+
+    private fun loadAppWebUi() {
+        val serverUrl = getSharedPreferences("sysnest_prefs", MODE_PRIVATE)
+            .getString("server_url", "")
+            .orEmpty()
+            .trimEnd('/')
+        if (!localBundleAvailable) {
+            if (serverUrl.isNotBlank()) webView.loadUrl(serverUrl)
+            return
+        }
+        val indexFile = File(webBundleUpdater.webRoot, "index.html")
+        if (!indexFile.isFile) {
+            relayStatus.text = "L’interface SysNest intégrée est introuvable. Réinstallez l’application."
+            return
+        }
+        if (serverUrl.isBlank()) return
+
+        val appAssetBase = "https://appassets.androidplatform.net/ota/"
+        val escapedServerUrl = serverUrl.replace("&", "&amp;").replace("\"", "&quot;")
+        val originalHtml = indexFile.readText()
+        val withServerBase = originalHtml.replaceFirst(
+            Regex("<head([^>]*)>"),
+            "<head$1><base href=\"$escapedServerUrl/\">",
+        )
+        val localAssets = withServerBase
+            .replace("src=\"./assets/", "src=\"${appAssetBase}assets/")
+            .replace("href=\"./assets/", "href=\"${appAssetBase}assets/")
+            .replace("src=\"/assets/", "src=\"${appAssetBase}assets/")
+            .replace("href=\"/assets/", "href=\"${appAssetBase}assets/")
+        webView.loadDataWithBaseURL(appAssetBase, localAssets, "text/html", "UTF-8", null)
+    }
+
+    private fun checkForWebUpdate(serverUrl: String) {
+        if (!localBundleAvailable) return
+        loginExecutor.execute {
+            try {
+                val update = webBundleUpdater.checkForUpdate(serverUrl.trimEnd('/'))
+                if (update != null) {
+                    runOnUiThread {
+                        AlertDialog.Builder(this)
+                            .setTitle("Mise à jour SysNest disponible")
+                            .setMessage("Mettre à jour l’interface vers ${update.version} ?\n\n${update.notes.take(700)}")
+                            .setNegativeButton("Plus tard", null)
+                            .setPositiveButton("Mettre à jour") { _, _ ->
+                                relayStatus.text = "Téléchargement de l’interface SysNest ${update.version}…"
+                                loginExecutor.execute {
+                                    try {
+                                        webBundleUpdater.apply(update)
+                                        runOnUiThread {
+                                            relayStatus.text = "Interface SysNest mise à jour en ${update.version}."
+                                            loadAppWebUi()
+                                        }
+                                    } catch (error: Exception) {
+                                        runOnUiThread {
+                                            relayStatus.text = error.message ?: "Échec de la mise à jour OTA SysNest."
+                                        }
+                                    }
+                                }
+                            }
+                            .show()
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    relayStatus.text = error.message ?: "Vérification de la mise à jour SysNest impossible."
+                }
+            }
+        }
     }
 
     private fun connectionErrorMessage(error: Exception, serverUrl: String): String {
