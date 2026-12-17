@@ -5,7 +5,7 @@ import { db, getOrCreateSessionSecret } from './db.ts';
 import type { AuthUser, ClientPlatform, UserRole } from '../src/types.ts';
 
 const scryptAsync = promisify(crypto.scrypt);
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 3650; // 10 years — stays logged in until explicit logout
 
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || getOrCreateSessionSecret();
 

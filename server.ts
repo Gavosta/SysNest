@@ -31,10 +31,16 @@ import {
   stopCameraRecording,
 } from './server/cameraRecording.ts';
 import {
+  controlAlexaSmarthomeDevice,
   disconnectAlexa,
+  discoverAlexaSmarthomeDevices,
   getAlexaDevices,
   getAlexaRemoteStatus,
+  getAlexaSmarthomeDevices,
+  initAlexaAutoReconnect,
+  isAlexaConfigured,
   sendAlexaCommand,
+  speakOnAlexaDevice,
   startAlexaLogin,
   type AlexaRemoteCommand,
 } from './server/alexaRemote.ts';
@@ -51,13 +57,17 @@ import {
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
-  getLocalNetworkInfo,
-  scanLocalNetwork,
-  syncTapoCloudDevices,
+  buildCameraRtspCandidates,
+  classifyCameraFfmpegError,
   controlPhysicalDevice,
+  discoverOnvifStreamUri,
+  getLocalNetworkInfo,
   grabCameraLiveJpeg,
-  startCameraMjpegStream,
   normalizeMac,
+  probeAndSyncAddedDevice,
+  scanLocalNetwork,
+  startCameraMjpegStream,
+  syncTapoCloudDevices,
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
 import {
@@ -641,8 +651,11 @@ function isHttpsRequest(req: express.Request): boolean {
   return req.secure || xfProto.includes('https');
 }
 
+const PERSISTENT_COOKIE_MAX_AGE_SEC = 365 * 24 * 60 * 60;
+const PERSISTENT_TOKEN_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
 function setRememberCookie(req: express.Request, res: express.Response, rawToken: string): void {
-  const maxAge = 30 * 24 * 60 * 60;
+  const maxAge = PERSISTENT_COOKIE_MAX_AGE_SEC;
   const encoded = encodeURIComponent(rawToken);
   if (isHttpsRequest(req)) {
     res.setHeader(
@@ -674,7 +687,7 @@ function clearRememberCookie(req: express.Request, res: express.Response): void 
 function createRememberSession(req: express.Request, res: express.Response, userId: number, username: string, platform: ClientPlatform): void {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashRememberSecret(rawToken);
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + PERSISTENT_TOKEN_TTL_MS).toISOString();
   db.prepare('DELETE FROM remember_tokens WHERE expires_at <= datetime(\'now\')').run();
   db.prepare(
     'INSERT INTO remember_tokens (user_id, username, token_hash, platform, expires_at) VALUES (?, ?, ?, ?, ?)'
@@ -682,7 +695,7 @@ function createRememberSession(req: express.Request, res: express.Response, user
   setRememberCookie(req, res, rawToken);
 }
 
-function findRememberedUserFromCookie(req: express.Request): {
+function findRememberedUserFromCookie(req: express.Request, refreshExpiry = false, res?: express.Response): {
   tokenHash: string;
   user: { id: number; username: string; displayName: string; role: UserRole };
 } | null {
@@ -695,6 +708,14 @@ function findRememberedUserFromCookie(req: express.Request): {
     .get(tokenHash) as { user_id: number; username: string; expires_at: string } | undefined;
   if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
     return null;
+  }
+
+  if (refreshExpiry) {
+    const renewedExpiresAt = new Date(Date.now() + PERSISTENT_TOKEN_TTL_MS).toISOString();
+    db.prepare('UPDATE remember_tokens SET expires_at = ? WHERE token_hash = ?').run(renewedExpiresAt, tokenHash);
+    if (res) {
+      setRememberCookie(req, res, rawToken);
+    }
   }
 
   if (row.user_id === 0 && row.username === 'admin' && process.env.HUB_ADMIN_PASSCODE?.trim()) {
@@ -934,7 +955,7 @@ app.post('/api/auth/setup', async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const displayName = typeof req.body?.displayName === 'string' && req.body.displayName.trim() ? req.body.displayName.trim() : username;
-  const rememberMe = Boolean(req.body?.rememberMe);
+  const rememberMe = req.body?.rememberMe !== false;
 
   if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
     res.status(400).json({ error: 'Le nom d’utilisateur doit contenir 3 à 32 caractères alphanumériques.' });
@@ -967,7 +988,7 @@ app.post('/api/auth/setup', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const rememberMe = Boolean(req.body?.rememberMe);
+  const rememberMe = req.body?.rememberMe !== false;
   const platform = detectClientPlatform(req.headers['user-agent'], req.body?.platform);
 
   if (!username || !password) {
@@ -1017,7 +1038,7 @@ app.post('/api/auth/resume', (req, res) => {
     res.status(403).json({ error: 'Requête non autorisée.' });
     return;
   }
-  const remembered = findRememberedUserFromCookie(req);
+  const remembered = findRememberedUserFromCookie(req, true, res);
   if (!remembered) {
     res.status(401).json({ error: 'Aucune session mémorisée active.' });
     return;
@@ -1780,19 +1801,23 @@ app.get('/api/devices', requireAuth, (_req, res) => {
   res.json(getAllDevices());
 });
 
-app.post('/api/devices', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
   const brand = req.body?.brand as DeviceBrand;
   const category = req.body?.category as DeviceCategory;
-  const room = typeof req.body?.room === 'string' ? req.body.room.trim().slice(0, 50) : 'Salon';
-  const ipAddress = typeof req.body?.ipAddress === 'string' ? req.body.ipAddress.trim().slice(0, 45) : '192.168.1.99';
-  const macAddress = typeof req.body?.macAddress === 'string' ? req.body.macAddress.trim().slice(0, 24) : '00:11:22:33:44:55';
-  const wifiBand = typeof req.body?.wifiBand === 'string' ? req.body.wifiBand.trim().slice(0, 16) : '2.4 GHz';
+  const room = typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim().slice(0, 50) : 'Salon';
+  const ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : '';
+  const macAddress = typeof req.body?.macAddress === 'string' && req.body.macAddress.trim() ? req.body.macAddress.trim().slice(0, 24) : '00:11:22:33:44:55';
+  const wifiBand = typeof req.body?.wifiBand === 'string' && req.body.wifiBand.trim() ? req.body.wifiBand.trim().slice(0, 16) : '2.4 GHz';
   const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : '';
   const customSnapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : '';
   const model = typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 60) : '';
   const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : '';
   const authPass = typeof req.body?.authPass === 'string' ? req.body.authPass.slice(0, 128) : '';
+  const suppliedExternalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim().slice(0, 180) : '';
+  const suppliedSource = (['lan_scan', 'tapo_cloud', 'kasa_lan', 'onvif', 'manual'].includes(req.body?.source)
+    ? req.body.source
+    : 'manual') as DeviceSource;
 
   if (!name || !['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'].includes(brand) || !['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'].includes(category)) {
     res.status(400).json({ error: 'Paramètres d’appareil invalides.' });
@@ -1803,17 +1828,125 @@ app.post('/api/devices', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const info = db
-    .prepare(
-      `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, wifi_band, stream_url, snapshot_url, source, model, auth_user, auth_pass)
-       VALUES (?, ?, ?, ?, ?, ?, 'online', 1, ?, ?, ?, ?, 'manual', ?, ?, ?)`
-    )
-    .run(name, brand, category, room, ipAddress, normalizeMac(macAddress), category === 'plug' ? 18.0 : 4.5, wifiBand, streamUrl, customSnapshotUrl, model, authUser, authPass);
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
 
-  const created = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(info.lastInsertRowid) as Record<string, unknown>);
-  broadcastEvent('device:created', created);
-  logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `Appareil ajouté : ${created.name} (${created.ipAddress}).`);
-  res.status(201).json(created);
+  let synced = {
+    name,
+    macAddress: normalizeMac(macAddress),
+    ipAddress: ipAddress || (brand === 'alexa' ? 'Alexa Cloud' : '192.168.1.99'),
+    model,
+    isOn: true,
+    brightness: 100,
+    signalDbm: -48,
+    powerWatts: category === 'plug' ? 18.0 : 4.5,
+    streamUrl,
+    source: suppliedSource,
+    externalId: suppliedExternalId,
+    syncedWith: suppliedExternalId ? (brand === 'alexa' ? 'Amazon Alexa Smart Home' : 'Synchronisé') : 'Local SysNest',
+  };
+
+  if (!suppliedExternalId) {
+    try {
+      synced = await probeAndSyncAddedDevice({
+        name,
+        brand,
+        category,
+        ipAddress,
+        macAddress,
+        model,
+        streamUrl,
+        tapoEmail: cfg?.tapo_email || '',
+        tapoPassword: cfg?.tapo_password || '',
+      });
+    } catch {
+      // Keep manual fallback if live probe fails
+    }
+  }
+
+  const existingDup = synced.externalId
+    ? (db.prepare('SELECT id FROM devices WHERE external_id = ?').get(synced.externalId) as { id: number } | undefined)
+    : undefined;
+
+  let createdId: number;
+  if (existingDup) {
+    db.prepare(`
+      UPDATE devices
+      SET name = ?, brand = ?, category = ?, room = ?, ip_address = ?, mac_address = ?,
+          status = 'online', is_on = ?, power_watts = ?, brightness = ?, signal_dbm = ?,
+          wifi_band = ?, stream_url = CASE WHEN ? != '' THEN ? ELSE stream_url END,
+          snapshot_url = CASE WHEN ? != '' THEN ? ELSE snapshot_url END,
+          source = ?, model = CASE WHEN ? != '' THEN ? ELSE model END,
+          auth_user = CASE WHEN ? != '' THEN ? ELSE auth_user END,
+          auth_pass = CASE WHEN ? != '' THEN ? ELSE auth_pass END,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      synced.name || name,
+      brand,
+      category,
+      room,
+      synced.ipAddress,
+      synced.macAddress,
+      synced.isOn ? 1 : 0,
+      synced.powerWatts,
+      synced.brightness,
+      synced.signalDbm,
+      wifiBand,
+      synced.streamUrl,
+      synced.streamUrl,
+      customSnapshotUrl,
+      customSnapshotUrl,
+      synced.source,
+      synced.model,
+      synced.model,
+      authUser,
+      authUser,
+      authPass,
+      authPass,
+      existingDup.id
+    );
+    createdId = existingDup.id;
+  } else {
+    const info = db
+      .prepare(
+        `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness, signal_dbm, wifi_band, stream_url, snapshot_url, source, external_id, model, auth_user, auth_pass)
+         VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        synced.name || name,
+        brand,
+        category,
+        room,
+        synced.ipAddress,
+        synced.macAddress,
+        synced.isOn ? 1 : 0,
+        synced.powerWatts,
+        synced.brightness,
+        synced.signalDbm,
+        wifiBand,
+        synced.streamUrl,
+        customSnapshotUrl,
+        synced.source,
+        synced.externalId,
+        synced.model,
+        authUser,
+        authPass
+      );
+    createdId = Number(info.lastInsertRowid);
+  }
+
+  const created = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(createdId) as Record<string, unknown>);
+  broadcastEvent(existingDup ? 'device:updated' : 'device:created', created);
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Appareil ${existingDup ? 'synchronisé' : 'ajouté'} : ${created.name} (${synced.syncedWith}).`
+  );
+  res.status(existingDup ? 200 : 201).json({ ...created, syncDetail: synced.syncedWith });
 });
 
 app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1833,7 +1966,9 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     ? req.body.name.trim().slice(0, 80)
     : String(existing.name_override || existing.name);
   const room = typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim().slice(0, 50) : String(existing.room);
-  const ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : String(existing.ip_address);
+  let ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : String(existing.ip_address);
+  let externalId = String(existing.external_id || '');
+  let model = String(existing.model || '');
   const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : String(existing.stream_url || '');
   const snapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : String(existing.snapshot_url || '');
   const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : String(existing.auth_user || '');
@@ -1844,9 +1979,15 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
-  const isOn = typeof req.body?.isOn === 'boolean' ? (req.body.isOn ? 1 : 0) : Number(existing.is_on);
-  const brightness = typeof req.body?.brightness === 'number' ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : Number(existing.brightness);
-  const colorTemp = typeof req.body?.colorTemp === 'number' ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : Number(existing.color_temp);
+  const hasBrightness = typeof req.body?.brightness === 'number';
+  const hasColorTemp = typeof req.body?.colorTemp === 'number';
+  const isOn = typeof req.body?.isOn === 'boolean'
+    ? (req.body.isOn ? 1 : 0)
+    : hasBrightness
+      ? 1
+      : Number(existing.is_on);
+  const brightness = hasBrightness ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : Number(existing.brightness);
+  const colorTemp = hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : Number(existing.color_temp);
   const motionEnabled = typeof req.body?.motionEnabled === 'boolean' ? (req.body.motionEnabled ? 1 : 0) : Number(existing.motion_enabled);
   const nightMode = typeof req.body?.nightMode === 'boolean' ? (req.body.nightMode ? 1 : 0) : Number(existing.night_mode);
   const ptzPan = typeof req.body?.ptzPan === 'number' ? Math.max(-180, Math.min(180, Math.round(req.body.ptzPan))) : Number(existing.ptz_pan);
@@ -1855,15 +1996,15 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   const status = qosPriority === 'blocked' ? 'standby' : (['online', 'offline', 'standby'].includes(req.body?.status) ? req.body.status : String(existing.status));
 
   let powerWatts = Number(existing.power_watts);
-  if (typeof req.body?.isOn === 'boolean' && existing.category === 'bulb') {
+  if ((typeof req.body?.isOn === 'boolean' || hasBrightness) && existing.category === 'bulb') {
     powerWatts = isOn ? Number(((brightness / 100) * 9.5).toFixed(1)) : 0.3;
   } else if (typeof req.body?.isOn === 'boolean' && existing.category === 'plug') {
     powerWatts = isOn ? (powerWatts > 1 ? powerWatts : 45.0) : 0.4;
   }
 
   if (
-    (typeof req.body?.isOn === 'boolean' || typeof req.body?.brightness === 'number' || typeof req.body?.colorTemp === 'number') &&
-    (existing.brand === 'tapo' || existing.brand === 'tplink')
+    (typeof req.body?.isOn === 'boolean' || hasBrightness || hasColorTemp) &&
+    (existing.brand === 'tapo' || existing.brand === 'tplink' || existing.brand === 'alexa')
   ) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
       tapo_email: string;
@@ -1875,31 +2016,34 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       category: existing.category as DeviceCategory,
       ipAddress,
       macAddress: String(existing.mac_address || ''),
-      externalId: String(existing.external_id || ''),
+      externalId,
       deviceName: String(existing.name || ''),
-      model: String(existing.model || ''),
+      model,
       tapoEmail: cfg?.tapo_email || '',
       tapoPassword: cfg?.tapo_password || '',
       patch: {
         isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
-        brightness: typeof req.body?.brightness === 'number' ? brightness : undefined,
-        colorTemp: typeof req.body?.colorTemp === 'number' ? colorTemp : undefined,
+        brightness: hasBrightness ? brightness : undefined,
+        colorTemp: hasColorTemp ? colorTemp : undefined,
       },
     });
     if (!result.applied) {
       res.status(502).json({ error: result.detail || 'Commande physique non prise en charge ou appareil injoignable.' });
       return;
     }
+    if (result.resolvedIp) ipAddress = result.resolvedIp;
+    if (result.resolvedExternalId) externalId = result.resolvedExternalId;
+    if (result.resolvedModel) model = result.resolvedModel;
   }
 
   db.prepare(`
     UPDATE devices
     SET name = ?, name_override = CASE WHEN ? THEN ? ELSE name_override END,
-        room = ?, ip_address = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+        room = ?, ip_address = ?, external_id = ?, model = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
         is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
         ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
     WHERE id = ?
-  `).run(name, nameWasProvided ? 1 : 0, name, room, ipAddress, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
+  `).run(name, nameWasProvided ? 1 : 0, name, room, ipAddress, externalId, model, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   broadcastEvent('device:updated', updated);
@@ -1984,7 +2128,7 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
   res.send(result.buffer);
 });
 
-app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, (req, res) => {
+app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req, res) => {
   const id = Number(req.params.id);
   const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
   if (!cam) {
@@ -1994,106 +2138,256 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, (req, res) 
 
   const ipAddress = String(cam.ip_address || '');
   const configuredStreamUrl = String(cam.stream_url || '');
-  const streamUrl = configuredStreamUrl || (net.isIPv4(ipAddress) ? `rtsp://${ipAddress}:554/stream1` : '');
-  if (!streamUrl.startsWith('rtsp://')) {
-    res.status(424).json({ error: 'Aucun flux RTSP configuré. Ajoutez l’adresse RTSP et le compte caméra dans les paramètres.' });
-    return;
-  }
-
+  const snapshotUrl = String(cam.snapshot_url || '');
   const cfg = db.prepare('SELECT camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
     camera_default_user: string;
     camera_default_pass: string;
   };
-  let child;
-  try {
-    child = startCameraMjpegStream({
-      streamUrl,
-      authUser: String(cam.auth_user || cfg?.camera_default_user || ''),
-      authPass: String(cam.auth_pass || cfg?.camera_default_pass || ''),
-    });
-  } catch (error) {
-    res.status(424).json({ error: error instanceof Error ? error.message : 'Impossible de démarrer le flux caméra.' });
-    return;
-  }
+  const authUser = String(cam.auth_user || cfg?.camera_default_user || '');
+  const authPass = String(cam.auth_pass || cfg?.camera_default_pass || '');
 
-  let frameBuffer: Buffer = Buffer.alloc(0);
-  let sentFirstFrame = false;
-  let closed = false;
-  let responseBlocked = false;
-  const frameTimeout = setTimeout(() => {
-    if (sentFirstFrame || closed) return;
-    res.status(504).json({ error: 'Aucune image reçue. Vérifiez le réseau local, l’adresse RTSP et le compte caméra Tapo.' });
-    child.kill('SIGTERM');
-  }, 12_000);
+  let clientClosed = false;
+  let activeChild: ReturnType<typeof startCameraMjpegStream> | null = null;
+  let pollingTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    clearTimeout(frameTimeout);
-    if (!child.killed) child.kill('SIGTERM');
+  const cleanupAll = () => {
+    if (clientClosed) return;
+    clientClosed = true;
+    if (pollingTimer) {
+      clearTimeout(pollingTimer);
+      pollingTimer = null;
+    }
+    if (activeChild && !activeChild.killed) {
+      activeChild.kill('SIGTERM');
+    }
   };
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Accel-Buffering', 'no');
-  res.on('drain', () => { responseBlocked = false; });
-  res.on('close', cleanup);
+  res.on('close', cleanupAll);
+  req.on('close', cleanupAll);
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    if (closed) return;
-    frameBuffer = frameBuffer.length === 0 ? chunk : Buffer.concat([frameBuffer, chunk]);
-
-    while (!closed) {
-      const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
-      if (start < 0) {
-        frameBuffer = frameBuffer.subarray(Math.max(0, frameBuffer.length - 1));
+  const tryStreamCandidate = (streamUrl: string, transport: 'tcp' | 'udp'): Promise<{ streamed: boolean; stderr: string }> =>
+    new Promise((resolve) => {
+      if (clientClosed) {
+        resolve({ streamed: false, stderr: '' });
         return;
       }
-      if (start > 0) frameBuffer = frameBuffer.subarray(start);
-      const end = frameBuffer.indexOf(Buffer.from([0xff, 0xd9]), 2);
-      if (end < 0) {
-        if (frameBuffer.length > 8 * 1024 * 1024) frameBuffer = frameBuffer.subarray(-1);
+      let child: ReturnType<typeof startCameraMjpegStream>;
+      try {
+        child = startCameraMjpegStream({ streamUrl, authUser, authPass, transport });
+      } catch (err) {
+        resolve({ streamed: false, stderr: err instanceof Error ? err.message : '' });
         return;
       }
 
-      const jpeg = frameBuffer.subarray(0, end + 2);
-      frameBuffer = frameBuffer.subarray(end + 2);
-      if (responseBlocked) continue;
+      activeChild = child;
+      let frameBuffer: Buffer = Buffer.alloc(0);
+      let sentFirstFrame = false;
+      let settled = false;
+      let stderrText = '';
+      let responseBlocked = false;
 
-      if (!sentFirstFrame) {
-        sentFirstFrame = true;
-        clearTimeout(frameTimeout);
-        res.writeHead(200, {
-          'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
-          Connection: 'keep-alive',
-        });
+      const finishAttempt = (streamed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(firstFrameTimeout);
+        if (activeChild === child) activeChild = null;
+        if (!streamed && !child.killed) {
+          child.kill('SIGTERM');
+        }
+        resolve({ streamed, stderr: stderrText });
+      };
+
+      const firstFrameTimeout = setTimeout(() => {
+        if (!sentFirstFrame) {
+          finishAttempt(false);
+        }
+      }, 7_500);
+
+      const onDrain = () => {
+        responseBlocked = false;
+      };
+      res.on('drain', onDrain);
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderrText.length < 4096) {
+          stderrText += chunk.toString('utf8');
+        }
+      });
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (clientClosed) return;
+        frameBuffer = frameBuffer.length === 0 ? chunk : Buffer.concat([frameBuffer, chunk]);
+
+        while (!clientClosed) {
+          const start = frameBuffer.indexOf(Buffer.from([0xff, 0xd8]));
+          if (start < 0) {
+            frameBuffer = frameBuffer.subarray(Math.max(0, frameBuffer.length - 1));
+            return;
+          }
+          if (start > 0) frameBuffer = frameBuffer.subarray(start);
+          const end = frameBuffer.indexOf(Buffer.from([0xff, 0xd9]), 2);
+          if (end < 0) {
+            if (frameBuffer.length > 8 * 1024 * 1024) frameBuffer = frameBuffer.subarray(-1);
+            return;
+          }
+
+          const jpeg = frameBuffer.subarray(0, end + 2);
+          frameBuffer = frameBuffer.subarray(end + 2);
+          if (responseBlocked) continue;
+
+          if (!sentFirstFrame) {
+            sentFirstFrame = true;
+            clearTimeout(firstFrameTimeout);
+            if (!res.headersSent) {
+              res.writeHead(200, {
+                'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+                Connection: 'keep-alive',
+              });
+            }
+          }
+          const wroteHeader = res.write(
+            `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+          );
+          const wroteFrame = res.write(jpeg);
+          const wroteSeparator = res.write('\r\n');
+          responseBlocked = !wroteHeader || !wroteFrame || !wroteSeparator;
+        }
+      });
+
+      child.once('error', () => {
+        res.off('drain', onDrain);
+        if (sentFirstFrame && !res.writableEnded) {
+          res.end();
+        }
+        finishAttempt(sentFirstFrame);
+      });
+
+      child.once('close', () => {
+        res.off('drain', onDrain);
+        if (sentFirstFrame && !res.writableEnded) {
+          res.end();
+        }
+        finishAttempt(sentFirstFrame);
+      });
+    });
+
+  const candidates = buildCameraRtspCandidates(configuredStreamUrl, ipAddress);
+  const preferSub = req.query.quality === 'sub';
+  if (preferSub && candidates.length > 2) {
+    // Move substream candidates to the front when ?quality=sub is requested
+    const primaryUrl = candidates[0].streamUrl;
+    candidates.sort((a, b) => {
+      const aSub = a.streamUrl !== primaryUrl ? 0 : 1;
+      const bSub = b.streamUrl !== primaryUrl ? 0 : 1;
+      return aSub - bSub;
+    });
+  }
+
+  let lastStderr = '';
+  let stopProbingRtsp = false;
+  const triedUrls = new Set<string>();
+
+  for (const candidate of candidates) {
+    if (clientClosed || stopProbingRtsp) break;
+    triedUrls.add(candidate.streamUrl);
+    const attempt = await tryStreamCandidate(candidate.streamUrl, candidate.transport);
+    if (attempt.streamed || clientClosed) {
+      return;
+    }
+    if (attempt.stderr) {
+      lastStderr = attempt.stderr;
+      const classified = classifyCameraFfmpegError(attempt.stderr, Boolean(authUser));
+      if (classified.isAuthError || classified.isNetworkUnreachable) {
+        stopProbingRtsp = true;
       }
-      const wroteHeader = res.write(
-        `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
-      );
-      const wroteFrame = res.write(jpeg);
-      const wroteSeparator = res.write('\r\n');
-      responseBlocked = !wroteHeader || !wroteFrame || !wroteSeparator;
     }
+  }
+
+  // If primary RTSP paths failed (and it's not 401/unreachable), try ONVIF discovery for real RTSP/snapshot URIs
+  let discoveredSnapshotUrl = snapshotUrl;
+  if (!clientClosed && !stopProbingRtsp && net.isIPv4(ipAddress)) {
+    const onvif = await discoverOnvifStreamUri(ipAddress, authUser, authPass).catch(() => ({
+      streamUrl: '',
+      snapshotUrl: '',
+    }));
+    if (onvif.snapshotUrl && !discoveredSnapshotUrl) {
+      discoveredSnapshotUrl = onvif.snapshotUrl;
+    }
+    if (onvif.streamUrl && !triedUrls.has(onvif.streamUrl) && !clientClosed) {
+      for (const transport of ['tcp', 'udp'] as const) {
+        if (clientClosed) break;
+        const attempt = await tryStreamCandidate(onvif.streamUrl, transport);
+        if (attempt.streamed || clientClosed) {
+          return;
+        }
+        if (attempt.stderr) {
+          lastStderr = attempt.stderr;
+          const classified = classifyCameraFfmpegError(attempt.stderr, Boolean(authUser));
+          if (classified.isAuthError || classified.isNetworkUnreachable) {
+            stopProbingRtsp = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (clientClosed) return;
+
+  // Fallback to live HTTP JPEG snapshot MJPEG loop if available
+  const firstSnap = await grabCameraLiveJpeg({
+    ipAddress,
+    streamUrl: candidates.length === 0 ? configuredStreamUrl : '',
+    snapshotUrl: discoveredSnapshotUrl,
+    authUser,
+    authPass,
   });
 
-  child.once('error', () => {
-    if (!sentFirstFrame && !res.headersSent) {
-      clearTimeout(frameTimeout);
-      res.status(502).json({ error: 'Impossible de démarrer FFmpeg pour le flux caméra.' });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-    cleanup();
-  });
-  child.once('close', () => {
-    if (!sentFirstFrame && !res.headersSent && !closed) {
-      clearTimeout(frameTimeout);
-      res.status(502).json({ error: 'Le flux RTSP caméra ne répond pas.' });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-    cleanup();
-  });
+  if (firstSnap.buffer && !clientClosed) {
+    res.writeHead(200, {
+      'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+      Connection: 'keep-alive',
+    });
+    const sendFrame = (buf: Buffer) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`);
+      res.write(buf);
+      res.write('\r\n');
+    };
+    sendFrame(firstSnap.buffer);
+
+    const loopSnap = async () => {
+      if (clientClosed || res.writableEnded) return;
+      const next = await grabCameraLiveJpeg({
+        ipAddress,
+        streamUrl: '',
+        snapshotUrl: discoveredSnapshotUrl,
+        authUser,
+        authPass,
+      }).catch(() => ({ buffer: null }));
+      if (next.buffer && !clientClosed) {
+        sendFrame(next.buffer);
+      }
+      if (!clientClosed && !res.writableEnded) {
+        pollingTimer = setTimeout(() => void loopSnap(), 850);
+      }
+    };
+    pollingTimer = setTimeout(() => void loopSnap(), 850);
+    return;
+  }
+
+  if (!res.headersSent && !clientClosed) {
+    const classified = classifyCameraFfmpegError(lastStderr, Boolean(authUser));
+    const reason =
+      candidates.length === 0 && !discoveredSnapshotUrl
+        ? 'Aucun flux RTSP configuré. Ajoutez l’adresse RTSP et le compte caméra dans les paramètres.'
+        : lastStderr
+        ? classified.message
+        : firstSnap.reason || classified.message;
+    res.status(424).json({ error: reason });
+  }
 });
 
 app.get('/api/cameras/recordings', requireAuth, requireAdmin, (_req, res) => {
@@ -2233,8 +2527,13 @@ app.get('/api/integrations', requireAuth, (_req, res) => {
 
 app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
   const current = db.prepare('SELECT * FROM integrations_config WHERE id = 1').get() as Record<string, unknown>;
-  const tapoEmail = typeof req.body?.tapoEmail === 'string' ? req.body.tapoEmail.trim().slice(0, 120) : String(current.tapo_email || '');
-  const tapoPassword = req.body?.clearTapo
+  const clearTapo = Boolean(req.body?.clearTapo);
+  const tapoEmail = clearTapo
+    ? ''
+    : typeof req.body?.tapoEmail === 'string'
+      ? req.body.tapoEmail.trim().slice(0, 120)
+      : String(current.tapo_email || '');
+  const tapoPassword = clearTapo
     ? ''
     : typeof req.body?.tapoPassword === 'string' && req.body.tapoPassword.length > 0
       ? req.body.tapoPassword.slice(0, 128)
@@ -2302,9 +2601,11 @@ app.put('/api/integrations', requireAuth, (req: AuthenticatedRequest, res) => {
 
   db.prepare(`
     UPDATE integrations_config
-    SET tapo_email = ?, tapo_password = ?, camera_default_user = ?, camera_default_pass = ?, updated_at = datetime('now')
+    SET tapo_email = ?, tapo_password = ?, camera_default_user = ?, camera_default_pass = ?,
+        last_tapo_sync_at = CASE WHEN ? = 1 THEN NULL ELSE last_tapo_sync_at END,
+        updated_at = datetime('now')
     WHERE id = 1
-  `).run(tapoEmail, tapoPassword, cameraDefaultUser, cameraDefaultPass);
+  `).run(tapoEmail, tapoPassword, cameraDefaultUser, cameraDefaultPass, clearTapo ? 1 : 0);
   db.prepare(`
     INSERT INTO home_assistant_config (id, base_url, access_token, updated_at)
     VALUES (1, ?, ?, datetime('now'))
@@ -2395,6 +2696,143 @@ app.post('/api/integrations/alexa/devices/:serialNumber/command', requireAuth, a
   } catch (error) {
     res.status(502).json({
       error: error instanceof Error ? error.message : 'La commande Alexa a échoué.',
+    });
+  }
+});
+
+app.get('/api/integrations/alexa/smarthome', requireAuth, async (_req, res) => {
+  try {
+    const devices = await getAlexaSmarthomeDevices();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(devices);
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'Impossible de lire les appareils Smart Home Amazon Alexa.',
+    });
+  }
+});
+
+app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const smartDevices = await discoverAlexaSmarthomeDevices();
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    if (req.body?.importToDevices !== false) {
+      const existingRows = db.prepare('SELECT id, name, external_id FROM devices').all() as Array<{
+        id: number;
+        name: string;
+        external_id: string;
+      }>;
+      const normalize = (s: string) => s.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+      for (const sd of smartDevices) {
+        if (!sd.enabled) continue;
+        const mappedCat: DeviceCategory = sd.category === 'bulb' ? 'bulb' : 'plug';
+        const match = existingRows.find(
+          (r) =>
+            (r.external_id && (r.external_id === sd.entityId || r.external_id === sd.applianceId)) ||
+            normalize(r.name) === normalize(sd.name)
+        );
+        if (match) {
+          db.prepare(`
+            UPDATE devices
+            SET is_on = COALESCE(?, is_on),
+                brightness = COALESCE(?, brightness),
+                color_temp = COALESCE(?, color_temp),
+                status = ?,
+                external_id = CASE WHEN external_id = '' THEN ? ELSE external_id END,
+                updated_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            typeof sd.isOn === 'boolean' ? (sd.isOn ? 1 : 0) : null,
+            typeof sd.brightness === 'number' ? sd.brightness : null,
+            typeof sd.colorTemp === 'number' ? sd.colorTemp : null,
+            sd.online ? 'online' : 'offline',
+            sd.entityId,
+            match.id
+          );
+          updatedCount++;
+        } else {
+          db.prepare(`
+            INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness, color_temp, signal_dbm, wifi_band, source, external_id, model)
+            VALUES (?, 'alexa', ?, 'Alexa Smart Home', 'Alexa Cloud', 'ALEXA-CLOUD', ?, ?, ?, ?, ?, -42, 'Cloud Alexa', 'manual', ?, ?)
+          `).run(
+            sd.name.slice(0, 80),
+            mappedCat,
+            sd.online ? 'online' : 'offline',
+            sd.isOn ? 1 : 0,
+            sd.isOn ? (mappedCat === 'bulb' ? 7.5 : 18.0) : 0.3,
+            sd.brightness ?? 100,
+            sd.colorTemp ?? 4000,
+            sd.entityId,
+            (sd.model || sd.manufacturer || 'Alexa Smart Home').slice(0, 60)
+          );
+          addedCount++;
+        }
+      }
+      broadcastEvent('devices:reload', { alexaSynced: smartDevices.length });
+    }
+
+    logActivity(
+      req.user!.username,
+      req.user!.clientPlatform,
+      'Alexa',
+      `Découverte Alexa Smart Home : ${smartDevices.length} appareil(s) (${addedCount} ajouté(s), ${updatedCount} mis à jour).`
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ devices: smartDevices, addedCount, updatedCount });
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'Impossible de découvrir les appareils Alexa Smart Home.',
+    });
+  }
+});
+
+app.post('/api/integrations/alexa/smarthome/:entityId/control', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const entityId = decodeURIComponent(String(req.params.entityId || '')).trim();
+  if (!entityId || entityId.length > 220) {
+    res.status(400).json({ error: 'Identifiant d’appareil Alexa Smart Home invalide.' });
+    return;
+  }
+  const patch: { isOn?: boolean; brightness?: number; colorTemp?: number } = {};
+  if (typeof req.body?.isOn === 'boolean') patch.isOn = req.body.isOn;
+  if (typeof req.body?.brightness === 'number' && Number.isFinite(req.body.brightness)) {
+    patch.brightness = Math.max(1, Math.min(100, Math.round(req.body.brightness)));
+  }
+  if (typeof req.body?.colorTemp === 'number' && Number.isFinite(req.body.colorTemp)) {
+    patch.colorTemp = Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp)));
+  }
+  if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number' && typeof patch.colorTemp !== 'number') {
+    res.status(400).json({ error: 'Aucune commande fournie.' });
+    return;
+  }
+
+  try {
+    await controlAlexaSmarthomeDevice(entityId, patch);
+    const syncedRow = db.prepare('SELECT id FROM devices WHERE external_id = ?').get(entityId) as { id: number } | undefined;
+    if (syncedRow) {
+      db.prepare(`
+        UPDATE devices
+        SET is_on = COALESCE(?, is_on),
+            brightness = COALESCE(?, brightness),
+            color_temp = COALESCE(?, color_temp),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        typeof patch.isOn === 'boolean' ? (patch.isOn ? 1 : 0) : typeof patch.brightness === 'number' ? 1 : null,
+        patch.brightness ?? null,
+        patch.colorTemp ?? null,
+        syncedRow.id
+      );
+      const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(syncedRow.id) as Record<string, unknown>);
+      broadcastEvent('device:updated', updated);
+    }
+    logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `Commande Alexa Smart Home appliquée (${entityId.slice(0, 24)}).`);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'La commande Alexa Smart Home a échoué.',
     });
   }
 });
@@ -2624,7 +3062,7 @@ app.get('/api/routines', requireAuth, (_req, res) => {
   );
 });
 
-app.post('/api/routines/:id/run', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/routines/:id/run', requireAuth, async (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   const routine = db.prepare('SELECT * FROM alexa_routines WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   if (!routine) {
@@ -2632,15 +3070,58 @@ app.post('/api/routines/:id/run', requireAuth, (req: AuthenticatedRequest, res) 
     return;
   }
 
+  const routineName = String(routine.name);
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  const targetPatches: Array<{ row: Record<string, unknown>; patch: { isOn?: boolean; brightness?: number } }> = [];
+  if (routineName.includes('Cinéma')) {
+    const salonBulbs = db.prepare("SELECT * FROM devices WHERE name LIKE '%Salon%' AND category = 'bulb'").all() as Record<string, unknown>[];
+    for (const row of salonBulbs) targetPatches.push({ row, patch: { isOn: true, brightness: 20 } });
+    const homeCinema = db.prepare("SELECT * FROM devices WHERE name LIKE '%Home Cinéma%'").all() as Record<string, unknown>[];
+    for (const row of homeCinema) targetPatches.push({ row, patch: { isOn: true } });
+  } else if (routineName.includes('Départ')) {
+    const allBulbs = db.prepare("SELECT * FROM devices WHERE category = 'bulb'").all() as Record<string, unknown>[];
+    for (const row of allBulbs) targetPatches.push({ row, patch: { isOn: false } });
+  } else if (routineName.includes('Nuit')) {
+    const salonBulbs = db.prepare("SELECT * FROM devices WHERE room = 'Salon' AND category = 'bulb'").all() as Record<string, unknown>[];
+    for (const row of salonBulbs) targetPatches.push({ row, patch: { isOn: false } });
+  }
+
+  // Trigger real physical devices where applicable
+  await Promise.allSettled(
+    targetPatches.map(({ row, patch }) =>
+      controlPhysicalDevice({
+        source: (row.source as DeviceSource) || 'manual',
+        brand: row.brand as DeviceBrand,
+        category: row.category as DeviceCategory,
+        ipAddress: String(row.ip_address || ''),
+        macAddress: String(row.mac_address || ''),
+        externalId: String(row.external_id || ''),
+        deviceName: String(row.name || ''),
+        model: String(row.model || ''),
+        tapoEmail: cfg?.tapo_email || '',
+        tapoPassword: cfg?.tapo_password || '',
+        patch,
+      })
+    )
+  );
+
+  if (isAlexaConfigured() && routine.echo_device) {
+    void speakOnAlexaDevice(String(routine.echo_device), `Routine ${routineName} activée`).catch(() => {});
+  }
+
   const runTxn = db.transaction(() => {
     db.prepare("UPDATE alexa_routines SET last_run_at = datetime('now') WHERE id = ?").run(id);
-    if (String(routine.name).includes('Cinéma')) {
+    if (routineName.includes('Cinéma')) {
       db.prepare("UPDATE devices SET is_on = 1, brightness = 20, power_watts = 2.1, updated_at = datetime('now') WHERE name LIKE '%Salon%' AND category = 'bulb'").run();
       db.prepare("UPDATE devices SET is_on = 1, power_watts = 64.2, updated_at = datetime('now') WHERE name LIKE '%Home Cinéma%'").run();
-    } else if (String(routine.name).includes('Départ')) {
+    } else if (routineName.includes('Départ')) {
       db.prepare("UPDATE devices SET is_on = 0, power_watts = 0.3, updated_at = datetime('now') WHERE category = 'bulb'").run();
       db.prepare("UPDATE devices SET motion_enabled = 1, updated_at = datetime('now') WHERE brand = 'camera'").run();
-    } else if (String(routine.name).includes('Nuit')) {
+    } else if (routineName.includes('Nuit')) {
       db.prepare("UPDATE devices SET is_on = 0, power_watts = 0.3, updated_at = datetime('now') WHERE room = 'Salon' AND category = 'bulb'").run();
       db.prepare("UPDATE devices SET night_mode = 1, updated_at = datetime('now') WHERE brand = 'camera'").run();
     }
@@ -4084,6 +4565,7 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`SysNest local server listening on http://0.0.0.0:${PORT}`);
+    initAlexaAutoReconnect();
   });
 }
 

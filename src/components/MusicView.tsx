@@ -193,18 +193,12 @@ export const MusicView: React.FC<MusicViewProps> = ({
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
           <div className="flex items-center gap-4 min-w-0">
             <div className="w-20 h-20 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-hidden shrink-0">
-              {activeTrack.coverUrl ? (
-                <img
-                  src={activeTrack.coverUrl}
-                  alt={activeTrack.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-slate-400">
-                  <Music className="w-7 h-7" />
-                </div>
-              )}
+              <img
+                src={activeTrack.coverUrl || '/assets/aistudio/image_21c3759d_b0f78f72.jpg'}
+                alt={activeTrack.title}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
             </div>
             <div className="min-w-0">
               <div className="text-xs text-sky-700 dark:text-sky-400 font-medium">

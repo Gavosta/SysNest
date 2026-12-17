@@ -55,6 +55,7 @@ import type {
   ContainerMonitor,
   DashboardAnalytics,
   AlexaRemoteDevice,
+  AlexaSmarthomeDevice,
   HomeDevice,
   IntegrationsStatus,
   PlayOnMonitoring,
@@ -607,10 +608,13 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   } | null>(null);
   const [streamBridgeError, setStreamBridgeError] = useState('');
   const [alexaDevices, setAlexaDevices] = useState<AlexaRemoteDevice[]>([]);
+  const [alexaSmarthomeDevices, setAlexaSmarthomeDevices] = useState<AlexaSmarthomeDevice[]>([]);
+  const [controllingSmarthomeId, setControllingSmarthomeId] = useState<string | null>(null);
   const [alexaError, setAlexaError] = useState('');
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
   const [cameraStreamErrors, setCameraStreamErrors] = useState<Record<number, boolean>>({});
+  const [cameraSnapshotFallback, setCameraSnapshotFallback] = useState<Record<number, boolean>>({});
   const [phoneStatusError, setPhoneStatusError] = useState('');
   const enabledWidgetIds = new Set(widgets.map((widget) => widget.widgetId));
 
@@ -669,12 +673,27 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const loadAlexaDevices = useCallback(async () => {
     if (!integrations?.hasAlexaAccount) {
       setAlexaDevices([]);
+      setAlexaSmarthomeDevices([]);
       setAlexaError('');
       return;
     }
     try {
-      setAlexaDevices(await apiFetch<AlexaRemoteDevice[]>('/api/integrations/alexa/devices', token));
-      setAlexaError('');
+      const [echoRes, smartRes] = await Promise.allSettled([
+        apiFetch<AlexaRemoteDevice[]>('/api/integrations/alexa/devices', token),
+        apiFetch<AlexaSmarthomeDevice[]>('/api/integrations/alexa/smarthome', token),
+      ]);
+      if (echoRes.status === 'fulfilled') {
+        setAlexaDevices(echoRes.value);
+      }
+      if (smartRes.status === 'fulfilled') {
+        setAlexaSmarthomeDevices(smartRes.value);
+      }
+      if (echoRes.status === 'rejected' && smartRes.status === 'rejected') {
+        const msg = echoRes.reason instanceof Error ? echoRes.reason.message : 'Appareils Alexa indisponibles.';
+        setAlexaError(msg);
+      } else {
+        setAlexaError('');
+      }
     } catch (cause) {
       setAlexaError(cause instanceof Error ? cause.message : 'Appareils Alexa indisponibles.');
     }
@@ -780,6 +799,33 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     }
   }
 
+  async function toggleAlexaSmarthomeDevice(device: AlexaSmarthomeDevice) {
+    const nextPower = !(device.isOn ?? false);
+    setControllingSmarthomeId(device.entityId);
+    setAlexaError('');
+    try {
+      const res = await apiFetch<{ ok: boolean; power?: boolean }>(
+        `/api/integrations/alexa/smarthome/${encodeURIComponent(device.entityId)}/control`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({ power: nextPower }),
+        }
+      );
+      setAlexaSmarthomeDevices((current) =>
+        current.map((entry) =>
+          entry.entityId === device.entityId
+            ? { ...entry, isOn: typeof res.power === 'boolean' ? res.power : nextPower }
+            : entry
+        )
+      );
+    } catch (cause) {
+      setAlexaError(cause instanceof Error ? cause.message : `Impossible de commander ${device.name}.`);
+    } finally {
+      setControllingSmarthomeId(null);
+    }
+  }
+
   const roomNames = [...new Set(devices.map((device) => device.room.trim()).filter((room) => room && room !== 'Tout' && room !== 'Serveur'))]
     .sort((left, right) => left.localeCompare(right, 'fr'));
   const roomDevices = selectedRoom === 'Tout' || selectedRoom === 'Serveur'
@@ -790,7 +836,12 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     return !query || `${device.name} ${device.room} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
   });
   const cameras = matchingDevices.filter((device) => device.brand === 'camera');
-  const smartDevices = matchingDevices.filter((device) => device.brand === 'tapo' || device.brand === 'tplink');
+  const smartDevices = matchingDevices.filter(
+    (device) =>
+      device.brand === 'tapo' ||
+      device.brand === 'tplink' ||
+      (device.brand === 'alexa' && (device.category === 'plug' || device.category === 'bulb'))
+  );
   const sortedWifiClients = [...(wifiTraffic?.devices ?? [])].sort((a, b) =>
     ((b.downloadMbps ?? 0) + (b.uploadMbps ?? 0)) - ((a.downloadMbps ?? 0) + (a.uploadMbps ?? 0))
   );
@@ -809,8 +860,9 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     if (`${widget.title} ${definition?.label ?? ''}`.toLocaleLowerCase('fr').includes(query)) return true;
     if (roomScopedWidgetIds.has(widget.widgetId) && matchingDevices.length > 0) return true;
     if (widget.widgetId === 'network' && filteredWifiClients.length > 0) return true;
-    return widget.widgetId === 'alexa' && alexaDevices.some((device) =>
-      device.name.toLocaleLowerCase('fr').includes(query)
+    return widget.widgetId === 'alexa' && (
+      alexaDevices.some((device) => device.name.toLocaleLowerCase('fr').includes(query)) ||
+      alexaSmarthomeDevices.some((device) => device.name.toLocaleLowerCase('fr').includes(query))
     );
   });
 
@@ -997,11 +1049,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                     {smartDevices.length ? smartDevices.slice(0, 5).map((device) => (
                       <div key={device.id} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
                         <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}<span className="ml-1 text-slate-400">{device.room}</span></span>
-                        <button type="button" disabled={device.status !== 'online' || controllingDeviceId !== null} onClick={() => void toggleDevice(device)} className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'}`}>
+                        <button type="button" disabled={controllingDeviceId !== null} onClick={() => void toggleDevice(device)} className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'}`}>
                           {controllingDeviceId === device.id ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
                         </button>
                       </div>
-                    )) : <p className="text-xs text-slate-500">Aucun appareil Tapo/TP-Link détecté.</p>}
+                    )) : <p className="text-xs text-slate-500">Aucun appareil Tapo / TP-Link / Alexa détecté.</p>}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer les appareils →</button>
                   </div>
                 );
@@ -1015,35 +1067,46 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                     </div>
                     {cameras.length ? (
                       <div className="grid grid-cols-2 gap-2">
-                        {cameras.slice(0, 4).map((camera) => (
-                          <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
-                            <img
-                              src={`/api/cameras/${camera.id}/live.mjpg?token=${encodeURIComponent(token)}`}
-                              alt={`Aperçu de ${camera.name}`}
-                              loading="lazy"
-                              className="h-full w-full object-cover transition-opacity group-hover:opacity-80"
-                              onError={(event) => {
-                                setCameraStreamErrors((current) => (
-                                  current[camera.id] ? current : { ...current, [camera.id]: true }
-                                ));
-                              }}
-                              onLoad={() => {
-                                setCameraStreamErrors((current) => {
-                                  if (!current[camera.id]) return current;
-                                  const next = { ...current };
-                                  delete next[camera.id];
-                                  return next;
-                                });
-                              }}
-                            />
-                            {cameraStreamErrors[camera.id] && (
-                              <span className="absolute inset-0 grid place-items-center bg-slate-950/85 px-3 text-center text-[10px] text-red-200">
-                                Flux indisponible — vérifiez le RTSP et le compte caméra
-                              </span>
-                            )}
-                            <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 p-2 text-[11px] font-medium text-white">{camera.name}</span>
-                          </button>
-                        ))}
+                        {cameras.slice(0, 4).map((camera) => {
+                          const useSnapshotFallback = Boolean(cameraSnapshotFallback[camera.id]);
+                          return (
+                            <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
+                              <img
+                                src={
+                                  useSnapshotFallback
+                                    ? `/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}`
+                                    : `/api/cameras/${camera.id}/live.mjpg?token=${encodeURIComponent(token)}`
+                                }
+                                alt={`Aperçu de ${camera.name}`}
+                                loading="lazy"
+                                className="h-full w-full object-cover transition-opacity group-hover:opacity-80"
+                                onError={() => {
+                                  if (!useSnapshotFallback) {
+                                    setCameraSnapshotFallback((current) => ({ ...current, [camera.id]: true }));
+                                    return;
+                                  }
+                                  setCameraStreamErrors((current) => (
+                                    current[camera.id] ? current : { ...current, [camera.id]: true }
+                                  ));
+                                }}
+                                onLoad={() => {
+                                  setCameraStreamErrors((current) => {
+                                    if (!current[camera.id]) return current;
+                                    const next = { ...current };
+                                    delete next[camera.id];
+                                    return next;
+                                  });
+                                }}
+                              />
+                              {cameraStreamErrors[camera.id] && (
+                                <span className="absolute inset-0 grid place-items-center bg-slate-950/85 px-3 text-center text-[10px] text-red-200">
+                                  Flux indisponible — vérifiez le RTSP et le compte caméra
+                                </span>
+                              )}
+                              <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 p-2 text-[11px] font-medium text-white">{camera.name}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     ) : <p className="text-xs text-slate-500">Aucune caméra enregistrée.</p>}
                   </div>
@@ -1053,17 +1116,47 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                 content = (
                   <div className="space-y-3">
                     {!integrations?.hasAlexaAccount ? (
-                      <p className="text-xs text-slate-500">Connectez Amazon Alexa depuis Domotique pour voir vos appareils Echo.</p>
-                    ) : alexaError ? <WidgetError message={alexaError} /> : alexaDevices.length ? (
-                      alexaDevices.slice(0, 5).map((device) => (
-                        <div key={device.serialNumber} className="flex items-center justify-between gap-3 text-xs">
-                          <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}</span>
-                          <span className={device.online ? 'shrink-0 text-emerald-700 dark:text-emerald-400' : 'shrink-0 text-slate-500'}>
-                            {device.online ? 'En ligne' : 'Hors ligne'}
-                          </span>
-                        </div>
-                      ))
-                    ) : <p className="text-xs text-slate-500">Aucun appareil Echo disponible.</p>}
+                      <p className="text-xs text-slate-500">Connectez Amazon Alexa depuis Domotique pour voir et contrôler vos appareils.</p>
+                    ) : (
+                      <>
+                        {alexaError && <WidgetError message={alexaError} />}
+                        {alexaSmarthomeDevices.length > 0 && (
+                          <div className="space-y-2">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Lumières &amp; prises Alexa</p>
+                            {alexaSmarthomeDevices.slice(0, 4).map((device) => (
+                              <div key={device.entityId} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
+                                <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}</span>
+                                <button
+                                  type="button"
+                                  disabled={controllingSmarthomeId !== null}
+                                  onClick={() => void toggleAlexaSmarthomeDevice(device)}
+                                  className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                                    device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {controllingSmarthomeId === device.entityId ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {alexaDevices.length > 0 ? (
+                          <div className="space-y-1.5">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Enceintes Echo</p>
+                            {alexaDevices.slice(0, 4).map((device) => (
+                              <div key={device.serialNumber} className="flex items-center justify-between gap-3 text-xs">
+                                <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}</span>
+                                <span className={device.online ? 'shrink-0 text-emerald-700 dark:text-emerald-400' : 'shrink-0 text-slate-500'}>
+                                  {device.online ? 'En ligne' : 'Hors ligne'}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : alexaSmarthomeDevices.length === 0 && !alexaError ? (
+                          <p className="text-xs text-slate-500">Aucun appareil Alexa disponible.</p>
+                        ) : null}
+                      </>
+                    )}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer Alexa →</button>
                   </div>
                 );

@@ -22,6 +22,7 @@ import type {
   AlexaRemoteDevice,
   AlexaRemoteStatus,
   AlexaRoutine,
+  AlexaSmarthomeDevice,
   DeviceBrand,
   DeviceCategory,
   DeviceSource,
@@ -44,7 +45,8 @@ interface DomoticsViewProps {
     ipAddress: string;
     macAddress: string;
     wifiBand: string;
-  }) => Promise<void>;
+    model?: string;
+  }) => Promise<HomeDevice>;
   onDeleteDevice: (id: number) => Promise<void>;
   onBulkDeleteDevices: (ids: number[]) => Promise<void>;
   onScanNetwork: () => Promise<NetworkScanSummary>;
@@ -59,6 +61,7 @@ interface DomoticsViewProps {
   onSaveIntegrations: (payload: {
     tapoEmail?: string;
     tapoPassword?: string;
+    clearTapo?: boolean;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
     gigaHubHost?: string;
@@ -70,15 +73,28 @@ interface DomoticsViewProps {
   onLoadAlexaStatus: () => Promise<AlexaRemoteStatus>;
   onStartAlexaLogin: (amazonPage: string) => Promise<{ loginUrl: string }>;
   onAlexaCommand: (serialNumber: string, command: AlexaRemoteCommand, value?: number) => Promise<void>;
+  onLoadAlexaSmarthome: () => Promise<AlexaSmarthomeDevice[]>;
+  onDiscoverAlexaSmarthome: () => Promise<{
+    devices: AlexaSmarthomeDevice[];
+    addedCount: number;
+    updatedCount: number;
+  }>;
+  onControlAlexaSmarthome: (
+    entityId: string,
+    patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+  ) => Promise<void>;
+  onRunRoutine: (id: number) => Promise<void>;
   onDisconnectAlexa: () => Promise<void>;
   onLoadGigaHubWifiTraffic: () => Promise<WifiTrafficSummary>;
 }
 
 type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
 
-function formatSourceLabel(source: DeviceSource, model: string): string {
+function formatSourceLabel(source: DeviceSource, model: string, brand?: DeviceBrand): string {
   const base =
-    source === 'tapo_cloud'
+    brand === 'alexa'
+      ? 'Amazon Alexa Smart Home'
+      : source === 'tapo_cloud'
       ? 'Tapo Cloud + LAN'
       : source === 'kasa_lan'
       ? 'TP-Link Kasa LAN'
@@ -86,7 +102,7 @@ function formatSourceLabel(source: DeviceSource, model: string): string {
       ? 'ONVIF Wi-Fi'
       : source === 'lan_scan'
       ? 'Scan Wi-Fi Local'
-      : 'Ajout manuel';
+      : 'Synchronisé / Manuel';
   return model ? `${base} · ${model}` : base;
 }
 
@@ -111,6 +127,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onLoadAlexaStatus,
   onStartAlexaLogin,
   onAlexaCommand,
+  onLoadAlexaSmarthome,
+  onDiscoverAlexaSmarthome,
+  onControlAlexaSmarthome,
+  onRunRoutine,
   onDisconnectAlexa,
   onLoadGigaHubWifiTraffic,
 }) => {
@@ -132,15 +152,21 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [camDefUser, setCamDefUser] = useState(integrations?.cameraDefaultUser || '');
   const [camDefPass, setCamDefPass] = useState('');
   const [syncingTapo, setSyncingTapo] = useState(false);
+  const [controllingDeviceId, setControllingDeviceId] = useState<number | null>(null);
+  const [sliderDrafts, setSliderDrafts] = useState<Record<number, { brightness?: number; colorTemp?: number }>>({});
   const [alexaAmazonPage, setAlexaAmazonPage] = useState('amazon.ca');
   const [alexaRemoteStatus, setAlexaRemoteStatus] = useState<AlexaRemoteStatus | null>(null);
   const [alexaRemoteDevices, setAlexaRemoteDevices] = useState<AlexaRemoteDevice[]>([]);
+  const [alexaSmarthomeDevices, setAlexaSmarthomeDevices] = useState<AlexaSmarthomeDevice[]>([]);
   const [alexaCommandError, setAlexaCommandError] = useState('');
   const [alexaCommandMessage, setAlexaCommandMessage] = useState('');
   const [alexaCommandInFlight, setAlexaCommandInFlight] = useState('');
+  const [alexaDiscovering, setAlexaDiscovering] = useState(false);
   const [alexaLoading, setAlexaLoading] = useState(false);
   const [alexaVolumeValues, setAlexaVolumeValues] = useState<Record<string, number>>({});
+  const [alexaBrightnessDrafts, setAlexaBrightnessDrafts] = useState<Record<string, number>>({});
   const [alexaLoginUrl, setAlexaLoginUrl] = useState('');
+  const [runningRoutineId, setRunningRoutineId] = useState<number | null>(null);
   const [gigaHubHost, setGigaHubHost] = useState(integrations?.gigaHubHost || '192.168.2.1');
   const [gigaHubUsername, setGigaHubUsername] = useState(integrations?.gigaHubUsername || 'admin');
   const [gigaHubPassword, setGigaHubPassword] = useState('');
@@ -152,11 +178,14 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   // Add Device form state
   const [newName, setNewName] = useState('');
   const [newBrand, setNewBrand] = useState<DeviceBrand>('tapo');
-  const [newCategory, setNewCategory] = useState<DeviceCategory>('plug');
+  const [newCategory, setNewCategory] = useState<DeviceCategory>('bulb');
   const [newRoom, setNewRoom] = useState('Salon');
-  const [newIp, setNewIp] = useState('192.168.1.82');
-  const [newMac, setNewMac] = useState('50:91:E3:44:12:90');
+  const [newIp, setNewIp] = useState('');
+  const [newMac, setNewMac] = useState('');
+  const [newModel, setNewModel] = useState('');
   const [newBand, setNewBand] = useState('2.4 GHz');
+  const [addingDevice, setAddingDevice] = useState(false);
+  const [addDeviceError, setAddDeviceError] = useState('');
 
   useEffect(() => {
     const valid = new Set(devices.map((d) => d.id));
@@ -203,9 +232,15 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       setAlexaAmazonPage(status.amazonPage);
       setAlexaLoginUrl(status.loginUrl || '');
       if (status.configured) {
-        setAlexaRemoteDevices(await onLoadAlexaDevices());
+        const [echoDevices, smartDevices] = await Promise.all([
+          onLoadAlexaDevices(),
+          onLoadAlexaSmarthome().catch(() => [] as AlexaSmarthomeDevice[]),
+        ]);
+        setAlexaRemoteDevices(echoDevices);
+        setAlexaSmarthomeDevices(smartDevices);
       } else {
         setAlexaRemoteDevices([]);
+        setAlexaSmarthomeDevices([]);
       }
       if (status.error) setAlexaCommandError(status.error);
     } catch (error) {
@@ -230,11 +265,16 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         setAlexaLoginUrl(status.loginUrl || '');
         if (status.loginState === 'waiting' || (status.configured && !status.connected)) delay = 2500;
         if (status.configured) {
-          const remoteDevices = await onLoadAlexaDevices();
+          const [remoteDevices, smartDevices] = await Promise.all([
+            onLoadAlexaDevices(),
+            onLoadAlexaSmarthome().catch(() => [] as AlexaSmarthomeDevice[]),
+          ]);
           if (!active) return;
           setAlexaRemoteDevices(remoteDevices);
+          setAlexaSmarthomeDevices(smartDevices);
         } else {
           setAlexaRemoteDevices([]);
+          setAlexaSmarthomeDevices([]);
         }
         if (status.error) setAlexaCommandError(status.error);
       } catch (error) {
@@ -249,7 +289,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [filter, onLoadAlexaDevices, onLoadAlexaStatus, alexaRemoteStatus?.loginState]);
+  }, [filter, onLoadAlexaDevices, onLoadAlexaSmarthome, onLoadAlexaStatus, alexaRemoteStatus?.loginState]);
 
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) =>
@@ -259,7 +299,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     d.ipAddress.toLowerCase().includes(query) ||
     d.model.toLowerCase().includes(query);
 
-  const tapoDevices = devices.filter((d) => d.brand === 'tapo' && matchesSearch(d));
+  const tapoDevices = devices.filter(
+    (d) =>
+      (d.brand === 'tapo' ||
+        ((d.brand === 'tplink' || d.brand === 'alexa') &&
+          (d.category === 'plug' || d.category === 'bulb' || d.category === 'sensor'))) &&
+      matchesSearch(d)
+  );
   const networkDevices = devices.filter(
     (d) =>
       (d.brand === 'tplink' ||
@@ -352,6 +398,29 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     }
   }
 
+  async function handleDisconnectTapo() {
+    if (!window.confirm('Déconnecter votre compte TP-Link Tapo de SysNest?')) return;
+    setSyncingTapo(true);
+    setSyncMessage(null);
+    try {
+      await onSaveIntegrations({ clearTapo: true });
+      setTapoEmail('');
+      setTapoPassword('');
+      setShowTapoModal(false);
+      setSyncMessage({
+        type: 'ok',
+        text: 'Compte TP-Link Tapo déconnecté.',
+      });
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible de déconnecter Tapo.',
+      });
+    } finally {
+      setSyncingTapo(false);
+    }
+  }
+
   async function handleAlexaLogin() {
     setAlexaLoading(true);
     setAlexaCommandError('');
@@ -396,6 +465,66 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     }
   }
 
+  async function handleDiscoverAlexaSmarthome() {
+    setAlexaDiscovering(true);
+    setAlexaCommandError('');
+    setAlexaCommandMessage('');
+    try {
+      const res = await onDiscoverAlexaSmarthome();
+      setAlexaSmarthomeDevices(res.devices);
+      setAlexaCommandMessage(
+        `Découverte Alexa terminée : ${res.devices.length} appareil(s) Smart Home détecté(s) (${res.addedCount} ajouté(s), ${res.updatedCount} mis à jour).`
+      );
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'Impossible de découvrir les appareils Alexa.');
+    } finally {
+      setAlexaDiscovering(false);
+    }
+  }
+
+  async function handleControlAlexaSmarthome(
+    device: AlexaSmarthomeDevice,
+    patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+  ) {
+    setAlexaCommandInFlight(`smarthome:${device.entityId}`);
+    setAlexaCommandError('');
+    setAlexaCommandMessage('');
+    try {
+      await onControlAlexaSmarthome(device.entityId, patch);
+      setAlexaSmarthomeDevices((prev) =>
+        prev.map((item) =>
+          item.entityId === device.entityId
+            ? {
+                ...item,
+                isOn: typeof patch.isOn === 'boolean' ? patch.isOn : typeof patch.brightness === 'number' ? true : item.isOn,
+                brightness: typeof patch.brightness === 'number' ? patch.brightness : item.brightness,
+                colorTemp: typeof patch.colorTemp === 'number' ? patch.colorTemp : item.colorTemp,
+              }
+            : item
+        )
+      );
+      setAlexaCommandMessage(`${device.name} mis à jour via Alexa.`);
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : `Impossible de commander ${device.name}.`);
+    } finally {
+      setAlexaCommandInFlight('');
+    }
+  }
+
+  async function handleRunRoutineClick(id: number, name: string) {
+    setRunningRoutineId(id);
+    setAlexaCommandError('');
+    setAlexaCommandMessage('');
+    try {
+      await onRunRoutine(id);
+      setAlexaCommandMessage(`Routine « ${name} » exécutée.`);
+    } catch (error) {
+      setAlexaCommandError(error instanceof Error ? error.message : 'Impossible d’exécuter cette routine.');
+    } finally {
+      setRunningRoutineId(null);
+    }
+  }
+
   async function handleAlexaDisconnect() {
     if (!window.confirm('Déconnecter le compte Amazon Alexa de SysNest?')) return;
     setAlexaLoading(true);
@@ -404,6 +533,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       await onDisconnectAlexa();
       setAlexaRemoteStatus(null);
       setAlexaRemoteDevices([]);
+      setAlexaSmarthomeDevices([]);
       setAlexaLoginUrl('');
     } catch (error) {
       setAlexaCommandError(error instanceof Error ? error.message : 'Impossible de déconnecter Alexa.');
@@ -460,18 +590,38 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
 
   async function handleAddSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!newName.trim()) return;
-    await onCreateDevice({
-      name: newName.trim(),
-      brand: newBrand,
-      category: newCategory,
-      room: newRoom.trim() || 'Salon',
-      ipAddress: newIp.trim() || '192.168.1.90',
-      macAddress: newMac.trim() || '00:11:22:33:44:55',
-      wifiBand: newBand,
-    });
-    setNewName('');
-    setShowAddModal(false);
+    if (!newName.trim() || addingDevice) return;
+    setAddingDevice(true);
+    setAddDeviceError('');
+    setSyncMessage(null);
+    try {
+      const created = await onCreateDevice({
+        name: newName.trim(),
+        brand: newBrand,
+        category: newCategory,
+        room: newRoom.trim() || 'Salon',
+        ipAddress: newIp.trim(),
+        macAddress: newMac.trim(),
+        wifiBand: newBand,
+        model: newModel.trim(),
+      });
+      setSyncMessage({
+        type: 'ok',
+        text: `Appareil « ${created.name} » ajouté (${created.syncDetail || formatSourceLabel(created.source, created.model, created.brand)}).`,
+      });
+      if (alexaRemoteStatus?.configured) {
+        onLoadAlexaSmarthome().then(setAlexaSmarthomeDevices).catch(() => {});
+      }
+      setNewName('');
+      setNewIp('');
+      setNewMac('');
+      setNewModel('');
+      setShowAddModal(false);
+    } catch (err) {
+      setAddDeviceError(err instanceof Error ? err.message : 'Impossible d’ajouter cet appareil.');
+    } finally {
+      setAddingDevice(false);
+    }
   }
 
   async function handleSaveDeviceName(id: number) {
@@ -492,6 +642,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
 
   async function handleDeviceControl(id: number, patch: Partial<HomeDevice>) {
     setSyncMessage(null);
+    setControllingDeviceId(id);
     try {
       await onUpdateDevice(id, patch);
     } catch (err) {
@@ -499,6 +650,8 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         type: 'error',
         text: err instanceof Error ? err.message : 'La commande de l’appareil a échoué.',
       });
+    } finally {
+      setControllingDeviceId((current) => (current === id ? null : current));
     }
   }
 
@@ -539,7 +692,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 text-xs font-medium rounded-lg transition-colors cursor-pointer"
             >
               <KeyRound className="w-3.5 h-3.5" />
-              <span>{integrations?.hasTapoPassword ? 'Compte Tapo lié' : 'Connecter compte TP-Link Tapo'}</span>
+              <span>{integrations?.hasTapoPassword ? 'Compte Tapo connecté' : 'Connecter compte TP-Link Tapo'}</span>
             </button>
           </div>
         </div>
@@ -650,16 +803,16 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         }}
       />
 
-      {/* Tapo Accessories Section */}
+      {/* Tapo / TP-Link / Alexa Smart Home Accessories Section */}
       {(filter === 'all' || filter === 'tapo') && (
         <section className="space-y-4">
           <div className="flex items-baseline justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Accessoires TP-Link Tapo &amp; Kasa
+                Lumières, Prises &amp; Accessoires (Tapo · TP-Link · Alexa)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prises connectées P100/P110 · Ampoules L530 · Capteurs T100 sur Wi-Fi local
+                Prises P100/P110/Kasa · Ampoules L530/KL130 · Appareils connectés via Tapo, TP-Link ou Alexa
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -669,12 +822,15 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
 
           {tapoDevices.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Aucun accessoire Tapo enregistré. Lancez un scan Wi-Fi local ou connectez votre compte TP-Link Tapo ci-dessus.
+              Aucun accessoire connecté. Lancez un scan Wi-Fi local, connectez votre compte TP-Link Tapo ou découvrez vos lumières Alexa ci-dessous.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {tapoDevices.map((d) => {
                 const isChecked = selectedDeviceIds.includes(d.id);
+                const isControlling = controllingDeviceId === d.id;
+                const displayBrightness = sliderDrafts[d.id]?.brightness ?? d.brightness;
+                const displayColorTemp = sliderDrafts[d.id]?.colorTemp ?? d.colorTemp;
                 return (
                   <div
                     key={d.id}
@@ -696,7 +852,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             {d.category === 'bulb' ? (
-                              <Lightbulb className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                              <Lightbulb className={`w-4 h-4 shrink-0 ${d.isOn ? 'text-amber-500' : 'text-slate-400'}`} />
                             ) : d.category === 'sensor' ? (
                               <Radio className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
                             ) : (
@@ -712,23 +868,24 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                             <span>{d.ipAddress}</span>
                           </div>
                           <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 truncate">
-                            {formatSourceLabel(d.source, d.model)}
+                            {formatSourceLabel(d.source, d.model, d.brand)}
                           </div>
                         </div>
                       </div>
 
                       <button
                         type="button"
+                        disabled={isControlling}
                         onClick={() => void handleDeviceControl(d.id, { isOn: !d.isOn })}
                         aria-label={`Basculer ${d.name}`}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
                           d.isOn
                             ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
                             : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
                         }`}
                       >
                         <Power className="w-3.5 h-3.5" />
-                        {d.isOn ? 'Actif' : 'Arrêt'}
+                        {isControlling ? 'Envoi…' : d.isOn ? 'Allumé' : 'Éteint'}
                       </button>
                     </div>
 
@@ -737,30 +894,78 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                       <div>
                         <div className="flex justify-between text-xs mb-1">
                           <span className="text-slate-600 dark:text-slate-400">Luminosité</span>
-                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.brightness}%</span>
+                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{displayBrightness}%</span>
                         </div>
                         <input
                           type="range"
                           min={5}
                           max={100}
-                          value={d.brightness}
-                          onChange={(e) => void handleDeviceControl(d.id, { brightness: Number(e.target.value), isOn: true })}
-                          className="w-full accent-sky-700 cursor-pointer"
+                          value={displayBrightness}
+                          disabled={isControlling}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setSliderDrafts((prev) => ({ ...prev, [d.id]: { ...prev[d.id], brightness: val } }));
+                          }}
+                          onPointerUp={(e) => {
+                            const val = Number(e.currentTarget.value);
+                            setSliderDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[d.id];
+                              return next;
+                            });
+                            void handleDeviceControl(d.id, { brightness: val, isOn: true });
+                          }}
+                          onKeyUp={(e) => {
+                            if (e.key.startsWith('Arrow')) {
+                              const val = Number(e.currentTarget.value);
+                              setSliderDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[d.id];
+                                return next;
+                              });
+                              void handleDeviceControl(d.id, { brightness: val, isOn: true });
+                            }
+                          }}
+                          className="w-full accent-sky-700 cursor-pointer disabled:opacity-60"
                         />
                       </div>
                       <div>
                         <div className="flex justify-between text-xs mb-1">
                           <span className="text-slate-600 dark:text-slate-400">Température couleur</span>
-                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{d.colorTemp} K</span>
+                          <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{displayColorTemp} K</span>
                         </div>
                         <input
                           type="range"
                           min={2500}
                           max={6500}
                           step={100}
-                          value={d.colorTemp}
-                          onChange={(e) => void handleDeviceControl(d.id, { colorTemp: Number(e.target.value) })}
-                          className="w-full accent-amber-600 cursor-pointer"
+                          value={displayColorTemp}
+                          disabled={isControlling}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setSliderDrafts((prev) => ({ ...prev, [d.id]: { ...prev[d.id], colorTemp: val } }));
+                          }}
+                          onPointerUp={(e) => {
+                            const val = Number(e.currentTarget.value);
+                            setSliderDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[d.id];
+                              return next;
+                            });
+                            void handleDeviceControl(d.id, { colorTemp: val });
+                          }}
+                          onKeyUp={(e) => {
+                            if (e.key.startsWith('Arrow')) {
+                              const val = Number(e.currentTarget.value);
+                              setSliderDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[d.id];
+                                return next;
+                              });
+                              void handleDeviceControl(d.id, { colorTemp: val });
+                            }
+                          }}
+                          className="w-full accent-amber-600 cursor-pointer disabled:opacity-60"
                         />
                       </div>
                     </div>
@@ -798,10 +1003,12 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {alexaRemoteStatus?.connected
-                    ? `${alexaRemoteDevices.length} Echo(s) connecté(s)`
+                    ? `${alexaRemoteDevices.length} Echo(s) connecté(s) · session persistante`
                     : alexaRemoteStatus?.loginState === 'waiting'
                       ? 'En attente de la connexion Amazon…'
-                      : 'Intégration communautaire non officielle'}
+                      : alexaRemoteStatus?.configured
+                        ? 'Compte Amazon mémorisé · reconnexion automatique en cours…'
+                        : 'Intégration communautaire non officielle'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -898,7 +1105,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           type="button"
                           disabled={!device.controllable || !device.online || alexaCommandInFlight === `${device.serialNumber}:${command}`}
                           onClick={() => void handleAlexaRemoteCommand(device.serialNumber, command)}
-                          className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs disabled:opacity-50"
+                          className="rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-xs disabled:opacity-50 cursor-pointer"
                         >
                           {alexaCommandInFlight === `${device.serialNumber}:${command}` ? 'Envoi…' : { play: 'Lecture', pause: 'Pause', previous: 'Précédent', next: 'Suivant' }[command]}
                         </button>
@@ -937,22 +1144,120 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 ))
               )}
             </div>
+
+            {/* Alexa Smart Home Lights, Plugs & Switches */}
+            {alexaRemoteStatus?.configured && (
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                      Lumières &amp; prises Alexa Smart Home ({alexaSmarthomeDevices.length})
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Appareils synchronisés depuis l’application Alexa (Tapo, Kasa, Hue…)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={alexaDiscovering}
+                    onClick={() => void handleDiscoverAlexaSmarthome()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-sky-700 hover:bg-sky-800 text-white rounded-md disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${alexaDiscovering ? 'animate-spin' : ''}`} />
+                    {alexaDiscovering ? 'Recherche…' : 'Découvrir & synchroniser'}
+                  </button>
+                </div>
+
+                {alexaSmarthomeDevices.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Cliquez sur « Découvrir &amp; synchroniser » pour importer vos ampoules et prises Alexa dans SysNest.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto pr-1">
+                    {alexaSmarthomeDevices.map((sd) => {
+                      const inFlight = alexaCommandInFlight === `smarthome:${sd.entityId}`;
+                      const draftBrightness = alexaBrightnessDrafts[sd.entityId] ?? sd.brightness ?? 100;
+                      return (
+                        <div key={sd.entityId} className="py-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {sd.category === 'bulb' ? (
+                                  <Lightbulb className={`w-3.5 h-3.5 shrink-0 ${sd.isOn ? 'text-amber-500' : 'text-slate-400'}`} />
+                                ) : (
+                                  <Plug className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                                )}
+                                <span className="truncate">{sd.name}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {sd.manufacturer || sd.model || 'Alexa Smart Home'} · {sd.online ? 'En ligne' : 'Hors ligne'}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={inFlight}
+                              onClick={() => void handleControlAlexaSmarthome(sd, { isOn: sd.isOn === true ? false : true })}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 ${
+                                sd.isOn
+                                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              <Power className="w-3 h-3" />
+                              {inFlight ? 'Envoi…' : sd.isOn ? 'Allumé' : 'Éteint'}
+                            </button>
+                          </div>
+                          {sd.supportsBrightness && (
+                            <div className="flex items-center gap-2 pl-5">
+                              <span className="text-[11px] text-slate-500 w-16">Luminosité</span>
+                              <input
+                                type="range"
+                                min={5}
+                                max={100}
+                                value={draftBrightness}
+                                disabled={inFlight}
+                                onChange={(e) =>
+                                  setAlexaBrightnessDrafts((prev) => ({
+                                    ...prev,
+                                    [sd.entityId]: Number(e.target.value),
+                                  }))
+                                }
+                                onPointerUp={(e) =>
+                                  void handleControlAlexaSmarthome(sd, {
+                                    brightness: Number(e.currentTarget.value),
+                                    isOn: true,
+                                  })
+                                }
+                                className="flex-1 accent-sky-700 cursor-pointer"
+                              />
+                              <span className="w-8 text-right text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                                {draftBrightness}%
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Routines locales SysNest
+                Routines SysNest &amp; scènes domotiques
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Ces routines modifient uniquement l’état enregistré dans SysNest et ne déclenchent pas Alexa.
+                Déclenche les lampes et prises synchronisées ainsi que les annonces Echo associées.
               </p>
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {routines.length === 0 ? (
                 <div className="py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
-                  Aucune routine locale enregistrée.
+                  Aucune routine enregistrée.
                 </div>
               ) : (
                 routines.map((rt) => (
@@ -968,6 +1273,14 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         {rt.actionsSummary}
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      disabled={runningRoutineId === rt.id}
+                      onClick={() => void handleRunRoutineClick(rt.id, rt.name)}
+                      className="px-3 py-1.5 text-xs font-medium bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 rounded-lg disabled:opacity-50 shrink-0 cursor-pointer"
+                    >
+                      {runningRoutineId === rt.id ? 'Exécution…' : 'Exécuter'}
+                    </button>
                   </div>
                 ))
               )}
@@ -1263,14 +1576,31 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           </span>
                         </td>
                         <td className="py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onDeleteDevice(dev.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
-                            aria-label={`Supprimer ${dev.name}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            {(dev.brand === 'tapo' || dev.brand === 'tplink' || dev.brand === 'alexa') &&
+                              (dev.category === 'plug' || dev.category === 'bulb') && (
+                                <button
+                                  type="button"
+                                  disabled={controllingDeviceId === dev.id}
+                                  onClick={() => void handleDeviceControl(dev.id, { isOn: !dev.isOn })}
+                                  className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer disabled:opacity-50 ${
+                                    dev.isOn
+                                      ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                  }`}
+                                >
+                                  {controllingDeviceId === dev.id ? '…' : dev.isOn ? 'Allumé' : 'Éteint'}
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => onDeleteDevice(dev.id)}
+                              className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                              aria-label={`Supprimer ${dev.name}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1352,34 +1682,48 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowTapoModal(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="submit"
-                  disabled={syncingTapo}
-                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
-                >
-                  {syncingTapo ? 'Synchronisation...' : 'Synchroniser mes appareils'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                {integrations?.hasTapoPassword ? (
+                  <button
+                    type="button"
+                    disabled={syncingTapo}
+                    onClick={() => void handleDisconnectTapo()}
+                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
+                  >
+                    Déconnecter
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowTapoModal(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncingTapo}
+                    className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {syncingTapo ? 'Synchronisation...' : 'Synchroniser mes appareils'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Modal Add Device */}
+      {/* Modal Add & Sync Device */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-            <div className="flex items-center justify-between mb-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Enregistrer un équipement Wi-Fi local
+                Ajouter &amp; synchroniser un appareil
               </h3>
               <button
                 type="button"
@@ -1390,28 +1734,34 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              À l’ajout, SysNest synchronise automatiquement l’appareil avec TP-Link Tapo, Kasa LAN ou Amazon Alexa Smart Home pour récupérer son état réel.
+            </p>
+            {addDeviceError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{addDeviceError}</p>
+            )}
             <form onSubmit={handleAddSubmit} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nom de l’appareil</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nom exact dans l’application</label>
                 <input
                   required
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="ex. Tapo P110 — Cuisine"
+                  placeholder="ex. Lumière Salon ou Tapo P110"
                   className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Écosystème</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Application / Écosystème</label>
                   <select
                     value={newBrand}
                     onChange={(e) => setNewBrand(e.target.value as DeviceBrand)}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   >
-                    <option value="tapo">Tapo</option>
-                    <option value="tplink">TP-Link Réseau</option>
-                    <option value="alexa">Amazon Alexa</option>
+                    <option value="tapo">TP-Link Tapo</option>
+                    <option value="tplink">TP-Link Kasa / Réseau</option>
+                    <option value="alexa">Amazon Alexa Smart Home</option>
                     <option value="wifi_client">Client Wi-Fi</option>
                   </select>
                 </div>
@@ -1422,8 +1772,8 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                     onChange={(e) => setNewCategory(e.target.value as DeviceCategory)}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   >
-                    <option value="plug">Prise P100/P110</option>
-                    <option value="bulb">Ampoule L530</option>
+                    <option value="bulb">Ampoule / Lumière</option>
+                    <option value="plug">Prise / Interrupteur</option>
                     <option value="sensor">Capteur T100</option>
                     <option value="echo">Enceinte Echo</option>
                     <option value="router">Routeur / Répéteur</option>
@@ -1441,35 +1791,47 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bande Wi-Fi</label>
-                  <select
-                    value={newBand}
-                    onChange={(e) => setNewBand(e.target.value)}
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Modèle (optionnel)</label>
+                  <input
+                    value={newModel}
+                    onChange={(e) => setNewModel(e.target.value)}
+                    placeholder="L530, P110, KL130..."
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  >
-                    <option value="2.4 GHz">2.4 GHz</option>
-                    <option value="5 GHz">5 GHz</option>
-                    <option value="Ethernet">Ethernet</option>
-                  </select>
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">IP Locale</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">IP Locale (optionnel)</label>
                   <input
                     value={newIp}
                     onChange={(e) => setNewIp(e.target.value)}
+                    placeholder="Auto si vide"
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Adresse MAC</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Adresse MAC (optionnel)</label>
                   <input
                     value={newMac}
                     onChange={(e) => setNewMac(e.target.value)}
+                    placeholder="Auto si vide"
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bande Wi-Fi</label>
+                <select
+                  value={newBand}
+                  onChange={(e) => setNewBand(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="2.4 GHz">2.4 GHz</option>
+                  <option value="5 GHz">5 GHz</option>
+                  <option value="Ethernet">Ethernet</option>
+                  <option value="Cloud Alexa">Cloud Alexa</option>
+                </select>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -1481,9 +1843,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 text-white rounded-lg cursor-pointer"
+                  disabled={addingDevice}
+                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
                 >
-                  Enregistrer
+                  {addingDevice ? 'Synchronisation…' : 'Ajouter et synchroniser'}
                 </button>
               </div>
             </form>

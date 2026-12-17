@@ -66,6 +66,7 @@ interface CamerasViewProps {
     camerasFound: number;
   }>;
   onSaveIntegrations: (payload: {
+    clearTapo?: boolean;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
   }) => Promise<void>;
@@ -96,6 +97,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
 
   // Live stream state per camera
   const [livePausedIds, setLivePausedIds] = useState<Record<number, boolean>>({});
+  const [liveFallbackIds, setLiveFallbackIds] = useState<Record<number, boolean>>({});
+  const [liveNonceIds, setLiveNonceIds] = useState<Record<number, number>>({});
+  const [liveSnapTick, setLiveSnapTick] = useState<number>(() => Date.now());
   const [visibleCameraIds, setVisibleCameraIds] = useState<Set<number>>(() => new Set());
   const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
@@ -226,6 +230,59 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     return () => observer.disconnect();
   }, [cameras, livePausedIds]);
 
+  const hasLiveSnapshotPolling = cameras.some(
+    (cam) =>
+      visibleCameraIds.has(cam.id) &&
+      !livePausedIds[cam.id] &&
+      Boolean(liveFallbackIds[cam.id]) &&
+      !liveErrorIds[cam.id]
+  );
+
+  useEffect(() => {
+    if (!hasLiveSnapshotPolling) return;
+    const timer = window.setInterval(() => {
+      setLiveSnapTick(Date.now());
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveSnapshotPolling]);
+
+  const fetchCameraDiagnosticError = useCallback(
+    async (cameraId: number) => {
+      try {
+        const res = await fetch(
+          `/api/cameras/${cameraId}/live.jpg?token=${encodeURIComponent(token)}&t=${Date.now()}`,
+          { credentials: 'include' }
+        );
+        if (res.ok) {
+          setLiveErrorIds((current) => {
+            if (!current[cameraId]) return current;
+            const next = { ...current };
+            delete next[cameraId];
+            return next;
+          });
+          setLiveLoadingIds((current) => ({ ...current, [cameraId]: false }));
+          return;
+        }
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        setLiveErrorIds((current) => ({
+          ...current,
+          [cameraId]:
+            body?.error ||
+            'Flux RTSP indisponible. Vérifiez l’adresse, le réseau local et le compte caméra.',
+        }));
+      } catch {
+        setLiveErrorIds((current) => ({
+          ...current,
+          [cameraId]:
+            'Flux RTSP indisponible. Vérifiez l’adresse, le réseau local et le compte caméra.',
+        }));
+      } finally {
+        setLiveLoadingIds((current) => ({ ...current, [cameraId]: false }));
+      }
+    },
+    [token]
+  );
+
   async function handleScanCameras() {
     setScanning(true);
     setNotice(null);
@@ -291,6 +348,26 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     }
   }
 
+  async function handleDisconnectTapo() {
+    if (!window.confirm('Déconnecter votre compte TP-Link Tapo de SysNest?')) return;
+    setSyncing(true);
+    setNotice(null);
+    try {
+      await onSaveIntegrations({ clearTapo: true });
+      setTapoEmail('');
+      setTapoPassword('');
+      setShowTapoModal(false);
+      setNotice({ type: 'ok', text: 'Compte TP-Link Tapo déconnecté.' });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible de déconnecter Tapo.',
+      });
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   async function takeSnapshot(cam: HomeDevice) {
     try {
       await apiFetch(`/api/cameras/${cam.id}/snapshot`, token, { method: 'POST' });
@@ -342,6 +419,15 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       delete next[editingCam.id];
       return next;
     });
+    setLiveFallbackIds((prev) => {
+      const next = { ...prev };
+      delete next[editingCam.id];
+      return next;
+    });
+    setLiveNonceIds((prev) => ({
+      ...prev,
+      [editingCam.id]: (prev[editingCam.id] || 0) + 1,
+    }));
     setLivePausedIds((current) => {
       const next = { ...current };
       delete next[editingCam.id];
@@ -751,8 +837,12 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {cameras.map((cam) => {
             const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id];
+            const usingSnapshotFallback = Boolean(liveFallbackIds[cam.id]);
+            const streamNonce = liveNonceIds[cam.id] || 0;
             const imgSrc = isLive
-              ? `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}`
+              ? usingSnapshotFallback
+                ? `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&v=${streamNonce}&t=${liveSnapTick}`
+                : `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}&v=${streamNonce}`
               : cam.snapshotUrl;
             const isChecked = selectedCamIds.includes(cam.id);
             const hasRtspCredentials =
@@ -800,16 +890,25 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       alt={cam.name}
                       loading="lazy"
                       referrerPolicy="no-referrer"
-                      onLoad={() => setLiveLoadingIds((current) => (
-                        current[cam.id] ? { ...current, [cam.id]: false } : current
-                      ))}
+                      onLoad={() => {
+                        setLiveLoadingIds((current) => (
+                          current[cam.id] ? { ...current, [cam.id]: false } : current
+                        ));
+                        setLiveErrorIds((current) => {
+                          if (!current[cam.id]) return current;
+                          const next = { ...current };
+                          delete next[cam.id];
+                          return next;
+                        });
+                      }}
                       onError={() => {
                         if (!isLive) return;
-                        setLiveLoadingIds((current) => ({ ...current, [cam.id]: false }));
-                        setLiveErrorIds((current) => ({
-                          ...current,
-                          [cam.id]: 'Flux RTSP indisponible. Vérifiez l’adresse, le réseau local et le compte caméra.',
-                        }));
+                        if (!usingSnapshotFallback) {
+                          setLiveFallbackIds((current) => ({ ...current, [cam.id]: true }));
+                          setLiveSnapTick(Date.now());
+                          return;
+                        }
+                        void fetchCameraDiagnosticError(cam.id);
                       }}
                       className={`w-full h-full object-cover transition-transform duration-200 ${
                         cam.nightMode ? 'grayscale contrast-125 brightness-90' : ''
@@ -872,6 +971,15 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                             delete next[cam.id];
                             return next;
                           });
+                          setLiveFallbackIds((prev) => {
+                            const next = { ...prev };
+                            delete next[cam.id];
+                            return next;
+                          });
+                          setLiveNonceIds((prev) => ({
+                            ...prev,
+                            [cam.id]: (prev[cam.id] || 0) + 1,
+                          }));
                           setLiveLoadingIds((current) => ({ ...current, [cam.id]: !isLive }));
                           setLivePausedIds((prev) => ({ ...prev, [cam.id]: isLive }));
                         }}
@@ -1072,21 +1180,35 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                   />
                 </div>
               </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowTapoModal(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="submit"
-                  disabled={syncing}
-                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
-                >
-                  {syncing ? 'Enregistrement...' : 'Enregistrer & Synchroniser'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                {integrations?.hasTapoPassword ? (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => void handleDisconnectTapo()}
+                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
+                  >
+                    Déconnecter Tapo
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowTapoModal(false)}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncing}
+                    className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {syncing ? 'Enregistrement...' : 'Enregistrer & Synchroniser'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

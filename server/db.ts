@@ -1,7 +1,19 @@
-import Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as {
+  DatabaseSync: new (path: string) => {
+    exec(sql: string): void;
+    prepare(sql: string): {
+      get(...params: unknown[]): unknown;
+      all(...params: unknown[]): unknown[];
+      run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+    };
+  };
+};
 
 export const DATA_DIR = path.resolve(process.env.SYSNEST_DATA_DIR || path.join(process.cwd(), 'data'));
 export const CLOUD_DIR = path.resolve(DATA_DIR, 'cloud');
@@ -14,7 +26,54 @@ fs.mkdirSync(CLOUD_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
-export const db = new Database(DB_PATH);
+const rawDb = new DatabaseSync(DB_PATH);
+
+export const db = {
+  exec(sql: string) {
+    return rawDb.exec(sql);
+  },
+  pragma(statement: string) {
+    try {
+      rawDb.exec(`PRAGMA ${statement}`);
+    } catch {
+      // Ignore unsupported pragma in container runtime
+    }
+  },
+  prepare(sql: string) {
+    const stmt = rawDb.prepare(sql);
+    const normalize = (params: unknown[]) => params.map((p) => (p === undefined ? null : p));
+    return {
+      get(...params: unknown[]) {
+        return stmt.get(...normalize(params));
+      },
+      all(...params: unknown[]) {
+        return stmt.all(...normalize(params));
+      },
+      run(...params: unknown[]) {
+        return stmt.run(...normalize(params));
+      },
+    };
+  },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  transaction<T extends (...args: any[]) => any>(fn: T): T {
+    return ((...args: Parameters<T>) => {
+      rawDb.exec('BEGIN');
+      try {
+        const result = fn(...args);
+        rawDb.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          rawDb.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback error
+        }
+        throw err;
+      }
+    }) as T;
+  },
+};
+
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 

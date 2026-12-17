@@ -106,7 +106,39 @@ export async function listTapoCloudDevices(email: string, password: string): Pro
     : new Error('connexion TP-Link Tapo indisponible');
 }
 
-export function buildTapoCloudCommand(category: DeviceCategory, patch: TapoCommandPatch): Record<string, unknown> {
+function isTapoProtocolDevice(modelOrType?: string): boolean {
+  const value = (modelOrType || '').trim().toUpperCase();
+  if (!value) return false;
+  if (value.includes('SMART.TAPO')) return true;
+  if (value.includes('IOT.SMART')) return false;
+  if (/^(HS|KP|KL|LB|EP|KS|KT)\d{2,3}/.test(value)) return false;
+  return /^(TAPO|P\d{3}|L\d{3}|S[25]\d\d|TP\d{2}|H\d{3})/.test(value) || value.includes('TAPO');
+}
+
+export function buildTapoCloudCommand(
+  category: DeviceCategory,
+  patch: TapoCommandPatch,
+  modelOrType?: string
+): Record<string, unknown> {
+  if (isTapoProtocolDevice(modelOrType)) {
+    if (category !== 'plug' && category !== 'bulb') {
+      throw new Error('type d’appareil non pris en charge par Tapo Cloud');
+    }
+    if (typeof patch.colorTemp === 'number' && (patch.colorTemp < 2500 || patch.colorTemp > 6500)) {
+      throw new Error('température de couleur hors plage (2500–6500 K)');
+    }
+    if (typeof patch.brightness === 'number' && (patch.brightness < 1 || patch.brightness > 100)) {
+      throw new Error('luminosité hors plage (1–100 %)');
+    }
+    const params: Record<string, boolean | number> = {};
+    if (typeof patch.isOn === 'boolean') params.device_on = patch.isOn;
+    else if (typeof patch.brightness === 'number') params.device_on = true;
+    if (category === 'bulb' && typeof patch.brightness === 'number') params.brightness = patch.brightness;
+    if (category === 'bulb' && typeof patch.colorTemp === 'number') params.color_temp = patch.colorTemp;
+    if (Object.keys(params).length === 0) throw new Error('aucune commande Tapo à envoyer');
+    return { method: 'set_device_info', params };
+  }
+
   if (category === 'plug') {
     if (typeof patch.isOn !== 'boolean') throw new Error('commande non prise en charge pour cette prise');
     return { system: { set_relay_state: { state: patch.isOn ? 1 : 0 } } };
@@ -142,8 +174,14 @@ function checkDeviceResponse(responseData: unknown): void {
   }
   const visit = (value: unknown): number | undefined => {
     if (!isRecord(value)) return undefined;
-    const code = Number(value.err_code);
-    if ('err_code' in value && Number.isFinite(code) && code !== 0) return code;
+    if ('err_code' in value) {
+      const code = Number(value.err_code);
+      if (Number.isFinite(code) && code !== 0) return code;
+    }
+    if ('error_code' in value) {
+      const code = Number(value.error_code);
+      if (Number.isFinite(code) && code !== 0) return code;
+    }
     for (const nested of Object.values(value)) {
       const code = visit(nested);
       if (code !== undefined) return code;
@@ -164,7 +202,7 @@ export async function controlTapoCloudDevice(options: {
   deviceName: string;
   model: string;
   patch: TapoCommandPatch;
-}): Promise<void> {
+}): Promise<{ deviceId: string; ip?: string; model?: string; mac?: string }> {
   let login: TapoCloudResponse | undefined;
   let loginError: unknown;
   for (const url of TAPO_CLOUD_URLS) {
@@ -247,15 +285,48 @@ export async function controlTapoCloudDevice(options: {
   })();
   if (!device) throw new Error('appareil absent du compte TP-Link; relancez la synchronisation Tapo');
 
-  const command = buildTapoCloudCommand(options.category, options.patch);
-  const response = await postCloudRequest(device.appServerUrl, {
-    method: 'passthrough',
-    params: {
-      deviceId: device.deviceId,
-      requestData: JSON.stringify(command),
-    },
-  }, token);
-  const result = response.result;
-  if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
-  checkDeviceResponse(result.responseData);
+  const sendPassthrough = async (command: Record<string, unknown>) => {
+    const response = await postCloudRequest(device.appServerUrl, {
+      method: 'passthrough',
+      params: {
+        deviceId: device.deviceId,
+        requestData: JSON.stringify(command),
+      },
+    }, token);
+    const result = response.result;
+    if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
+    checkDeviceResponse(result.responseData);
+  };
+
+  const detectedHint = device.deviceType || device.deviceModel || options.model;
+  const preferTapo = isTapoProtocolDevice(detectedHint);
+  const primaryPatch = options.patch;
+
+  try {
+    await sendPassthrough(buildTapoCloudCommand(options.category, primaryPatch, preferTapo ? (detectedHint || 'SMART.TAPO') : ''));
+  } catch (primaryErr) {
+    const message = primaryErr instanceof Error ? primaryErr.message : '';
+    // If colorTemp alone or combined wasn't supported by a white-only bulb, retry without colorTemp when other fields exist
+    if (
+      options.category === 'bulb' &&
+      typeof primaryPatch.colorTemp === 'number' &&
+      (typeof primaryPatch.isOn === 'boolean' || typeof primaryPatch.brightness === 'number') &&
+      /(-1008|-1003|code -1)/i.test(message)
+    ) {
+      const reducedPatch = { ...primaryPatch, colorTemp: undefined };
+      await sendPassthrough(buildTapoCloudCommand(options.category, reducedPatch, preferTapo ? (detectedHint || 'SMART.TAPO') : ''));
+    } else if (/(-1003|-1002|module not support|malformed|invalide)/i.test(message) || (preferTapo && /code -1\b/i.test(message))) {
+      // Fallback between Tapo RPC and Kasa format in case deviceModel/deviceType was ambiguous
+      await sendPassthrough(buildTapoCloudCommand(options.category, primaryPatch, preferTapo ? 'IOT.SMARTPLUGSWITCH' : 'SMART.TAPO'));
+    } else {
+      throw primaryErr;
+    }
+  }
+
+  return {
+    deviceId: device.deviceId,
+    ip: device.ip,
+    model: device.deviceModel || device.deviceName,
+    mac: device.deviceMac,
+  };
 }

@@ -202,7 +202,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
         `Adresse MagicDNS active : ${connection?.detectedHostname || config.tailnetHostname}`,
       ],
       command: 'tailscale status',
-      image: '/src/assets/images/tailscale_step1_install_1797115614916.jpg',
+      image: '/assets/aistudio/image_21c3759d_b0f78f72.jpg',
       caption: 'Client Windows Tailscale connecté avec nom MagicDNS actif',
     },
     {
@@ -216,7 +216,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
         'Vérifiez que l’état affiche le routage actif vers 127.0.0.1:3000.',
       ],
       command: funnelCmd,
-      image: '/src/assets/images/tailscale_step2_funnel_1797115614720.jpg',
+      image: '/assets/aistudio/image_21c3759d_b0f78f72.jpg',
       caption: 'Redirection sécurisée PowerShell vers le serveur local 3000',
     },
     {
@@ -230,7 +230,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
         'Accédez à vos Container HTTPS, vos caméras et vos appareils Tapo/Alexa.',
       ],
       command: connection?.detectedUrl || publicUrl,
-      image: '/src/assets/images/tailscale_step3_mobile_1797115615298.jpg',
+      image: '/assets/aistudio/image_21c3759d_b0f78f72.jpg',
       caption: 'Supervision SysNest sur smartphone en mobilité via Tailscale Funnel',
     },
     {
@@ -244,7 +244,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
         'Téléchargez directement les deux paquets depuis l’onglet Releases ci-contre.',
       ],
       command: 'git tag v1.0.0 && git push origin v1.0.0',
-      image: '/src/assets/images/tailscale_step4_release_1797115614961.jpg',
+      image: '/assets/aistudio/image_21c3759d_b0f78f72.jpg',
       caption: 'Page GitHub Releases regroupant l’installeur Windows EXE et l’APK Android',
     },
   ];

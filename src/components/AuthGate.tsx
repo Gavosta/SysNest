@@ -11,7 +11,7 @@ interface AuthGateProps {
   platform: ClientPlatform;
   skipAutoResume?: boolean;
   onPlatformChange: (p: ClientPlatform) => void;
-  onAuthenticated: (token: string, user: AuthUser) => void;
+  onAuthenticated: (token: string, user: AuthUser, rememberSession?: boolean) => void;
 }
 
 interface RememberedAccountInfo {
@@ -77,7 +77,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 body: JSON.stringify({ platform }),
               });
               if (active) {
-                onAuthenticated(resumed.token, resumed.user);
+                onAuthenticated(resumed.token, resumed.user, true);
               }
             } catch {
               // Remembered session expired or revoked; fall back to login form
@@ -124,7 +124,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         method: 'POST',
         body: JSON.stringify({ platform }),
       });
-      onAuthenticated(resumed.token, resumed.user);
+      onAuthenticated(resumed.token, resumed.user, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Session mémorisée expirée.');
       setStatus((prev) => (prev ? { ...prev, rememberedAccount: null } : prev));
@@ -189,7 +189,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         // Ignore storage errors
       }
 
-      onAuthenticated(res.token, res.user);
+      onAuthenticated(res.token, res.user, rememberMe);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur de connexion.');
     } finally {
@@ -209,9 +209,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               Serveur local Windows · Accès Tailscale Funnel
             </p>
           </div>
-          <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200">
-            {status?.needsSetup ? <ShieldCheck className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
-          </div>
+          <img
+            src="/assets/aistudio/image_21c3759d_b0f78f72.jpg"
+            alt="SysNest"
+            className="w-11 h-11 rounded-xl object-cover shadow-md shrink-0"
+          />
         </div>
 
         <div className="mb-6">

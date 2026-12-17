@@ -54,6 +54,7 @@ export interface HomeDevice {
   authUser: string;
   hasAuthPass: boolean;
   updatedAt: string;
+  syncDetail?: string;
 }
 
 export interface TelevisionDevice {
@@ -206,6 +207,25 @@ export interface AlexaRemoteDevice {
   model: string;
   online: boolean;
   controllable: boolean;
+}
+
+export interface AlexaSmarthomeDevice {
+  entityId: string;
+  applianceId: string;
+  endpointId: string;
+  name: string;
+  description: string;
+  manufacturer: string;
+  model: string;
+  category: 'bulb' | 'plug' | 'switch' | 'other';
+  online: boolean;
+  enabled: boolean;
+  isOn: boolean | null;
+  brightness: number | null;
+  colorTemp: number | null;
+  supportsPower: boolean;
+  supportsBrightness: boolean;
+  supportsColorTemp: boolean;
 }
 
 export interface AlexaRemoteStatus {

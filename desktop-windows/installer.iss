@@ -16,6 +16,8 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
+SetupIconFile=icon.ico
+UninstallDisplayIcon={app}\SysNest.exe
 
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
@@ -27,8 +29,8 @@ Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; GroupDesc
 Source: "dist-win\SysNest-win32-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\SysNest"; Filename: "{app}\SysNest.exe"
-Name: "{autodesktop}\SysNest"; Filename: "{app}\SysNest.exe"; Tasks: desktopicon
+Name: "{group}\SysNest"; Filename: "{app}\SysNest.exe"; IconFilename: "{app}\SysNest.exe"
+Name: "{autodesktop}\SysNest"; Filename: "{app}\SysNest.exe"; IconFilename: "{app}\SysNest.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\SysNest.exe"; Description: "Lancer SysNest"; Flags: nowait postinstall skipifsilent

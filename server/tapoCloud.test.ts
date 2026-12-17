@@ -126,3 +126,139 @@ test('falls back to another TP-Link cloud region', async (t) => {
   assert.equal(devices.length, 1);
   assert.equal(devices[0].deviceId, 'device-us');
 });
+
+test('builds Tapo RPC set_device_info commands for Tapo models and types', () => {
+  assert.deepEqual(buildTapoCloudCommand('plug', { isOn: true }, 'SMART.TAPOPLUG'), {
+    method: 'set_device_info',
+    params: { device_on: true },
+  });
+  assert.deepEqual(buildTapoCloudCommand('plug', { isOn: false }, 'P110'), {
+    method: 'set_device_info',
+    params: { device_on: false },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { brightness: 60, colorTemp: 3000 }, 'SMART.TAPOBULB'), {
+    method: 'set_device_info',
+    params: { device_on: true, brightness: 60, color_temp: 3000 },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { isOn: false }, 'L530'), {
+    method: 'set_device_info',
+    params: { device_on: false },
+  });
+});
+
+test('surfaces Tapo RPC error_code and retries monochrome bulb without color_temp', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const commandsSent: unknown[] = [];
+  let passthroughAttempt = 0;
+
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'login') {
+      return new Response(JSON.stringify({ error_code: 0, result: { token: 'tapo-token' } }), { status: 200 });
+    }
+    if (body.method === 'getDeviceList') {
+      return new Response(JSON.stringify({
+        error_code: 0,
+        result: {
+          deviceList: [{
+            deviceId: 'tapo-l510',
+            deviceMac: '11:22:33:44:55:66',
+            deviceType: 'SMART.TAPOBULB',
+            deviceModel: 'L510',
+            appServerUrl: 'https://tapo-cloud.example.test/',
+          }],
+        },
+      }), { status: 200 });
+    }
+
+    passthroughAttempt += 1;
+    const params = body.params as Record<string, unknown>;
+    commandsSent.push(JSON.parse(String(params.requestData)));
+    const responseData = passthroughAttempt === 1
+      ? JSON.stringify({ error_code: -1008 })
+      : JSON.stringify({ error_code: 0 });
+    return new Response(JSON.stringify({ error_code: 0, result: { responseData } }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const resolved = await controlTapoCloudDevice({
+    email: 'user@example.test',
+    password: 'not-a-real-password',
+    category: 'bulb',
+    externalId: 'tapo-l510',
+    macAddress: '11:22:33:44:55:66',
+    ipAddress: '',
+    deviceName: 'Lampe monochrome',
+    model: 'L510',
+    patch: { isOn: true, brightness: 80, colorTemp: 3500 },
+  });
+
+  assert.equal(resolved.deviceId, 'tapo-l510');
+  assert.equal(commandsSent.length, 2);
+  assert.deepEqual(commandsSent[0], {
+    method: 'set_device_info',
+    params: { device_on: true, brightness: 80, color_temp: 3500 },
+  });
+  assert.deepEqual(commandsSent[1], {
+    method: 'set_device_info',
+    params: { device_on: true, brightness: 80 },
+  });
+});
+
+test('falls back from Tapo RPC to Kasa format when -1003 error_code occurs', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const commandsSent: unknown[] = [];
+  let passthroughAttempt = 0;
+
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'login') {
+      return new Response(JSON.stringify({ error_code: 0, result: { token: 'kasa-token' } }), { status: 200 });
+    }
+    if (body.method === 'getDeviceList') {
+      return new Response(JSON.stringify({
+        error_code: 0,
+        result: {
+          deviceList: [{
+            deviceId: 'ambiguous-plug',
+            deviceMac: 'AA:11:BB:22:CC:33',
+            deviceType: 'SMART.TAPOPLUG',
+            deviceModel: 'P100',
+            appServerUrl: 'https://tapo-cloud.example.test/',
+          }],
+        },
+      }), { status: 200 });
+    }
+
+    passthroughAttempt += 1;
+    const params = body.params as Record<string, unknown>;
+    commandsSent.push(JSON.parse(String(params.requestData)));
+    const responseData = passthroughAttempt === 1
+      ? JSON.stringify({ error_code: -1003 })
+      : JSON.stringify({ system: { set_relay_state: { err_code: 0 } } });
+    return new Response(JSON.stringify({ error_code: 0, result: { responseData } }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await controlTapoCloudDevice({
+    email: 'user@example.test',
+    password: 'not-a-real-password',
+    category: 'plug',
+    externalId: 'ambiguous-plug',
+    macAddress: 'AA:11:BB:22:CC:33',
+    ipAddress: '',
+    deviceName: 'Prise',
+    model: 'P100',
+    patch: { isOn: true },
+  });
+
+  assert.equal(commandsSent.length, 2);
+  assert.deepEqual(commandsSent[0], {
+    method: 'set_device_info',
+    params: { device_on: true },
+  });
+  assert.deepEqual(commandsSent[1], {
+    system: { set_relay_state: { state: 1 } },
+  });
+});
+

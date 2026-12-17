@@ -143,14 +143,12 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
               />
             ) : (
               <div className="relative w-full h-full min-h-[280px] flex flex-col justify-end">
-                {currentVideo.coverUrl && (
-                  <img
-                    src={currentVideo.coverUrl}
-                    alt={currentVideo.title}
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover opacity-65"
-                  />
-                )}
+                <img
+                  src={currentVideo.coverUrl || '/assets/aistudio/image_21c3759d_b0f78f72.jpg'}
+                  alt={currentVideo.title}
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full object-cover opacity-65"
+                />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-black/20" />
                 <div className="relative p-6 text-white space-y-4">
                   <div className="flex items-center justify-between gap-4">
@@ -364,18 +362,12 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                 className="text-left group cursor-pointer focus:outline-none"
               >
                 <div className="aspect-[3/4] bg-slate-900 relative overflow-hidden">
-                  {v.coverUrl ? (
-                    <img
-                      src={v.coverUrl}
-                      alt={v.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-500">
-                      <Film className="w-8 h-8" />
-                    </div>
-                  )}
+                  <img
+                    src={v.coverUrl || '/assets/aistudio/image_21c3759d_b0f78f72.jpg'}
+                    alt={v.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
                   <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/85 via-black/40 to-transparent" />
                   <div className="absolute bottom-3 left-3 right-3 text-white">
                     <div className="text-[11px] font-mono text-slate-200">

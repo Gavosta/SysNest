@@ -72,12 +72,14 @@ async function createWindow() {
     // Allow window to open even if server is already running externally
   }
 
+  const windowIcon = path.join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png');
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 960,
     minHeight: 640,
     title: 'SysNest — Serveur Domestique Windows',
+    ...(fs.existsSync(windowIcon) ? { icon: windowIcon } : {}),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -93,6 +95,9 @@ async function createWindow() {
   await win.loadURL(SERVER_URL);
 }
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.sysnest.desktop');
+}
 app.whenReady().then(createWindow);
 
 app.on('window-all-closed', () => {

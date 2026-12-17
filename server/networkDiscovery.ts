@@ -10,6 +10,11 @@ import { promisify } from 'util';
 import { loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
 import { controlTapoCloudDevice, listTapoCloudDevices } from './tapoCloud.ts';
+import {
+  controlAlexaSmarthomeDevice,
+  findAndControlAlexaDeviceByName,
+  isAlexaConfigured,
+} from './alexaRemote.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -66,6 +71,10 @@ const CAMERA_VENDOR_OUIS = new Map<string, string>([
   ['8C:E7:48', 'Ezviz'], ['28:57:BE', 'Ezviz'],
   ['2C:AA:8E', 'Wyze'], ['7C:78:B2', 'Wyze'],
 ]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export function normalizeMac(raw: string): string {
   const hex = raw.replace(/[^a-fA-F0-9]/g, '').toUpperCase();
@@ -403,10 +412,162 @@ async function discoverTapoTdpUdp(broadcastTargets: string[]): Promise<Discovere
   });
 }
 
-// ==================== ONVIF WS-DISCOVERY (PORT 3702) ====================
-async function discoverOnvifCameras(): Promise<DiscoveredHardware[]> {
+// ==================== ONVIF WS-DISCOVERY (PORT 3702) & STREAM URI ====================
+function buildOnvifSoapEnvelope(bodyXml: string, user = '', pass = ''): string {
+  let securityHeader = '';
+  if (user) {
+    const nonceBytes = crypto.randomBytes(16);
+    const nonceB64 = nonceBytes.toString('base64');
+    const created = new Date().toISOString();
+    const digest = crypto
+      .createHash('sha1')
+      .update(Buffer.concat([nonceBytes, Buffer.from(created, 'utf8'), Buffer.from(pass || '', 'utf8')]))
+      .digest('base64');
+    securityHeader = `<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>${user.replace(/[<>&]/g, '')}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd#Base64Binary">${nonceB64}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${created}</Created></UsernameToken></Security></s:Header>`;
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:trt="http://www.onvif.org/ver10/media/wsdl"
+            xmlns:tt="http://www.onvif.org/ver10/schema"
+            xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+  ${securityHeader}
+  <s:Body>${bodyXml}</s:Body>
+</s:Envelope>`;
+}
+
+function postOnvifSoap(targetUrl: string, soapXml: string, action: string, timeoutMs = 1800): Promise<string | null> {
   return new Promise((resolve) => {
-    const found = new Map<string, DiscoveredHardware>();
+    try {
+      const parsed = new URL(targetUrl);
+      const client = parsed.protocol === 'https:' ? https : http;
+      const payload = Buffer.from(soapXml, 'utf8');
+      const req = client.request(
+        parsed,
+        {
+          method: 'POST',
+          timeout: timeoutMs,
+          rejectUnauthorized: false,
+          headers: {
+            'Content-Type': `application/soap+xml; charset=utf-8; action="${action}"`,
+            'Content-Length': payload.length,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => {
+            if (chunks.reduce((acc, b) => acc + b.length, 0) < 65536) chunks.push(c);
+          });
+          res.on('end', () => {
+            if ((res.statusCode || 500) >= 400) {
+              resolve(null);
+              return;
+            }
+            resolve(Buffer.concat(chunks).toString('utf8'));
+          });
+        }
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.write(payload);
+      req.end();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function discoverOnvifStreamUri(
+  xaddrOrIp: string,
+  user = '',
+  pass = ''
+): Promise<{ streamUrl: string; snapshotUrl: string }> {
+  const candidates = xaddrOrIp.startsWith('http://') || xaddrOrIp.startsWith('https://')
+    ? [xaddrOrIp]
+    : [
+        `http://${xaddrOrIp}:2020/onvif/device_service`,
+        `http://${xaddrOrIp}:80/onvif/device_service`,
+        `http://${xaddrOrIp}:8000/onvif/device_service`,
+        `http://${xaddrOrIp}:8080/onvif/device_service`,
+      ];
+
+  for (const deviceUrl of candidates) {
+    const capsXml = await postOnvifSoap(
+      deviceUrl,
+      buildOnvifSoapEnvelope(
+        '<tds:GetCapabilities><tds:Category>Media</tds:Category></tds:GetCapabilities>',
+        user,
+        pass
+      ),
+      'http://www.onvif.org/ver10/device/wsdl/GetCapabilities',
+      1500
+    );
+    const mediaXAddr =
+      capsXml?.match(/<[^>]*Media[^>]*>[\s\S]*?<[^>]*XAddr[^>]*>([^<]+)<\/[^>]*XAddr>/i)?.[1]?.trim() ||
+      deviceUrl.replace(/device_service$/i, 'media_service');
+
+    const profilesXml = await postOnvifSoap(
+      mediaXAddr,
+      buildOnvifSoapEnvelope('<trt:GetProfiles/>', user, pass),
+      'http://www.onvif.org/ver10/media/wsdl/GetProfiles',
+      1600
+    );
+    if (!profilesXml) continue;
+
+    const tokenMatches = Array.from(profilesXml.matchAll(/<[^>]*Profiles[^>]*token="([^"]+)"/gi)).map((m) => m[1]);
+    if (tokenMatches.length === 0) continue;
+
+    let foundStream = '';
+    let foundSnap = '';
+    for (const token of tokenMatches.slice(0, 2)) {
+      if (!foundStream) {
+        const uriXml = await postOnvifSoap(
+          mediaXAddr,
+          buildOnvifSoapEnvelope(
+            `<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>${token}</trt:ProfileToken></trt:GetStreamUri>`,
+            user,
+            pass
+          ),
+          'http://www.onvif.org/ver10/media/wsdl/GetStreamUri',
+          1600
+        );
+        const uri = uriXml?.match(/<[^>]*Uri[^>]*>([^<]+)<\/[^>]*Uri>/i)?.[1]?.trim().replace(/&amp;/g, '&');
+        if (uri && uri.startsWith('rtsp://')) {
+          foundStream = uri;
+        }
+      }
+      if (!foundSnap) {
+        const snapXml = await postOnvifSoap(
+          mediaXAddr,
+          buildOnvifSoapEnvelope(
+            `<trt:GetSnapshotUri><trt:ProfileToken>${token}</trt:ProfileToken></trt:GetSnapshotUri>`,
+            user,
+            pass
+          ),
+          'http://www.onvif.org/ver10/media/wsdl/GetSnapshotUri',
+          1200
+        );
+        const snap = snapXml?.match(/<[^>]*Uri[^>]*>([^<]+)<\/[^>]*Uri>/i)?.[1]?.trim().replace(/&amp;/g, '&');
+        if (snap && (snap.startsWith('http://') || snap.startsWith('https://'))) {
+          foundSnap = snap;
+        }
+      }
+      if (foundStream && foundSnap) break;
+    }
+
+    if (foundStream || foundSnap) {
+      return { streamUrl: foundStream, snapshotUrl: foundSnap };
+    }
+  }
+
+  return { streamUrl: '', snapshotUrl: '' };
+}
+
+async function discoverOnvifCameras(): Promise<DiscoveredHardware[]> {
+  const discoveredRaw = await new Promise<Array<{ ip: string; xaddr: string; hardwareModel: string; isTapo: boolean }>>((resolve) => {
+    const found = new Map<string, { ip: string; xaddr: string; hardwareModel: string; isTapo: boolean }>();
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
     socket.on('error', () => {
@@ -430,30 +591,10 @@ async function discoverOnvifCameras(): Promise<DiscoveredHardware[]> {
       }
 
       const ip = rinfo.address;
+      const firstXAddr = xaddrs.trim().split(/\s+/).find((u) => u.startsWith('http')) || '';
       const isTapo = hardwareModel.toLowerCase().includes('tapo') || xaddrs.includes(':2020');
-      const displayName = isTapo && !hardwareModel.toLowerCase().includes('tapo')
-        ? `Caméra Tapo ${hardwareModel}`
-        : hardwareModel;
 
-      found.set(ip, {
-        key: ip,
-        name: `${displayName} (${ip})`,
-        brand: 'camera',
-        category: 'camera',
-        room: 'Wi-Fi Local',
-        ipAddress: ip,
-        macAddress: ip,
-        wifiBand: '2.4 GHz',
-        isOn: true,
-        powerWatts: 4.5,
-        brightness: 100,
-        signalDbm: -50,
-        streamUrl: `rtsp://${ip}:554/stream1`,
-        snapshotUrl: '',
-        source: 'onvif',
-        externalId: `onvif-${ip}`,
-        model: hardwareModel,
-      });
+      found.set(ip, { ip, xaddr: firstXAddr, hardwareModel, isTapo });
     });
 
     const buildProbe = (withType: boolean) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -489,6 +630,37 @@ async function discoverOnvifCameras(): Promise<DiscoveredHardware[]> {
       resolve(Array.from(found.values()));
     }, 1800);
   });
+
+  const resolvedCameras = await Promise.all(
+    discoveredRaw.map(async (entry): Promise<DiscoveredHardware> => {
+      const displayName = entry.isTapo && !entry.hardwareModel.toLowerCase().includes('tapo')
+        ? `Caméra Tapo ${entry.hardwareModel}`
+        : entry.hardwareModel;
+      const probed = entry.xaddr ? await discoverOnvifStreamUri(entry.xaddr) : { streamUrl: '', snapshotUrl: '' };
+
+      return {
+        key: entry.ip,
+        name: `${displayName} (${entry.ip})`,
+        brand: 'camera',
+        category: 'camera',
+        room: 'Wi-Fi Local',
+        ipAddress: entry.ip,
+        macAddress: entry.ip,
+        wifiBand: '2.4 GHz',
+        isOn: true,
+        powerWatts: 4.5,
+        brightness: 100,
+        signalDbm: -50,
+        streamUrl: probed.streamUrl || `rtsp://${entry.ip}:554/stream1`,
+        snapshotUrl: probed.snapshotUrl || '',
+        source: 'onvif',
+        externalId: `onvif-${entry.ip}`,
+        model: entry.hardwareModel,
+      };
+    })
+  );
+
+  return resolvedCameras;
 }
 
 // ==================== SSDP DISCOVERY (PORT 1900) ====================
@@ -714,6 +886,7 @@ export async function scanLocalNetwork(): Promise<{
         name: dev.source === 'kasa_lan' || dev.source === 'onvif' ? dev.name : prev.name,
         macAddress: dev.macAddress.includes(':') ? dev.macAddress : prev.macAddress,
         streamUrl: dev.streamUrl || prev.streamUrl,
+        snapshotUrl: dev.snapshotUrl || prev.snapshotUrl,
         model: dev.model || prev.model,
       });
     }
@@ -896,12 +1069,23 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
   devices: DiscoveredHardware[];
   cloudTotal: number;
 }> {
-  const rawDevices = await listTapoCloudDevices(email, password);
-  const arpMacs = await readSystemArpTable();
+  const { subnets, isCloudSandbox } = getLocalNetworkInfo();
+  const broadcastTargets = ['255.255.255.255', ...subnets.map((s) => s.broadcast)];
+  const [rawDevices, arpMacs, tdpDevices] = await Promise.all([
+    listTapoCloudDevices(email, password),
+    isCloudSandbox ? Promise.resolve(new Map<string, string>()) : readSystemArpTable(),
+    isCloudSandbox ? Promise.resolve([] as DiscoveredHardware[]) : discoverTapoTdpUdp(broadcastTargets),
+  ]);
 
   const ipByMac = new Map<string, string>();
   for (const [ip, mac] of arpMacs.entries()) {
     ipByMac.set(normalizeMac(mac), ip);
+  }
+  for (const tdp of tdpDevices) {
+    const tdpMac = normalizeMac(tdp.macAddress);
+    if (tdpMac.includes(':') && net.isIPv4(tdp.ipAddress)) {
+      ipByMac.set(tdpMac, tdp.ipAddress);
+    }
   }
 
   const mapped: DiscoveredHardware[] = [];
@@ -989,7 +1173,13 @@ export async function controlPhysicalDevice(opts: {
   tapoEmail: string;
   tapoPassword: string;
   patch: { isOn?: boolean; brightness?: number; colorTemp?: number };
-}): Promise<{ applied: boolean; detail?: string }> {
+}): Promise<{
+  applied: boolean;
+  detail?: string;
+  resolvedIp?: string;
+  resolvedExternalId?: string;
+  resolvedModel?: string;
+}> {
   const {
     source,
     brand,
@@ -1004,103 +1194,470 @@ export async function controlPhysicalDevice(opts: {
     patch,
   } = opts;
   let localError = '';
+  const { isCloudSandbox } = getLocalNetworkInfo();
 
-  if (source === 'kasa_lan' && net.isIPv4(ipAddress)) {
-    if (typeof patch.isOn === 'boolean') {
-      const resp = await sendKasaTcpCommand(ipAddress, {
-        system: { set_relay_state: { state: patch.isOn ? 1 : 0 } },
-      });
-      const system = resp?.system as Record<string, unknown> | undefined;
-      const result = system?.set_relay_state as Record<string, unknown> | undefined;
-      const applied = Number(result?.err_code) === 0;
-      if (applied) return { applied: true, detail: 'Kasa LAN' };
-      localError = resp ? 'commande refusée par Kasa' : 'hôte Kasa injoignable';
+  if (brand === 'alexa') {
+    if (!isAlexaConfigured()) {
+      return {
+        applied: false,
+        detail: 'Connectez votre compte Amazon Alexa dans Domotique pour commander cet appareil.',
+      };
     }
-    if ((typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') && category === 'bulb') {
-      const resp = await sendKasaTcpCommand(ipAddress, {
-        'smartlife.iot.smartbulb.lightingservice': {
-          transition_light_state: {
-            on_off: 1,
-            ...(typeof patch.brightness === 'number' ? { brightness: patch.brightness } : {}),
-            ...(typeof patch.colorTemp === 'number' ? { color_temp: patch.colorTemp } : {}),
-          },
-        },
-      });
-      const service = resp?.['smartlife.iot.smartbulb.lightingservice'] as Record<string, unknown> | undefined;
-      const result = service?.transition_light_state as Record<string, unknown> | undefined;
-      const applied = Number(result?.err_code) === 0;
-      if (applied) return { applied: true, detail: 'Kasa LAN' };
-      localError = resp ? 'commande refusée par l’ampoule Kasa' : 'ampoule Kasa injoignable';
-    }
-  }
-
-  if ((brand === 'tapo' || source === 'tapo_cloud' || source === 'kasa_lan') && tapoEmail && tapoPassword) {
-    if (net.isIPv4(ipAddress)) {
+    if (externalId) {
       try {
-        const dev = await loginDeviceByIp(tapoEmail, tapoPassword, ipAddress);
-        if (typeof patch.isOn === 'boolean') {
-          if (patch.isOn) await dev.turnOn();
-          else await dev.turnOff();
+        await controlAlexaSmarthomeDevice(externalId, patch);
+        return { applied: true, detail: 'Amazon Alexa Smart Home', resolvedExternalId: externalId };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur Alexa Smart Home';
+        const byName = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
+        if (byName.matched && byName.entityId) {
+          return { applied: true, detail: byName.detail, resolvedExternalId: byName.entityId };
         }
-        if (typeof patch.brightness === 'number' && category === 'bulb') {
-          await dev.setBrightness(patch.brightness);
-        }
-        if (typeof patch.colorTemp === 'number' && category === 'bulb') {
-          await dev.setColour(patch.colorTemp < 3000 ? 'warmwhite' : patch.colorTemp < 5000 ? 'white' : 'daylightwhite');
-        }
-        return { applied: true, detail: 'Tapo KLAP local' };
-      } catch (error) {
-        localError = error instanceof Error ? error.message : String(error);
+        return { applied: false, detail: msg };
       }
     }
-
-    try {
-      await controlTapoCloudDevice({
-        email: tapoEmail,
-        password: tapoPassword,
-        category,
-        externalId,
-        macAddress,
-        ipAddress,
-        deviceName,
-        model,
-        patch,
-      });
-      return { applied: true, detail: 'TP-Link Cloud' };
-    } catch (error) {
-      const cloudError = error instanceof Error ? error.message : String(error);
-      const localDetail = localError ? ` (réseau local : ${humanizeTapoLocalError(localError)})` : '';
-      return { applied: false, detail: `TP-Link Cloud : ${cloudError}${localDetail}` };
+    const byName = await findAndControlAlexaDeviceByName(deviceName, '', patch);
+    if (byName.matched && byName.entityId) {
+      return { applied: true, detail: byName.detail, resolvedExternalId: byName.entityId };
     }
-  }
-
-  if ((brand === 'tapo' || source === 'tapo_cloud' || source === 'kasa_lan') && (!tapoEmail || !tapoPassword)) {
     return {
       applied: false,
-      detail: 'Configurez votre adresse courriel et votre mot de passe TP-Link/Tapo dans les intégrations.',
+      detail: byName.detail || 'Appareil introuvable dans Amazon Alexa Smart Home. Synchronisez Alexa puis réessayez.',
     };
   }
 
-  if (brand === 'tplink') {
-    return { applied: false, detail: 'Le contrôle de cet appareil TP-Link n’est pas encore pris en charge.' };
+  if (brand === 'tplink' && category !== 'plug' && category !== 'bulb' && category !== 'sensor') {
+    return { applied: false, detail: 'Les routeurs/répéteurs TP-Link ne peuvent pas être allumés ou éteints à distance.' };
+  }
+
+  let resolvedIp = net.isIPv4(ipAddress) ? ipAddress : '';
+  if (!resolvedIp && !isCloudSandbox && macAddress) {
+    const arp = await readSystemArpTable();
+    const targetMac = normalizeMac(macAddress);
+    for (const [ip, arpMac] of arp.entries()) {
+      if (normalizeMac(arpMac) === targetMac) {
+        resolvedIp = ip;
+        break;
+      }
+    }
+  }
+
+  const isKasaModel = /^(HS|KP|KL|LB|EP|KS|KT)\d{2,3}/i.test(model.trim());
+  const shouldTryKasaLan =
+    Boolean(resolvedIp) &&
+    !isCloudSandbox &&
+    (source === 'kasa_lan' || isKasaModel || brand === 'tplink' || source === 'manual');
+
+  if (shouldTryKasaLan && resolvedIp) {
+    const kasaPortOpen = await probeTcpPort(resolvedIp, 9999, 650);
+    if (kasaPortOpen) {
+      if (category === 'bulb') {
+        const lightState: Record<string, number> = {};
+        if (typeof patch.isOn === 'boolean') lightState.on_off = patch.isOn ? 1 : 0;
+        else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') lightState.on_off = 1;
+        if (typeof patch.brightness === 'number') lightState.brightness = patch.brightness;
+        if (typeof patch.colorTemp === 'number') lightState.color_temp = Math.max(2500, Math.min(6500, patch.colorTemp));
+        const resp = await sendKasaTcpCommand(resolvedIp, {
+          'smartlife.iot.smartbulb.lightingservice': {
+            transition_light_state: lightState,
+          },
+        });
+        const service = resp?.['smartlife.iot.smartbulb.lightingservice'] as Record<string, unknown> | undefined;
+        const result = service?.transition_light_state as Record<string, unknown> | undefined;
+        if (resp && Number(result?.err_code ?? 0) === 0) {
+          return { applied: true, detail: 'Kasa LAN', resolvedIp };
+        }
+        localError = resp ? 'commande refusée par l’ampoule Kasa' : 'ampoule Kasa injoignable';
+      } else if (typeof patch.isOn === 'boolean') {
+        const resp = await sendKasaTcpCommand(resolvedIp, {
+          system: { set_relay_state: { state: patch.isOn ? 1 : 0 } },
+        });
+        const system = resp?.system as Record<string, unknown> | undefined;
+        const result = system?.set_relay_state as Record<string, unknown> | undefined;
+        if (resp && Number(result?.err_code ?? 0) === 0) {
+          return { applied: true, detail: 'Kasa LAN', resolvedIp };
+        }
+        localError = resp ? 'commande refusée par Kasa' : 'hôte Kasa injoignable';
+      }
+    }
+  }
+
+  if (brand === 'tapo' || brand === 'tplink' || source === 'tapo_cloud' || source === 'kasa_lan') {
+    if (tapoEmail && tapoPassword && resolvedIp && !isCloudSandbox) {
+      const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 750);
+      if (tapoPortOpen) {
+        try {
+          const dev = await Promise.race([
+            loginDeviceByIp(tapoEmail, tapoPassword, resolvedIp),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Délai local Tapo expiré')), 4500)),
+          ]);
+          if (patch.isOn === false) {
+            await dev.turnOff();
+          } else if (patch.isOn === true || typeof patch.brightness === 'number') {
+            await dev.turnOn();
+          }
+          if (typeof patch.brightness === 'number' && category === 'bulb') {
+            await dev.setBrightness(patch.brightness);
+          }
+          if (typeof patch.colorTemp === 'number' && category === 'bulb') {
+            const clampedTemp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+            try {
+              await dev.setColour(`${clampedTemp}k`);
+            } catch (colorErr) {
+              if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
+                throw colorErr;
+              }
+            }
+          }
+          return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
+        } catch (error) {
+          localError = error instanceof Error ? error.message : String(error);
+        }
+      } else if (!localError) {
+        localError = `appareil injoignable sur ${resolvedIp}`;
+      }
+    }
+
+    let cloudError = '';
+    if (tapoEmail && tapoPassword) {
+      try {
+        const cloudRes = await controlTapoCloudDevice({
+          email: tapoEmail,
+          password: tapoPassword,
+          category,
+          externalId,
+          macAddress,
+          ipAddress: resolvedIp || ipAddress,
+          deviceName,
+          model,
+          patch,
+        });
+        return {
+          applied: true,
+          detail: 'TP-Link Cloud',
+          resolvedIp: cloudRes.ip && net.isIPv4(cloudRes.ip) ? cloudRes.ip : resolvedIp || undefined,
+          resolvedExternalId: cloudRes.deviceId || undefined,
+          resolvedModel: cloudRes.model || undefined,
+        };
+      } catch (error) {
+        cloudError = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    // Automatic cloud fallback through linked Amazon Alexa Smart Home if Tapo Cloud/LAN couldn't reach it
+    if (isAlexaConfigured()) {
+      const alexaFallback = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
+      if (alexaFallback.matched && !alexaFallback.detail?.startsWith('Erreur') && alexaFallback.entityId) {
+        return {
+          applied: true,
+          detail: 'Amazon Alexa (relais Cloud)',
+          resolvedExternalId: alexaFallback.entityId,
+        };
+      }
+    }
+
+    if (!tapoEmail || !tapoPassword) {
+      return {
+        applied: false,
+        detail: localError
+          ? `Contrôle local échoué (${humanizeTapoLocalError(localError)}). Connectez votre compte TP-Link Tapo ou Amazon Alexa dans les intégrations.`
+          : 'Configurez votre compte TP-Link Tapo (ou Amazon Alexa) dans les intégrations pour commander cet appareil.',
+      };
+    }
+
+    const localDetail = localError ? ` (réseau local : ${humanizeTapoLocalError(localError)})` : '';
+    return { applied: false, detail: `TP-Link Cloud : ${cloudError || 'échec'}${localDetail}` };
   }
 
   return { applied: false };
 }
 
+export async function probeAndSyncAddedDevice(opts: {
+  name: string;
+  brand: DeviceBrand;
+  category: DeviceCategory;
+  ipAddress: string;
+  macAddress: string;
+  model: string;
+  streamUrl: string;
+  tapoEmail: string;
+  tapoPassword: string;
+}): Promise<{
+  name: string;
+  macAddress: string;
+  ipAddress: string;
+  model: string;
+  isOn: boolean;
+  brightness: number;
+  signalDbm: number;
+  powerWatts: number;
+  streamUrl: string;
+  source: DeviceSource;
+  externalId: string;
+  syncedWith: string;
+}> {
+  const { isCloudSandbox } = getLocalNetworkInfo();
+  let resolvedName = opts.name;
+  let resolvedMac = normalizeMac(opts.macAddress);
+  let resolvedIp = opts.ipAddress.trim();
+  let resolvedModel = opts.model.trim();
+  let isOn = true;
+  let brightness = 100;
+  let signalDbm = -48;
+  let powerWatts = opts.category === 'plug' ? 18.0 : opts.category === 'bulb' ? 7.5 : 4.5;
+  let resolvedStreamUrl = opts.streamUrl.trim();
+  let resolvedSource: DeviceSource = 'manual';
+  let resolvedExternalId = '';
+  let syncedWith = 'Local SysNest';
+
+  // 1. Probe LAN Kasa TCP (port 9999)
+  if ((opts.brand === 'tapo' || opts.brand === 'tplink') && net.isIPv4(resolvedIp) && !isCloudSandbox) {
+    if (await probeTcpPort(resolvedIp, 9999, 650)) {
+      const infoRes = await sendKasaTcpCommand(resolvedIp, { system: { get_sysinfo: {} } }, 1500);
+      const info = (infoRes?.system as { get_sysinfo?: Record<string, unknown> } | undefined)?.get_sysinfo;
+      if (info) {
+        resolvedSource = 'kasa_lan';
+        resolvedModel = String(info.model || resolvedModel || 'TP-Link Kasa');
+        if (typeof info.alias === 'string' && info.alias.trim() && !opts.name) resolvedName = info.alias.trim();
+        if (typeof info.mac === 'string') resolvedMac = normalizeMac(info.mac);
+        if (typeof info.deviceId === 'string') resolvedExternalId = info.deviceId;
+        if (typeof info.relay_state === 'number') isOn = info.relay_state === 1;
+        else if (isRecord(info.light_state)) isOn = Number(info.light_state.on_off ?? 1) === 1;
+        if (typeof info.rssi === 'number') signalDbm = info.rssi;
+        syncedWith = 'TP-Link Kasa LAN';
+      }
+    }
+
+    // 2. Probe LAN Tapo KLAP (port 80)
+    if (resolvedSource === 'manual' && opts.tapoEmail && opts.tapoPassword && (await probeTcpPort(resolvedIp, 80, 750))) {
+      try {
+        const dev = await Promise.race([
+          loginDeviceByIp(opts.tapoEmail, opts.tapoPassword, resolvedIp),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
+        ]);
+        const info = await dev.getDeviceInfo();
+        resolvedSource = 'tapo_cloud';
+        resolvedModel = String(info.model || resolvedModel || 'Tapo');
+        if (typeof info.mac === 'string' && info.mac) resolvedMac = normalizeMac(info.mac);
+        if (typeof info.device_id === 'string' && info.device_id) resolvedExternalId = info.device_id;
+        isOn = Boolean(info.device_on);
+        if ('brightness' in info && typeof (info as { brightness?: number }).brightness === 'number') {
+          brightness = Number((info as { brightness?: number }).brightness);
+        }
+        if (typeof info.rssi === 'number') signalDbm = info.rssi;
+        syncedWith = 'TP-Link Tapo LAN';
+      } catch {
+        // Fallback to cloud below
+      }
+    }
+  }
+
+  // 3. Match against TP-Link Cloud account if connected
+  if ((opts.brand === 'tapo' || opts.brand === 'tplink' || opts.brand === 'camera') && opts.tapoEmail && opts.tapoPassword && !resolvedExternalId) {
+    try {
+      const cloudList = await listTapoCloudDevices(opts.tapoEmail, opts.tapoPassword);
+      const normMac = resolvedMac.replace(/[^A-F0-9]/g, '');
+      const normName = opts.name.trim().toLocaleLowerCase();
+      const match = cloudList.find((c) => {
+        const cMac = normalizeMac(c.deviceMac || '').replace(/[^A-F0-9]/g, '');
+        const cAlias = c.alias ? decodeTapoAlias(c.alias).trim().toLocaleLowerCase() : '';
+        const cName = (c.deviceName || '').trim().toLocaleLowerCase();
+        return (
+          (net.isIPv4(resolvedIp) && c.ip === resolvedIp) ||
+          (normMac.length === 12 && cMac === normMac) ||
+          (normName && (cAlias === normName || cName === normName))
+        );
+      });
+      if (match) {
+        resolvedSource = 'tapo_cloud';
+        resolvedExternalId = match.deviceId;
+        if (match.deviceMac) resolvedMac = normalizeMac(match.deviceMac);
+        if (match.ip && net.isIPv4(match.ip)) resolvedIp = match.ip;
+        if (match.deviceModel) resolvedModel = match.deviceModel;
+        isOn = match.status === 1;
+        syncedWith = 'TP-Link Tapo Cloud';
+      }
+    } catch {
+      // Cloud lookup optional
+    }
+  }
+
+  // 4. Match against Amazon Alexa Smart Home (and run Alexa discovery if brand === 'alexa')
+  if ((opts.brand === 'alexa' || ((opts.brand === 'tapo' || opts.brand === 'tplink') && !resolvedExternalId)) && isAlexaConfigured()) {
+    try {
+      const { getAlexaSmarthomeDevices, discoverAlexaSmarthomeDevices } = await import('./alexaRemote.ts');
+      const smartList = opts.brand === 'alexa'
+        ? await discoverAlexaSmarthomeDevices().catch(() => getAlexaSmarthomeDevices())
+        : await getAlexaSmarthomeDevices();
+      const normName = opts.name.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+      const match = smartList.find((d) =>
+        d.name.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '') === normName
+      );
+      if (match) {
+        resolvedExternalId = match.entityId;
+        if (match.model) resolvedModel = match.model;
+        if (typeof match.isOn === 'boolean') isOn = match.isOn;
+        if (typeof match.brightness === 'number') brightness = match.brightness;
+        syncedWith = 'Amazon Alexa Smart Home';
+      }
+    } catch {
+      // Alexa lookup optional
+    }
+  }
+
+  // 5. Probe Camera RTSP ports if camera
+  if (opts.brand === 'camera' && net.isIPv4(resolvedIp) && !isCloudSandbox && !resolvedStreamUrl) {
+    const port554 = await probeTcpPort(resolvedIp, 554, 650);
+    const port8554 = !port554 ? await probeTcpPort(resolvedIp, 8554, 650) : false;
+    if (port554 || port8554) {
+      resolvedStreamUrl = `rtsp://${resolvedIp}:${port554 ? 554 : 8554}/stream1`;
+      syncedWith = 'Caméra RTSP LAN';
+    }
+  }
+
+  powerWatts = isOn ? (opts.category === 'plug' ? 18.0 : opts.category === 'bulb' ? Number(((brightness / 100) * 9.5).toFixed(1)) : 4.5) : 0.3;
+
+  return {
+    name: resolvedName,
+    macAddress: resolvedMac,
+    ipAddress: resolvedIp || 'Tapo Cloud',
+    model: resolvedModel,
+    isOn,
+    brightness,
+    signalDbm,
+    powerWatts,
+    streamUrl: resolvedStreamUrl,
+    source: resolvedSource,
+    externalId: resolvedExternalId,
+    syncedWith,
+  };
+}
+
 // ==================== LIVE CAMERA SNAPSHOT / RTSP FRAME ====================
+export function redactRtspCredentials(text: string): string {
+  return text.replace(/rtsp:\/\/[^@\s/]+@/gi, 'rtsp://***@');
+}
+
 export function injectRtspCredentials(rtspUrl: string, user: string, pass: string): string {
-  if (!user || !rtspUrl.startsWith('rtsp://')) return rtspUrl;
+  const trimmed = rtspUrl.trim();
+  if (!user || !trimmed.toLowerCase().startsWith('rtsp://')) return trimmed;
   try {
-    const parsed = new URL(rtspUrl);
+    const parsed = new URL(trimmed);
     if (!parsed.username) {
       parsed.username = user;
       parsed.password = pass;
     }
     return parsed.toString();
   } catch {
-    return rtspUrl;
+    return trimmed;
   }
+}
+
+export interface RtspStreamCandidate {
+  streamUrl: string;
+  transport: 'tcp' | 'udp';
+}
+
+export function buildCameraRtspCandidates(streamUrl: string, ipAddress: string): RtspStreamCandidate[] {
+  const urls: string[] = [];
+  const addUrl = (u: string) => {
+    const clean = u.trim();
+    if (clean.toLowerCase().startsWith('rtsp://') && !urls.includes(clean)) {
+      urls.push(clean);
+    }
+  };
+
+  if (streamUrl) addUrl(streamUrl);
+  if (net.isIPv4(ipAddress)) {
+    if (urls.length === 0) {
+      addUrl(`rtsp://${ipAddress}:554/stream1`);
+      addUrl(`rtsp://${ipAddress}:554/stream2`);
+    }
+  }
+
+  // Generate secondary / substream URL variants for the primary URL
+  const base = urls[0];
+  if (base) {
+    if (/\/stream1(?:$|\?)/i.test(base)) {
+      addUrl(base.replace(/\/stream1/i, '/stream2'));
+    } else if (/\/h264Preview_01_main/i.test(base)) {
+      addUrl(base.replace(/\/h264Preview_01_main/i, '/h264Preview_01_sub'));
+    } else if (/\/Streaming\/Channels\/101/i.test(base)) {
+      addUrl(base.replace(/\/Streaming\/Channels\/101/i, '/Streaming/Channels/102'));
+    } else {
+      try {
+        const parsed = new URL(base);
+        if (!parsed.pathname || parsed.pathname === '/') {
+          parsed.pathname = '/stream1';
+          addUrl(parsed.toString());
+          parsed.pathname = '/stream2';
+          addUrl(parsed.toString());
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+    }
+  }
+
+  const candidates: RtspStreamCandidate[] = [];
+  for (const url of urls) {
+    candidates.push({ streamUrl: url, transport: 'tcp' });
+    candidates.push({ streamUrl: url, transport: 'udp' });
+  }
+  return candidates;
+}
+
+export function classifyCameraFfmpegError(rawStderr: string, hasAuthUser: boolean): {
+  message: string;
+  isAuthError: boolean;
+  isNetworkUnreachable: boolean;
+} {
+  const lower = redactRtspCredentials(rawStderr).toLowerCase();
+  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('authentication')) {
+    return {
+      message: hasAuthUser
+        ? 'Identifiants caméra refusés (401). Vérifiez le Compte caméra dans les paramètres (⚙).'
+        : 'Compte caméra requis : créez un Compte caméra dans l’app Tapo (Paramètres → Avancés → Compte de la caméra) et saisissez-le via ⚙.',
+      isAuthError: true,
+      isNetworkUnreachable: false,
+    };
+  }
+  if (lower.includes('connection refused') || lower.includes('econnrefused')) {
+    return {
+      message: 'Port RTSP refusé par la caméra. Activez le Compte caméra / ONVIF / RTSP sur la caméra.',
+      isAuthError: false,
+      isNetworkUnreachable: true,
+    };
+  }
+  if (lower.includes('no route to host') || lower.includes('network is unreachable') || lower.includes('timed out') || lower.includes('etimedout')) {
+    return {
+      message: 'Caméra injoignable sur le réseau local depuis cet hôte.',
+      isAuthError: false,
+      isNetworkUnreachable: true,
+    };
+  }
+  if (lower.includes('404') || lower.includes('not found')) {
+    return {
+      message: 'Chemin de flux RTSP introuvable sur la caméra (vérifiez /stream1 ou /stream2).',
+      isAuthError: false,
+      isNetworkUnreachable: false,
+    };
+  }
+  return {
+    message: !hasAuthUser
+      ? 'Flux RTSP indisponible. Renseignez les identifiants Compte caméra via ⚙ ou vérifiez le réseau local.'
+      : 'Flux RTSP indisponible. Vérifiez l’adresse RTSP, le réseau local et le compte caméra.',
+    isAuthError: false,
+    isNetworkUnreachable: false,
+  };
+}
+
+function isJpegOrImageBuffer(buf: Buffer): boolean {
+  if (buf.length < 16) return false;
+  // JPEG SOI (FF D8) or PNG (89 50 4E 47)
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  return isJpeg || isPng;
 }
 
 function fetchHttpBinary(urlStr: string, authHeader?: string): Promise<Buffer | null> {
@@ -1116,15 +1673,21 @@ function fetchHttpBinary(urlStr: string, authHeader?: string): Promise<Buffer | 
           resolve(null);
           return;
         }
-        const ct = String(res.headers['content-type'] || '');
-        if (!ct.includes('image') && !ct.includes('octet-stream')) {
-          res.resume();
-          resolve(null);
-          return;
-        }
+        const ct = String(res.headers['content-type'] || '').toLowerCase();
         const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
+        let total = 0;
+        res.on('data', (c: Buffer) => {
+          total += c.length;
+          if (total <= 8 * 1024 * 1024) chunks.push(c);
+        });
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          if (isJpegOrImageBuffer(buf) || (buf.length > 100 && (ct.includes('image') || ct.includes('octet-stream')))) {
+            resolve(buf);
+          } else {
+            resolve(null);
+          }
+        });
       });
       req.on('error', () => resolve(null));
       req.on('timeout', () => {
@@ -1153,42 +1716,69 @@ export async function grabCameraLiveJpeg(opts: {
     if (img && img.length > 100) return { buffer: img };
   }
 
-  // 2. Try RTSP frame capture via ffmpeg (supports Tapo C210/C320WS, Reolink, Hikvision, Dahua, etc.)
-  if (streamUrl.startsWith('rtsp://')) {
-    const authedRtsp = injectRtspCredentials(streamUrl, authUser, authPass);
+  // 2. Try RTSP frame capture via ffmpeg across primary/substream + TCP/UDP candidates
+  let lastStderr = '';
+  const candidates = buildCameraRtspCandidates(streamUrl, ipAddress);
+  for (const candidate of candidates) {
+    const authedRtsp = injectRtspCredentials(candidate.streamUrl, authUser, authPass);
     try {
       const { stdout } = await execFileAsync(
         ffmpegPath || 'ffmpeg',
-        ['-y', '-rtsp_transport', 'tcp', '-i', authedRtsp, '-frames:v', '1', '-q:v', '4', '-f', 'image2', 'pipe:1'],
-        { encoding: 'buffer', timeout: 4500, maxBuffer: 5 * 1024 * 1024 }
+        [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-allowed_media_types', 'video',
+          '-timeout', '5000000',
+          '-analyzeduration', '3500000',
+          '-probesize', '2000000',
+          '-rtsp_transport', candidate.transport,
+          '-i', authedRtsp,
+          '-an',
+          '-map', '0:v:0',
+          '-frames:v', '1',
+          '-vf', "scale='min(1280,iw)':-2,format=yuvj420p",
+          '-strict', 'unofficial',
+          '-q:v', '4',
+          '-f', 'image2pipe',
+          '-vcodec', 'mjpeg',
+          'pipe:1',
+        ],
+        { encoding: 'buffer', timeout: 6500, maxBuffer: 6 * 1024 * 1024 }
       );
       if (stdout && stdout.length > 100) {
         return { buffer: stdout };
       }
-    } catch {
-      // ffmpeg unavailable or RTSP auth rejected — fallback to common HTTP snapshot URLs
+    } catch (err) {
+      const stderrBuf = (err as { stderr?: Buffer | string } | null)?.stderr;
+      const errMsg = Buffer.isBuffer(stderrBuf) ? stderrBuf.toString('utf8') : String(stderrBuf || '');
+      if (errMsg) lastStderr = errMsg;
+      const classified = classifyCameraFfmpegError(errMsg, Boolean(authUser));
+      // Stop immediately on 401/unreachable so we don't lock out credentials or waste timeouts
+      if (classified.isAuthError || classified.isNetworkUnreachable) {
+        break;
+      }
     }
   }
 
   // 3. Common HTTP JPEG snapshot paths on Wi-Fi / IP Webcam cameras
   if (net.isIPv4(ipAddress)) {
-    const candidates = [
+    const httpCandidates = [
       `http://${ipAddress}/snapshot.jpg`,
       `http://${ipAddress}:8080/shot.jpg`,
       `http://${ipAddress}/jpg/image.jpg`,
       `http://${ipAddress}/cgi-bin/snapshot.cgi`,
+      `http://${ipAddress}/snap.jpg`,
     ];
-    for (const candidate of candidates) {
+    for (const candidate of httpCandidates) {
       const img = await fetchHttpBinary(candidate, basicAuth);
       if (img && img.length > 100) return { buffer: img };
     }
   }
 
+  const classified = classifyCameraFfmpegError(lastStderr, Boolean(authUser));
   return {
     buffer: null,
-    reason: !authUser && streamUrl.startsWith('rtsp://')
-      ? 'Identifiant caméra requis (dans l’app Tapo : Paramètres > Avancés > Compte caméra) ou ffmpeg manquant sur l’hôte.'
-      : 'Flux vidéo local injoignable depuis cet hôte.',
+    reason: classified.message,
   };
 }
 
@@ -1196,8 +1786,9 @@ export function startCameraMjpegStream(opts: {
   streamUrl: string;
   authUser: string;
   authPass: string;
+  transport?: 'tcp' | 'udp';
 }) {
-  if (!opts.streamUrl.startsWith('rtsp://')) {
+  if (!opts.streamUrl.trim().toLowerCase().startsWith('rtsp://')) {
     throw new Error('Une adresse de flux RTSP est requise pour la vidéo en direct.');
   }
 
@@ -1205,20 +1796,23 @@ export function startCameraMjpegStream(opts: {
   return spawn(ffmpegPath || 'ffmpeg', [
     '-hide_banner',
     '-loglevel', 'error',
-    '-fflags', 'nobuffer',
+    '-fflags', '+genpts+discardcorrupt+nobuffer',
     '-flags', 'low_delay',
-    '-analyzeduration', '1000000',
-    '-probesize', '32768',
-    '-rtsp_transport', 'tcp',
+    '-allowed_media_types', 'video',
+    '-timeout', '6000000',
+    '-analyzeduration', '4000000',
+    '-probesize', '2000000',
+    '-rtsp_transport', opts.transport || 'tcp',
     '-i', streamUrl,
     '-an',
     '-map', '0:v:0',
-    '-vf', "fps=10,scale='min(800,iw)':-2",
+    '-vf', "fps=10,scale='min(800,iw)':-2,format=yuvj420p",
+    '-strict', 'unofficial',
     '-q:v', '6',
     '-f', 'image2pipe',
     '-vcodec', 'mjpeg',
     'pipe:1',
   ], {
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
 }

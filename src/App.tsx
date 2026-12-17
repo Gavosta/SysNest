@@ -26,7 +26,7 @@ import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
 import { PhoneView } from './components/PhoneView';
-import { apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
+import { ApiError, apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
   ActivityLog,
@@ -34,6 +34,7 @@ import type {
   AlexaRemoteDevice,
   AlexaRemoteStatus,
   AlexaRoutine,
+  AlexaSmarthomeDevice,
   AuthUser,
   CameraRecording,
   ClientPlatform,
@@ -55,6 +56,63 @@ import type {
   TailscaleConnectionInfo,
   WifiTrafficSummary,
 } from './types';
+
+const SESSION_STORAGE_KEY = 'sysnest_session_v1';
+
+interface StoredSession {
+  token: string;
+  user: AuthUser;
+  remembered?: boolean;
+}
+
+function readStoredSession(): StoredSession | null {
+  try {
+    const raw =
+      localStorage.getItem(SESSION_STORAGE_KEY) ||
+      sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredSession>;
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 0 &&
+      parsed.user &&
+      typeof parsed.user.id === 'number' &&
+      typeof parsed.user.username === 'string'
+    ) {
+      return {
+        token: parsed.token,
+        user: parsed.user,
+        remembered: parsed.remembered !== false,
+      };
+    }
+  } catch {
+    // Ignore malformed storage
+  }
+  return null;
+}
+
+function saveStoredSession(session: StoredSession): void {
+  try {
+    if (session.remembered !== false) {
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore quota/storage errors
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 type TabId =
   | 'home'
@@ -86,8 +144,9 @@ const NAV_ITEMS: Array<{
 ];
 
 export default function App() {
-  const [token, setToken] = useState<string | null>(null);
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
+  const [token, setToken] = useState<string | null>(() => initialSession?.token ?? null);
+  const [user, setUser] = useState<AuthUser | null>(() => initialSession?.user ?? null);
   const [skipAutoResume, setSkipAutoResume] = useState(false);
   const [platform, setPlatform] = useState<ClientPlatform>(() => detectBrowserPlatform());
   const [activeTab, setActiveTab] = useState<TabId>('home');
@@ -187,6 +246,46 @@ export default function App() {
     },
     []
   );
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    apiFetch<{ user: AuthUser }>('/api/auth/me', token)
+      .then((res) => {
+        if (!active) return;
+        setUser(res.user);
+        const stored = readStoredSession();
+        saveStoredSession({
+          token,
+          user: res.user,
+          remembered: stored ? stored.remembered !== false : true,
+        });
+      })
+      .catch(async (err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          try {
+            const resumed = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/resume', null, {
+              method: 'POST',
+              body: JSON.stringify({ platform }),
+            });
+            if (!active) return;
+            setToken(resumed.token);
+            setUser(resumed.user);
+            saveStoredSession({ token: resumed.token, user: resumed.user, remembered: true });
+            return;
+          } catch {
+            // Session expired or revoked; fall back to AuthGate
+          }
+          clearStoredSession();
+          setToken(null);
+          setUser(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, platform]);
 
   useEffect(() => {
     if (token) {
@@ -407,13 +506,20 @@ export default function App() {
     model?: string;
     authUser?: string;
     authPass?: string;
-  }) => {
-    if (!token) return;
+    externalId?: string;
+    source?: HomeDevice['source'];
+  }): Promise<HomeDevice> => {
+    if (!token) throw new Error('Non authentifié');
     const created = await apiFetch<HomeDevice>('/api/devices', token, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-    setDevices((prev) => (prev.some((d) => d.id === created.id) ? prev : [...prev, created]));
+    setDevices((prev) =>
+      prev.some((d) => d.id === created.id)
+        ? prev.map((d) => (d.id === created.id ? created : d))
+        : [...prev, created]
+    );
+    return created;
   };
 
   const handleDeleteDevice = async (id: number) => {
@@ -474,6 +580,7 @@ export default function App() {
   const handleSaveIntegrations = async (payload: {
     tapoEmail?: string;
     tapoPassword?: string;
+    clearTapo?: boolean;
     cameraDefaultUser?: string;
     cameraDefaultPass?: string;
     homeAssistantUrl?: string;
@@ -527,6 +634,53 @@ export default function App() {
     });
   };
 
+  const handleLoadAlexaSmarthome = useCallback(async (): Promise<AlexaSmarthomeDevice[]> => {
+    if (!token) throw new Error('Non authentifié');
+    return apiFetch<AlexaSmarthomeDevice[]>('/api/integrations/alexa/smarthome', token);
+  }, [token]);
+
+  const handleDiscoverAlexaSmarthome = useCallback(async (): Promise<{
+    devices: AlexaSmarthomeDevice[];
+    addedCount: number;
+    updatedCount: number;
+  }> => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      devices: AlexaSmarthomeDevice[];
+      addedCount: number;
+      updatedCount: number;
+    }>('/api/integrations/alexa/smarthome/discover', token, {
+      method: 'POST',
+      body: JSON.stringify({ importToDevices: true }),
+    });
+    const devs = await apiFetch<HomeDevice[]>('/api/devices', token);
+    setDevices(devs);
+    loadOverview(token).catch(() => {});
+    return res;
+  }, [token, loadOverview]);
+
+  const handleControlAlexaSmarthome = useCallback(async (
+    entityId: string,
+    patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+  ): Promise<void> => {
+    if (!token) throw new Error('Non authentifié');
+    await apiFetch(`/api/integrations/alexa/smarthome/${encodeURIComponent(entityId)}/control`, token, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+  }, [token]);
+
+  const handleRunRoutine = useCallback(async (id: number): Promise<void> => {
+    if (!token) throw new Error('Non authentifié');
+    const updated = await apiFetch<AlexaRoutine>(`/api/routines/${id}/run`, token, {
+      method: 'POST',
+    });
+    setRoutines((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    const devs = await apiFetch<HomeDevice[]>('/api/devices', token);
+    setDevices(devs);
+    loadOverview(token).catch(() => {});
+  }, [token, loadOverview]);
+
   const handleDisconnectAlexa = async () => {
     if (!token) throw new Error('Non authentifié');
     await apiFetch('/api/integrations/alexa/config', token, { method: 'DELETE' });
@@ -559,14 +713,27 @@ export default function App() {
     [token]
   );
 
+  const handleLogout = useCallback(() => {
+    clearStoredSession();
+    setSkipAutoResume(true);
+    setToken(null);
+    setUser(null);
+    setMobileMenuOpen(false);
+    void apiFetch('/api/auth/logout', null, {
+      method: 'POST',
+      body: JSON.stringify({ forgetCredentials: true }),
+    }).catch(() => {});
+  }, []);
+
   if (!token || !user) {
     return (
       <AuthGate
         platform={platform}
         skipAutoResume={skipAutoResume}
         onPlatformChange={setPlatform}
-        onAuthenticated={(newToken, authUser) => {
+        onAuthenticated={(newToken, authUser, rememberSession = true) => {
           setSkipAutoResume(false);
+          saveStoredSession({ token: newToken, user: authUser, remembered: rememberSession });
           setToken(newToken);
           setUser(authUser);
         }}
@@ -591,9 +758,11 @@ export default function App() {
       {/* Desktop Sidebar (256px) */}
       <aside className="hidden lg:fixed lg:inset-y-0 lg:z-30 lg:flex lg:w-64 lg:flex-col border-r border-slate-200 bg-white/90 shadow-xl backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90 dark:shadow-[12px_0_40px_-32px_rgba(0,0,0,0.9)]">
         <div className="flex items-center gap-3 border-b border-slate-200 px-5 py-5 dark:border-white/[0.07]">
-          <span className="grid h-10 w-10 place-items-center rounded-xl bg-gradient-to-br from-cyan-400 via-sky-500 to-violet-500 text-white shadow-lg shadow-sky-900/30">
-            <LayoutDashboard className="h-5 w-5" />
-          </span>
+          <img
+            src="/assets/aistudio/image_21c3759d_b0f78f72.jpg"
+            alt="SysNest"
+            className="h-10 w-10 rounded-xl object-cover shadow-lg shadow-sky-900/30 shrink-0"
+          />
           <div>
             <span className="block text-lg font-bold tracking-tight font-display text-slate-900 dark:text-white">SysNest</span>
             <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-500 dark:text-slate-500">Maison connectée</span>
@@ -661,11 +830,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setSkipAutoResume(true);
-                setToken(null);
-                setUser(null);
-              }}
+              onClick={handleLogout}
               className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-red-950/40 dark:hover:text-red-300"
               aria-label="Se déconnecter"
             >
@@ -761,6 +926,10 @@ export default function App() {
               onLoadAlexaStatus={handleLoadAlexaStatus}
               onStartAlexaLogin={handleStartAlexaLogin}
               onAlexaCommand={handleAlexaCommand}
+              onLoadAlexaSmarthome={handleLoadAlexaSmarthome}
+              onDiscoverAlexaSmarthome={handleDiscoverAlexaSmarthome}
+              onControlAlexaSmarthome={handleControlAlexaSmarthome}
+              onRunRoutine={handleRunRoutine}
               onDisconnectAlexa={handleDisconnectAlexa}
               onLoadGigaHubWifiTraffic={handleLoadGigaHubWifiTraffic}
             />
@@ -772,7 +941,9 @@ export default function App() {
               devices={devices}
               integrations={integrations}
               onUpdateDevice={handleUpdateDevice}
-              onCreateDevice={handleCreateDevice}
+              onCreateDevice={async (payload) => {
+                await handleCreateDevice(payload);
+              }}
               onDeleteDevice={handleDeleteDevice}
               onBulkDeleteDevices={handleBulkDeleteDevices}
               onScanNetwork={handleScanNetwork}
@@ -814,7 +985,17 @@ export default function App() {
               token={token}
               currentUser={user}
               connectedClients={connectedClients}
-              onCurrentUserUpdated={(updatedUser) => setUser(updatedUser)}
+              onCurrentUserUpdated={(updatedUser) => {
+                setUser(updatedUser);
+                const stored = readStoredSession();
+                if (token) {
+                  saveStoredSession({
+                    token,
+                    user: updatedUser,
+                    remembered: stored ? stored.remembered !== false : true,
+                  });
+                }
+              }}
             />
           )}
           {activeTab === 'phone' && (
@@ -867,7 +1048,14 @@ export default function App() {
           <div className="flex h-full w-72 max-w-[82vw] flex-col justify-between border-r border-white/10 bg-white p-5 shadow-2xl dark:bg-[#0b1220]">
             <div>
               <div className="flex items-center justify-between border-b border-slate-200 pb-4 dark:border-white/[0.07]">
-                <span className="flex items-center gap-2 text-lg font-bold font-display"><LayoutDashboard className="h-5 w-5 text-cyan-400" />SysNest</span>
+                <span className="flex items-center gap-2.5 text-lg font-bold font-display">
+                  <img
+                    src="/assets/aistudio/image_21c3759d_b0f78f72.jpg"
+                    alt="SysNest"
+                    className="h-7 w-7 rounded-lg object-cover"
+                  />
+                  SysNest
+                </span>
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
@@ -918,12 +1106,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSkipAutoResume(true);
-                    setToken(null);
-                    setUser(null);
-                    setMobileMenuOpen(false);
-                  }}
+                  onClick={handleLogout}
                   className="py-2 px-3 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 rounded-lg font-medium"
                 >
                   Quitter
