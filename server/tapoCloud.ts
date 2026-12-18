@@ -1,12 +1,21 @@
 import crypto from 'crypto';
 import type { DeviceCategory } from '../src/types.ts';
 
-const TAPO_CLOUD_URLS = [
+const DEFAULT_TAPO_CLOUD_URLS = [
   process.env.TAPO_CLOUD_URL?.trim(),
-  'https://eu-wap.tplinkcloud.com/',
-  'https://wap.tplinkcloud.com/',
   'https://use-wap.tplinkcloud.com/',
+  'https://wap.tplinkcloud.com/',
+  'https://eu-wap.tplinkcloud.com/',
 ].filter((url, index, urls): url is string => Boolean(url) && urls.indexOf(url) === index);
+
+let preferredCloudUrl = '';
+let cachedCloudSession: {
+  credKey: string;
+  token: string;
+  cloudUrl: string;
+  devices: TapoCloudDevice[];
+  expiresAt: number;
+} | null = null;
 
 export type TapoCloudDevice = {
   deviceId: string;
@@ -164,7 +173,7 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(4_500),
   });
   if (!response.ok) throw new Error(`réponse HTTP ${response.status}`);
 
@@ -180,13 +189,40 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
   return data as TapoCloudResponse;
 }
 
-async function loginAndFetchCloudSession(email: string, password: string): Promise<{
+function makeCredKey(email: string, password: string): string {
+  return crypto.createHash('sha256').update(`${email}\0${password}`).digest('hex');
+}
+
+function invalidateCachedCloudSession(email: string, password: string): void {
+  if (cachedCloudSession && cachedCloudSession.credKey === makeCredKey(email, password)) {
+    cachedCloudSession = null;
+  }
+}
+
+async function loginAndFetchCloudSession(
+  email: string,
+  password: string,
+  forceRefresh = false
+): Promise<{
   token: string;
   cloudUrl: string;
   devices: TapoCloudDevice[];
 }> {
+  const credKey = makeCredKey(email, password);
+  if (!forceRefresh && cachedCloudSession && cachedCloudSession.credKey === credKey && cachedCloudSession.expiresAt > Date.now()) {
+    return {
+      token: cachedCloudSession.token,
+      cloudUrl: cachedCloudSession.cloudUrl,
+      devices: cachedCloudSession.devices,
+    };
+  }
+
+  const urls = preferredCloudUrl
+    ? [preferredCloudUrl, ...DEFAULT_TAPO_CLOUD_URLS.filter((u) => u !== preferredCloudUrl)]
+    : DEFAULT_TAPO_CLOUD_URLS;
+
   let loginError: unknown;
-  for (const url of TAPO_CLOUD_URLS) {
+  for (const url of urls) {
     try {
       const login = await postCloudRequest(url, {
         method: 'login',
@@ -203,10 +239,19 @@ async function loginAndFetchCloudSession(email: string, password: string): Promi
       const devicesResponse = await postCloudRequest(url, { method: 'getDeviceList' }, token);
       const deviceList = devicesResponse.result?.deviceList;
       if (!Array.isArray(deviceList)) throw new Error('liste des appareils TP-Link invalide');
+      const devices = deviceList.filter(isTapoCloudDevice);
+      preferredCloudUrl = url;
+      cachedCloudSession = {
+        credKey,
+        token,
+        cloudUrl: url,
+        devices,
+        expiresAt: Date.now() + 5 * 60_000,
+      };
       return {
         token,
         cloudUrl: url,
-        devices: deviceList.filter(isTapoCloudDevice),
+        devices,
       };
     } catch (error) {
       loginError = error;
@@ -518,21 +563,46 @@ export async function controlTapoCloudDevice(options: {
   model: string;
   patch: TapoCommandPatch;
 }): Promise<{ deviceId: string; ip?: string; model?: string; mac?: string }> {
-  const { token, devices } = await loginAndFetchCloudSession(options.email, options.password);
-  const device = findMatchingCloudDevice(devices, options);
+  let session = await loginAndFetchCloudSession(options.email, options.password);
+  let device = findMatchingCloudDevice(session.devices, options);
+  if (!device) {
+    session = await loginAndFetchCloudSession(options.email, options.password, true);
+    device = findMatchingCloudDevice(session.devices, options);
+  }
   if (!device) throw new Error('appareil absent du compte TP-Link; relancez la synchronisation Tapo');
 
   const sendPassthrough = async (command: Record<string, unknown>) => {
-    const response = await postCloudRequest(device.appServerUrl, {
-      method: 'passthrough',
-      params: {
-        deviceId: device.deviceId,
-        requestData: JSON.stringify(command),
-      },
-    }, token);
-    const result = response.result;
-    if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
-    checkDeviceResponse(result.responseData);
+    try {
+      const response = await postCloudRequest(device!.appServerUrl, {
+        method: 'passthrough',
+        params: {
+          deviceId: device!.deviceId,
+          requestData: JSON.stringify(command),
+        },
+      }, session.token);
+      const result = response.result;
+      if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
+      checkDeviceResponse(result.responseData);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/(-20651|-20652|token)/i.test(msg)) {
+        invalidateCachedCloudSession(options.email, options.password);
+        session = await loginAndFetchCloudSession(options.email, options.password, true);
+        device = findMatchingCloudDevice(session.devices, options) ?? device;
+        const retryRes = await postCloudRequest(device!.appServerUrl, {
+          method: 'passthrough',
+          params: {
+            deviceId: device!.deviceId,
+            requestData: JSON.stringify(command),
+          },
+        }, session.token);
+        const retryResult = retryRes.result;
+        if (!retryResult || !('responseData' in retryResult)) throw new Error('réponse de commande TP-Link incomplète');
+        checkDeviceResponse(retryResult.responseData);
+        return;
+      }
+      throw err;
+    }
   };
 
   const detectedHint = device.deviceType || device.deviceModel || options.model;
@@ -582,22 +652,47 @@ export async function controlTapoCloudCameraPrivacy(options: {
   model: string;
   privacyMode: boolean;
 }): Promise<{ deviceId: string; ip?: string }> {
-  const { token, devices } = await loginAndFetchCloudSession(options.email, options.password);
-  const device = findMatchingCloudDevice(devices, { ...options, category: 'camera' });
+  let session = await loginAndFetchCloudSession(options.email, options.password);
+  let device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' });
+  if (!device) {
+    session = await loginAndFetchCloudSession(options.email, options.password, true);
+    device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' });
+  }
   if (!device) throw new Error('caméra absente du compte TP-Link; relancez la synchronisation Tapo');
 
   const enabledStr = options.privacyMode ? 'on' : 'off';
   const sendPassthrough = async (command: Record<string, unknown>) => {
-    const response = await postCloudRequest(device.appServerUrl, {
-      method: 'passthrough',
-      params: {
-        deviceId: device.deviceId,
-        requestData: JSON.stringify(command),
-      },
-    }, token);
-    const result = response.result;
-    if (!result || !('responseData' in result)) throw new Error('réponse de commande caméra TP-Link incomplète');
-    checkDeviceResponse(result.responseData);
+    try {
+      const response = await postCloudRequest(device!.appServerUrl, {
+        method: 'passthrough',
+        params: {
+          deviceId: device!.deviceId,
+          requestData: JSON.stringify(command),
+        },
+      }, session.token);
+      const result = response.result;
+      if (!result || !('responseData' in result)) throw new Error('réponse de commande caméra TP-Link incomplète');
+      checkDeviceResponse(result.responseData);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/(-20651|-20652|token)/i.test(msg)) {
+        invalidateCachedCloudSession(options.email, options.password);
+        session = await loginAndFetchCloudSession(options.email, options.password, true);
+        device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' }) ?? device;
+        const retryRes = await postCloudRequest(device!.appServerUrl, {
+          method: 'passthrough',
+          params: {
+            deviceId: device!.deviceId,
+            requestData: JSON.stringify(command),
+          },
+        }, session.token);
+        const retryResult = retryRes.result;
+        if (!retryResult || !('responseData' in retryResult)) throw new Error('réponse de commande caméra TP-Link incomplète');
+        checkDeviceResponse(retryResult.responseData);
+        return;
+      }
+      throw err;
+    }
   };
 
   try {

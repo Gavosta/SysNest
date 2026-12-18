@@ -72,6 +72,7 @@ import {
   grabCameraLiveJpeg,
   normalizeMac,
   probeAndSyncAddedDevice,
+  readTapoLocalCameraPrivacy,
   scanLocalNetwork,
   startCameraMjpegStream,
   syncTapoCloudDevices,
@@ -2205,20 +2206,27 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       camera_default_user: string;
       camera_default_pass: string;
     } | undefined;
-    const privRes = await controlCameraPrivacyMode({
-      ipAddress,
-      macAddress: String(existing.mac_address || ''),
-      externalId,
-      deviceName: String(existing.name || ''),
-      model,
-      authUser: authUser || cfg?.camera_default_user || '',
-      authPass: authPass || cfg?.camera_default_pass || '',
-      tapoEmail: cfg?.tapo_email || '',
-      tapoPassword: cfg?.tapo_password || '',
-      privacyMode: Boolean(req.body.privacyMode),
-    });
-    if (!privRes.applied) {
-      res.status(502).json({ error: privRes.detail || 'Impossible de modifier le mode privé de la caméra.' });
+    try {
+      const privRes = await controlCameraPrivacyMode({
+        ipAddress,
+        macAddress: String(existing.mac_address || ''),
+        externalId,
+        deviceName: String(existing.name || ''),
+        model,
+        authUser: authUser || cfg?.camera_default_user || '',
+        authPass: authPass || cfg?.camera_default_pass || '',
+        tapoEmail: cfg?.tapo_email || '',
+        tapoPassword: cfg?.tapo_password || '',
+        privacyMode: Boolean(req.body.privacyMode),
+      });
+      if (!privRes.applied) {
+        res.status(502).json({ error: privRes.detail || 'Impossible de modifier le mode privé de la caméra.' });
+        return;
+      }
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de la modification du mode privé de la caméra.',
+      });
       return;
     }
   }
@@ -2231,33 +2239,40 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       tapo_email: string;
       tapo_password: string;
     };
-    const result = await controlPhysicalDevice({
-      source: (existing.source as DeviceSource) || 'manual',
-      brand: existing.brand as DeviceBrand,
-      category: existing.category as DeviceCategory,
-      ipAddress,
-      macAddress: String(existing.mac_address || ''),
-      externalId,
-      deviceName: String(existing.name || ''),
-      model,
-      tapoEmail: cfg?.tapo_email || '',
-      tapoPassword: cfg?.tapo_password || '',
-      patch: {
-        isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
-        brightness: hasBrightness ? brightness : undefined,
-        colorTemp: hasColorTemp ? colorTemp : undefined,
-        colorHex: colorPatch ? colorPatch.hex : undefined,
-        hue: colorPatch ? colorPatch.hue : undefined,
-        saturation: colorPatch ? colorPatch.saturation : undefined,
-      },
-    });
-    if (!result.applied) {
-      res.status(502).json({ error: result.detail || 'Commande physique non prise en charge ou appareil injoignable.' });
+    try {
+      const result = await controlPhysicalDevice({
+        source: (existing.source as DeviceSource) || 'manual',
+        brand: existing.brand as DeviceBrand,
+        category: existing.category as DeviceCategory,
+        ipAddress,
+        macAddress: String(existing.mac_address || ''),
+        externalId,
+        deviceName: String(existing.name || ''),
+        model,
+        tapoEmail: cfg?.tapo_email || '',
+        tapoPassword: cfg?.tapo_password || '',
+        patch: {
+          isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
+          brightness: hasBrightness ? brightness : undefined,
+          colorTemp: hasColorTemp ? colorTemp : undefined,
+          colorHex: colorPatch ? colorPatch.hex : undefined,
+          hue: colorPatch ? colorPatch.hue : undefined,
+          saturation: colorPatch ? colorPatch.saturation : undefined,
+        },
+      });
+      if (!result.applied) {
+        res.status(502).json({ error: result.detail || 'Commande physique non prise en charge ou appareil injoignable.' });
+        return;
+      }
+      if (result.resolvedIp) ipAddress = result.resolvedIp;
+      if (result.resolvedExternalId) externalId = result.resolvedExternalId;
+      if (result.resolvedModel) model = result.resolvedModel;
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de l’envoi de la commande à l’appareil.',
+      });
       return;
     }
-    if (result.resolvedIp) ipAddress = result.resolvedIp;
-    if (result.resolvedExternalId) externalId = result.resolvedExternalId;
-    if (result.resolvedModel) model = result.resolvedModel;
   }
 
   db.prepare(`
@@ -2354,6 +2369,42 @@ app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, r
   const mapped = mapDeviceRow(cam);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Caméras', `Capture instantanée enregistrée pour ${mapped.name}.`);
   res.json({ ok: true, capturedAt: new Date().toISOString(), camera: mapped });
+});
+
+app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
+  const cfg = db.prepare('SELECT tapo_password, camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
+    tapo_password: string;
+    camera_default_user: string;
+    camera_default_pass: string;
+  } | undefined;
+  const password = cfg?.tapo_password || cfg?.camera_default_pass || '';
+  const cams = db.prepare("SELECT * FROM devices WHERE brand = 'camera'").all() as Array<Record<string, unknown>>;
+  if (!password || cams.length === 0) {
+    res.json({ updatedIds: [] });
+    return;
+  }
+
+  const updatedIds: number[] = [];
+  await Promise.all(
+    cams.map(async (cam) => {
+      const id = Number(cam.id);
+      const ip = String(cam.ip_address || '');
+      const user = String(cam.auth_user || cfg?.camera_default_user || 'admin');
+      const pwd = cfg?.tapo_password || String(cam.auth_pass || cfg?.camera_default_pass || '');
+      if (!pwd || !net.isIPv4(ip)) return;
+      const realPrivacy = await readTapoLocalCameraPrivacy(ip, pwd, user).catch(() => null);
+      if (realPrivacy === null) return;
+      const nextVal = realPrivacy ? 1 : 0;
+      if (Number(cam.privacy_mode || 0) !== nextVal) {
+        db.prepare("UPDATE devices SET privacy_mode = ?, updated_at = datetime('now') WHERE id = ?").run(nextVal, id);
+        const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
+        broadcastEvent('device:updated', updated);
+        updatedIds.push(id);
+      }
+    })
+  );
+
+  res.json({ updatedIds });
 });
 
 app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, res) => {

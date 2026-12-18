@@ -520,6 +520,7 @@ export default function App() {
     const updated = await apiFetch<HomeDevice>(`/api/devices/${id}`, token, {
       method: 'PATCH',
       body: JSON.stringify(patch),
+      timeoutMs: 16_000,
     });
     setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
@@ -709,6 +710,7 @@ export default function App() {
     await apiFetch(`/api/integrations/alexa/smarthome/${encodeURIComponent(entityId)}/control`, token, {
       method: 'POST',
       body: JSON.stringify(patch),
+      timeoutMs: 16_000,
     });
     apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
   }, [token]);

@@ -108,6 +108,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [privacyBusyIds, setPrivacyBusyIds] = useState<Record<number, boolean>>({});
   const [privacyErrors, setPrivacyErrors] = useState<Record<number, string>>({});
   const cameraViewportRefs = useRef(new Map<number, HTMLDivElement>());
+  const cameraImgRefs = useRef(new Map<number, HTMLImageElement>());
+  const initializedLiveIdsRef = useRef(new Set<number>());
+  const cameraIdsKey = useMemo(() => cameras.map((c) => c.id).join(','), [cameras]);
   const [recordingState, setRecordingState] = useState<CameraRecordingState>({
     disks: [],
     storageMount: '',
@@ -191,29 +194,45 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   }, [isAdmin, loadRecordingState, hasActiveRecordings]);
 
   useEffect(() => {
+    if (!token || cameras.length === 0) return;
+    void apiFetch<{ updatedIds: number[] }>('/api/cameras/probe-privacy', token, {
+      method: 'POST',
+      timeoutMs: 8_000,
+    }).catch(() => {});
+  }, [token, cameraIdsKey]);
+
+  useEffect(() => {
     if (!('IntersectionObserver' in window)) {
       setVisibleCameraIds(new Set(cameras.slice(0, 4).map((camera) => camera.id)));
       return;
     }
 
     const observer = new IntersectionObserver((entries) => {
-      const visibleIds = new Set<number>();
+      const newlyVisibleIds: number[] = [];
       entries.forEach((entry) => {
         const id = Number((entry.target as HTMLElement).dataset.cameraId);
-        if (entry.isIntersecting && Number.isSafeInteger(id)) visibleIds.add(id);
+        if (entry.isIntersecting && Number.isSafeInteger(id)) {
+          if (!initializedLiveIdsRef.current.has(id) && !livePausedIds[id]) {
+            initializedLiveIdsRef.current.add(id);
+            newlyVisibleIds.push(id);
+          }
+        }
       });
 
-      if (visibleIds.size > 0) {
+      if (newlyVisibleIds.length > 0) {
         setLiveLoadingIds((current) => {
           const next = { ...current };
-          visibleIds.forEach((id) => {
-            if (!livePausedIds[id]) next[id] = true;
+          newlyVisibleIds.forEach((id) => {
+            const img = cameraImgRefs.current.get(id);
+            if (!(img && img.naturalWidth > 0 && img.naturalHeight > 0)) {
+              next[id] = true;
+            }
           });
           return next;
         });
         setLiveErrorIds((current) => {
           const next = { ...current };
-          visibleIds.forEach((id) => delete next[id]);
+          newlyVisibleIds.forEach((id) => delete next[id]);
           return next;
         });
       }
@@ -232,7 +251,60 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
 
     cameraViewportRefs.current.forEach((element) => observer.observe(element));
     return () => observer.disconnect();
-  }, [cameras, livePausedIds]);
+  }, [cameraIdsKey, livePausedIds]);
+
+  const loadingCameraIds = useMemo(
+    () => Object.keys(liveLoadingIds).map(Number).filter((id) => Boolean(liveLoadingIds[id])),
+    [liveLoadingIds]
+  );
+
+  // Detect decoded MJPEG frames (browsers often paint multipart/x-mixed-replace without firing React onLoad)
+  useEffect(() => {
+    if (loadingCameraIds.length === 0) return;
+
+    const clearDecoded = () => {
+      const readyIds = loadingCameraIds.filter((id) => {
+        const img = cameraImgRefs.current.get(id);
+        return Boolean(img && img.naturalWidth > 0 && img.naturalHeight > 0);
+      });
+      if (readyIds.length === 0) return;
+      setLiveLoadingIds((current) => {
+        const next = { ...current };
+        readyIds.forEach((id) => {
+          next[id] = false;
+        });
+        return next;
+      });
+      setLiveErrorIds((current) => {
+        const next = { ...current };
+        let changed = false;
+        readyIds.forEach((id) => {
+          if (next[id]) {
+            delete next[id];
+            changed = true;
+          }
+        });
+        return changed ? next : current;
+      });
+    };
+
+    clearDecoded();
+    const poll = window.setInterval(clearDecoded, 150);
+    const safetyClear = window.setTimeout(() => {
+      setLiveLoadingIds((current) => {
+        const next = { ...current };
+        loadingCameraIds.forEach((id) => {
+          next[id] = false;
+        });
+        return next;
+      });
+    }, 5_000);
+
+    return () => {
+      window.clearInterval(poll);
+      window.clearTimeout(safetyClear);
+    };
+  }, [loadingCameraIds]);
 
   const hasLiveSnapshotPolling = cameras.some(
     (cam) =>
@@ -933,9 +1005,12 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                   </label>
                   {imgSrc ? (
                     <img
+                      ref={(el) => {
+                        if (el) cameraImgRefs.current.set(cam.id, el);
+                        else cameraImgRefs.current.delete(cam.id);
+                      }}
                       src={imgSrc}
                       alt={cam.name}
-                      loading="lazy"
                       referrerPolicy="no-referrer"
                       onLoad={() => {
                         setLiveLoadingIds((current) => (
@@ -1109,6 +1184,19 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                             ? 'Enlever mode privé'
                             : 'Mode privé'}
                       </button>
+
+                      {!cam.privacyMode && (
+                        <button
+                          type="button"
+                          disabled={Boolean(privacyBusyIds[cam.id])}
+                          onClick={() => void handleTogglePrivacyMode(cam, false)}
+                          title="Forcer la désactivation du mode privé sur la caméra"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-emerald-200 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Démasquer</span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5">

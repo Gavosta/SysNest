@@ -183,6 +183,23 @@ let loginAmazonPage: AlexaAmazonPage = 'amazon.ca';
 let loginStarting = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
+let cachedSmarthomeDirectory: { devices: AlexaSmarthomeDevice[]; expiresAt: number } | null = null;
+
+function withAlexaTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function clearReconnectTimer(): void {
   if (reconnectTimer) {
@@ -332,9 +349,14 @@ function initializeRemote(): Promise<AlexaRemoteClient> {
       logger: () => {},
     }, finish, finish);
   });
-  const initialized = pending.catch((error: unknown) => {
+  const initialized = withAlexaTimeout(
+    pending,
+    7_000,
+    'Délai dépassé lors de la connexion à Amazon Alexa.'
+  ).catch((error: unknown) => {
     if (remoteClient === remote) remoteClient = null;
     remotePromise = null;
+    remote.stop();
     throw error;
   });
   remotePromise = initialized;
@@ -657,28 +679,47 @@ export async function getAlexaSmarthomeGroups(): Promise<AlexaSmarthomeGroup[]> 
   return parseAlexaSmarthomeGroupsPayload(raw);
 }
 
-export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]> {
+export async function getAlexaSmarthomeDevices(
+  options: { includeLiveState?: boolean } = {}
+): Promise<AlexaSmarthomeDevice[]> {
+  const includeLiveState = options.includeLiveState !== false;
+  if (!includeLiveState && cachedSmarthomeDirectory && cachedSmarthomeDirectory.expiresAt > Date.now()) {
+    return cachedSmarthomeDirectory.devices;
+  }
+
   const remote = await initializeRemote();
 
   let endpoints: AlexaSmarthomeEndpointV2[] = [];
-  const groupsPromise = new Promise<AlexaSmarthomeGroup[]>((resolve) => {
-    remote.getSmarthomeGroups((err, res) => {
-      if (err) resolve([]);
-      else resolve(parseAlexaSmarthomeGroupsPayload(res));
-    });
-  });
+  const groupsPromise = withAlexaTimeout(
+    new Promise<AlexaSmarthomeGroup[]>((resolve) => {
+      remote.getSmarthomeGroups((err, res) => {
+        if (err) resolve([]);
+        else resolve(parseAlexaSmarthomeGroupsPayload(res));
+      });
+    }),
+    4_000,
+    'timeout'
+  ).catch(() => [] as AlexaSmarthomeGroup[]);
 
   try {
-    endpoints = await new Promise<AlexaSmarthomeEndpointV2[]>((resolve, reject) => {
-      remote.getSmarthomeDevicesV2((err, items) => {
-        if (err) reject(err);
-        else resolve(Array.isArray(items) ? items : []);
-      });
-    });
+    endpoints = await withAlexaTimeout(
+      new Promise<AlexaSmarthomeEndpointV2[]>((resolve, reject) => {
+        remote.getSmarthomeDevicesV2((err, items) => {
+          if (err) reject(err);
+          else resolve(Array.isArray(items) ? items : []);
+        });
+      }),
+      5_500,
+      'Délai dépassé lors de la lecture des appareils Alexa Smart Home.'
+    );
   } catch {
-    const legacy = await new Promise<unknown>((resolve, reject) => {
-      remote.getSmarthomeDevices((err, res) => err ? reject(err) : resolve(res));
-    });
+    const legacy = await withAlexaTimeout(
+      new Promise<unknown>((resolve, reject) => {
+        remote.getSmarthomeDevices((err, res) => err ? reject(err) : resolve(res));
+      }),
+      5_500,
+      'Délai dépassé lors de la lecture des appareils Alexa.'
+    );
     const bridges = (
       (legacy as { locationDetails?: { Default_Location?: { amazonBridgeDetails?: { amazonBridgeDetails?: Record<string, { applianceDetails?: { applianceDetails?: Record<string, AlexaSmarthomeLegacyAppliance> } }> } } } })
         ?.locationDetails?.Default_Location?.amazonBridgeDetails?.amazonBridgeDetails || {}
@@ -801,16 +842,21 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
   }
 
   // Query live power/brightness/color/connectivity states in batches
-  const queryIds = mapped.map((d) => d.entityId).filter(Boolean);
-  for (let i = 0; i < queryIds.length; i += 25) {
-    const batch = queryIds.slice(i, i + 25);
-    try {
-      const stateRes = await new Promise<{
-        deviceStates?: Array<{ entity?: { entityId?: string }; capabilityStates?: string[] }>;
-        errors?: Array<{ code?: string; entity?: { entityId?: string } }>;
-      }>((resolve) => {
-        remote.querySmarthomeDevices(batch, 'APPLIANCE', 12000, (_err, res) => resolve(res || {}));
-      });
+  if (includeLiveState) {
+    const queryIds = mapped.map((d) => d.entityId).filter(Boolean);
+    for (let i = 0; i < queryIds.length; i += 25) {
+      const batch = queryIds.slice(i, i + 25);
+      try {
+        const stateRes = await withAlexaTimeout(
+          new Promise<{
+            deviceStates?: Array<{ entity?: { entityId?: string }; capabilityStates?: string[] }>;
+            errors?: Array<{ code?: string; entity?: { entityId?: string } }>;
+          }>((resolve) => {
+            remote.querySmarthomeDevices(batch, 'APPLIANCE', 6000, (_err, res) => resolve(res || {}));
+          }),
+          6_500,
+          'timeout'
+        );
 
       const unreachableIds = new Set(
         (stateRes.errors || [])
@@ -864,12 +910,15 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
           }
         }
       }
-    } catch {
-      // State polling is best-effort
+      } catch {
+        // State polling is best-effort
+      }
     }
   }
 
-  return mapped.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  const sorted = mapped.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  cachedSmarthomeDirectory = { devices: sorted, expiresAt: Date.now() + 2 * 60_000 };
+  return sorted;
 }
 
 function nearestAlexaColorName(hue: number, saturation: number): string {
@@ -891,15 +940,19 @@ async function runPhoenixAction(
   parameters: Record<string, unknown>,
   entityType: 'APPLIANCE' | 'GROUP' = 'APPLIANCE'
 ): Promise<void> {
-  const result = await new Promise<{
-    controlResponses?: Array<Record<string, unknown>>;
-    errors?: Array<{ code?: string; message?: string | null }>;
-  }>((resolve, reject) => {
-    remote.executeSmarthomeDeviceAction([entityId], parameters, entityType, (err, res) => {
-      if (err) reject(err);
-      else resolve(res || {});
-    });
-  });
+  const result = await withAlexaTimeout(
+    new Promise<{
+      controlResponses?: Array<Record<string, unknown>>;
+      errors?: Array<{ code?: string; message?: string | null }>;
+    }>((resolve, reject) => {
+      remote.executeSmarthomeDeviceAction([entityId], parameters, entityType, (err, res) => {
+        if (err) reject(err);
+        else resolve(res || {});
+      });
+    }),
+    6_000,
+    'Délai dépassé lors de l’envoi de la commande Alexa.'
+  );
 
   if (Array.isArray(result.errors) && result.errors.length > 0) {
     const first = result.errors[0];
@@ -1087,7 +1140,7 @@ export async function findAndControlAlexaDeviceByName(
     return { matched: false };
   }
   try {
-    const smartDevices = await getAlexaSmarthomeDevices();
+    const smartDevices = await getAlexaSmarthomeDevices({ includeLiveState: false });
     const normTarget = normalizeSmarthomeName(targetName);
     const match = smartDevices.find(
       (d) =>
@@ -1110,6 +1163,7 @@ export async function findAndControlAlexaDeviceByName(
 export function disconnectAlexa(): void {
   clearReconnectTimer();
   reconnectAttempt = 0;
+  cachedSmarthomeDirectory = null;
   if (remoteClient) remoteClient.stop();
   remoteClient = null;
   remotePromise = null;

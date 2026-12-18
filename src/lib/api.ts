@@ -17,22 +17,55 @@ export function detectBrowserPlatform(): ClientPlatform {
   return 'Navigateur';
 }
 
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
 export async function apiFetch<T>(
   path: string,
   token: string | null,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
+  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
   headers.set('X-Requested-With', 'SysNest');
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
-  if (!isFormData && options.body && !headers.has('Content-Type')) {
+  const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData;
+  if (!isFormData && fetchOptions.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  const effectiveTimeoutMs = timeoutMs ?? (isFormData ? 0 : 60_000);
 
-  const res = await fetch(path, { credentials: 'include', ...options, headers });
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timeoutId = effectiveTimeoutMs > 0
+    ? window.setTimeout(() => controller.abort(), effectiveTimeoutMs)
+    : undefined;
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: 'include',
+      ...fetchOptions,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('Délai d’attente dépassé lors de la communication avec le serveur.', 408);
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+
   const text = await res.text();
   let parsed: unknown = null;
   if (text) {

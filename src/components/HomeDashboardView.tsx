@@ -825,6 +825,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
         {
           method: 'POST',
           body: JSON.stringify({ isOn: nextPower }),
+          timeoutMs: 16_000,
         }
       );
       const finalState = typeof res.isOn === 'boolean' ? res.isOn : typeof res.power === 'boolean' ? res.power : nextPower;
@@ -852,6 +853,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
         {
           method: 'POST',
           body: JSON.stringify({ colorHex, isOn: true }),
+          timeoutMs: 16_000,
         }
       );
       setAlexaSmarthomeDevices((current) =>

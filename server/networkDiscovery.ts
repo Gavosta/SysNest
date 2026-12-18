@@ -1083,7 +1083,7 @@ function postTapoCameraHttps(
   ip: string,
   stokPath: string,
   body: Record<string, unknown>,
-  timeoutMs = 3500
+  timeoutMs = 1800
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -1127,11 +1127,11 @@ async function loginTapoCameraHttps(ip: string, password: string, username = 'ad
   const md5Upper = (val: string) => crypto.createHash('md5').update(val).digest('hex').toUpperCase();
   const sha256Upper = (val: string) => crypto.createHash('sha256').update(val).digest('hex').toUpperCase();
 
-  const candidates = Array.from(new Set([username || 'admin', 'admin'])).filter(Boolean);
+  const candidates = Array.from(new Set(['admin', username || 'admin'])).filter(Boolean);
   let lastError = 'Authentification caméra Tapo refusée';
 
   for (const user of candidates) {
-    // Attempt 1: Classic MD5 hashed login
+    // Attempt 1: Classic MD5 hashed login (also returns -40413 nonce on newer firmware)
     const resp = await postTapoCameraHttps(ip, '/', {
       method: 'login',
       params: {
@@ -1147,28 +1147,48 @@ async function loginTapoCameraHttps(ip: string, password: string, username = 'ad
       return result.stok;
     }
 
-    // Attempt 2: Newer Tapo camera SHA256 challenge-response (error_code -40413 with nonce)
-    const data = isRecord(result.data) ? result.data : {};
-    const nonce = typeof data.nonce === 'string' ? data.nonce : '';
-    const encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
-    if (nonce && encTypes.includes('3')) {
-      const cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
-      const passHash = sha256Upper(password);
-      const digestPasswd = `${sha256Upper(`${passHash}:${nonce}:${cnonce}`)}:${nonce}:${cnonce}`;
-      const shaResp = await postTapoCameraHttps(ip, '/', {
+    let data = isRecord(result.data) ? result.data : {};
+    let nonce = typeof data.nonce === 'string' ? data.nonce : '';
+    let encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
+
+    // Explicit encrypt_type 3 challenge if MD5 probe didn't return nonce directly
+    if (!nonce) {
+      const challengeResp = await postTapoCameraHttps(ip, '/', {
         method: 'login',
         params: {
           encrypt_type: '3',
           username: user,
-          digest_passwd: digestPasswd,
-          cnonce,
         },
-      });
-      const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
-      if (Number(shaResp.error_code ?? -1) === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
-        return shaResult.stok;
+      }).catch(() => ({} as Record<string, unknown>));
+      const chResult = isRecord(challengeResp.result) ? challengeResp.result : {};
+      data = isRecord(chResult.data) ? chResult.data : {};
+      nonce = typeof data.nonce === 'string' ? data.nonce : '';
+      encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
+    }
+
+    if (nonce && (encTypes.length === 0 || encTypes.includes('3'))) {
+      const passHash = sha256Upper(password);
+      const digestFormats = [
+        (cnonce: string) => `${sha256Upper(`${passHash}${cnonce}${nonce}`)}${cnonce}${nonce}`,
+        (cnonce: string) => `${sha256Upper(`${passHash}:${nonce}:${cnonce}`)}:${nonce}:${cnonce}`,
+      ];
+      for (const makeDigest of digestFormats) {
+        const cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
+        const shaResp = await postTapoCameraHttps(ip, '/', {
+          method: 'login',
+          params: {
+            encrypt_type: '3',
+            username: user,
+            digest_passwd: makeDigest(cnonce),
+            cnonce,
+          },
+        });
+        const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
+        if (Number(shaResp.error_code ?? -1) === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
+          return shaResult.stok;
+        }
+        lastError = `Caméra Tapo code ${String(shaResp.error_code ?? errCode)}`;
       }
-      lastError = `Caméra Tapo code ${String(shaResp.error_code ?? errCode)}`;
     } else if (errCode !== 0) {
       lastError = `Caméra Tapo code ${errCode}`;
     }
@@ -1184,7 +1204,7 @@ export async function readTapoLocalCameraPrivacy(
 ): Promise<boolean | null> {
   if (!net.isIPv4(ip) || !tapoPassword) return null;
   try {
-    if (!(await probeTcpPort(ip, 443, 600))) return null;
+    if (!(await probeTcpPort(ip, 443, 500))) return null;
     const stok = await loginTapoCameraHttps(ip, tapoPassword, cameraUser || 'admin');
     const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
       method: 'get',
@@ -1209,17 +1229,30 @@ export async function controlTapoLocalCameraPrivacy(
   cameraUser = ''
 ): Promise<void> {
   const stok = await loginTapoCameraHttps(ip, password, cameraUser || 'admin');
-  const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
+  const enabledStr = privacyMode ? 'on' : 'off';
+  const stokPath = `/stok=${encodeURIComponent(stok)}/ds`;
+  const resp = await postTapoCameraHttps(ip, stokPath, {
     method: 'set',
     lens_mask: {
       lens_mask_info: {
-        enabled: privacyMode ? 'on' : 'off',
+        enabled: enabledStr,
       },
     },
   });
-  const code = Number(resp.error_code ?? 0);
+  let code = Number(resp.error_code ?? 0);
   if (code !== 0) {
-    throw new Error(`La caméra Tapo a refusé le changement de mode privé (code ${code}).`);
+    const fallbackResp = await postTapoCameraHttps(ip, stokPath, {
+      method: 'setLensMaskConfig',
+      params: {
+        lens_mask: {
+          enabled: enabledStr,
+        },
+      },
+    }).catch(() => ({} as Record<string, unknown>));
+    code = Number(fallbackResp.error_code ?? code);
+    if (code !== 0) {
+      throw new Error(`La caméra Tapo a refusé le changement de mode privé (code ${code}).`);
+    }
   }
 }
 
@@ -1240,7 +1273,7 @@ export async function controlCameraPrivacyMode(opts: {
   let localError = '';
 
   if (net.isIPv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
-    const port443Open = await probeTcpPort(opts.ipAddress, 443, 750);
+    const port443Open = await probeTcpPort(opts.ipAddress, 443, 550);
     if (port443Open) {
       for (const pwd of passwords) {
         try {
@@ -1248,6 +1281,7 @@ export async function controlCameraPrivacyMode(opts: {
           return { applied: true, detail: 'Caméra Tapo LAN (HTTPS)' };
         } catch (err) {
           localError = err instanceof Error ? err.message : String(err);
+          if (/ECONNREFUSED|EHOSTUNREACH|Délai expiré/i.test(localError)) break;
         }
       }
     } else {
@@ -1551,13 +1585,10 @@ export async function controlPhysicalDevice(opts: {
 
   if (brand === 'tapo' || brand === 'tplink' || source === 'tapo_cloud' || source === 'kasa_lan') {
     if (tapoEmail && tapoPassword && resolvedIp && !isCloudSandbox) {
-      const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 750);
+      const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 500);
       if (tapoPortOpen) {
-        try {
-          const dev = await Promise.race([
-            loginDeviceByIp(tapoEmail, tapoPassword, resolvedIp),
-            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Délai local Tapo expiré')), 4500)),
-          ]);
+        const executeLocalTapo = async (loginEmail: string) => {
+          const dev = await loginDeviceByIp(loginEmail, tapoPassword, resolvedIp);
           if (patch.isOn === false) {
             await dev.turnOff();
           } else if (patch.isOn === true || typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
@@ -1587,9 +1618,29 @@ export async function controlPhysicalDevice(opts: {
               }
             }
           }
+        };
+
+        const runWithTimeout = (fn: () => Promise<void>, timeoutMs: number) =>
+          Promise.race([
+            fn(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Délai local Tapo expiré')), timeoutMs)),
+          ]);
+
+        try {
+          await runWithTimeout(() => executeLocalTapo(tapoEmail), 4_500);
           return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
         } catch (error) {
-          localError = error instanceof Error ? error.message : String(error);
+          const msg = error instanceof Error ? error.message : String(error);
+          if (/email or password incorrect/i.test(msg) && tapoEmail !== tapoEmail.toLowerCase()) {
+            try {
+              await runWithTimeout(() => executeLocalTapo(tapoEmail.toLowerCase()), 3_500);
+              return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
+            } catch (retryErr) {
+              localError = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            }
+          } else {
+            localError = msg;
+          }
         }
       } else if (!localError) {
         localError = `appareil injoignable sur ${resolvedIp}`;
