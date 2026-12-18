@@ -15,6 +15,8 @@ import {
   Menu,
   Smartphone,
   X,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -43,6 +45,7 @@ import type {
   DashboardAnalytics,
   DeviceBrand,
   DeviceCategory,
+  DeviceGroupSummary,
   HomeDevice,
   IntegrationsStatus,
   MediaItem,
@@ -158,12 +161,20 @@ export default function App() {
     }
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [minimalTaskbar, setMinimalTaskbar] = useState(() => {
+    try {
+      return localStorage.getItem('sysnest.taskbar.minimal') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   // Domain State synced with SQLite + WebSocket
   const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [connectedClients, setConnectedClients] = useState<ConnectedClient[]>([]);
   const [devices, setDevices] = useState<HomeDevice[]>([]);
+  const [deviceGroups, setDeviceGroups] = useState<DeviceGroupSummary[]>([]);
   const [routines, setRoutines] = useState<AlexaRoutine[]>([]);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [playback, setPlayback] = useState<PlaybackSyncState | null>(null);
@@ -190,6 +201,20 @@ export default function App() {
     }
   }, [darkMode]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('sysnest.taskbar.minimal', minimalTaskbar ? 'true' : 'false');
+    } catch {
+      // Ignore storage errors
+    }
+    if (token) {
+      void apiFetch('/api/preferences', token, {
+        method: 'PUT',
+        body: JSON.stringify({ minimalTaskbar }),
+      }).catch(() => {});
+    }
+  }, [minimalTaskbar, token]);
+
   const loadOverview = useCallback(async (authToken: string) => {
     const ov = await apiFetch<{
       analytics: DashboardAnalytics;
@@ -215,13 +240,14 @@ export default function App() {
     async (authToken: string) => {
       setRefreshing(true);
       try {
-        const [ov, devs, rts, meds, pb, integ, conts, ts] = await Promise.all([
+        const [ov, devs, groups, rts, meds, pb, integ, conts, ts] = await Promise.all([
           apiFetch<{
             analytics: DashboardAnalytics;
             logs: ActivityLog[];
             connectedClients: ConnectedClient[];
           }>('/api/dashboard/overview', authToken),
           apiFetch<HomeDevice[]>('/api/devices', authToken),
+          apiFetch<DeviceGroupSummary[]>('/api/device-groups', authToken).catch(() => [] as DeviceGroupSummary[]),
           apiFetch<AlexaRoutine[]>('/api/routines', authToken),
           apiFetch<MediaItem[]>('/api/media', authToken),
           apiFetch<PlaybackSyncState>('/api/playback', authToken),
@@ -233,6 +259,7 @@ export default function App() {
         setLogs(ov.logs);
         setConnectedClients(ov.connectedClients);
         setDevices(devs);
+        setDeviceGroups(groups);
         setRoutines(rts);
         setMediaItems(meds);
         setPlayback(pb);
@@ -320,12 +347,14 @@ export default function App() {
         case 'device:updated': {
           const updated = evt.payload as HomeDevice;
           setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+          apiFetch<DeviceGroupSummary[]>('/api/device-groups', token).then(setDeviceGroups).catch(() => {});
           loadOverview(token).catch(() => {});
           break;
         }
         case 'device:deleted': {
           const { id } = evt.payload as { id: number };
           setDevices((prev) => prev.filter((d) => d.id !== id));
+          apiFetch<DeviceGroupSummary[]>('/api/device-groups', token).then(setDeviceGroups).catch(() => {});
           loadOverview(token).catch(() => {});
           break;
         }
@@ -333,10 +362,12 @@ export default function App() {
           Promise.all([
             apiFetch<HomeDevice[]>('/api/devices', token),
             apiFetch<IntegrationsStatus>('/api/integrations', token),
+            apiFetch<DeviceGroupSummary[]>('/api/device-groups', token).catch(() => [] as DeviceGroupSummary[]),
           ])
-            .then(([devs, integ]) => {
+            .then(([devs, integ, groups]) => {
               setDevices(devs);
               setIntegrations(integ);
+              setDeviceGroups(groups);
               return loadOverview(token);
             })
             .catch(() => {});
@@ -653,21 +684,95 @@ export default function App() {
       method: 'POST',
       body: JSON.stringify({ importToDevices: true }),
     });
-    const devs = await apiFetch<HomeDevice[]>('/api/devices', token);
+    const [devs, groups] = await Promise.all([
+      apiFetch<HomeDevice[]>('/api/devices', token),
+      apiFetch<DeviceGroupSummary[]>('/api/device-groups', token).catch(() => [] as DeviceGroupSummary[]),
+    ]);
     setDevices(devs);
+    setDeviceGroups(groups);
     loadOverview(token).catch(() => {});
     return res;
   }, [token, loadOverview]);
 
   const handleControlAlexaSmarthome = useCallback(async (
     entityId: string,
-    patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+    patch: {
+      isOn?: boolean;
+      brightness?: number;
+      colorTemp?: number;
+      colorHex?: string;
+      hue?: number;
+      saturation?: number;
+    }
   ): Promise<void> => {
     if (!token) throw new Error('Non authentifié');
     await apiFetch(`/api/integrations/alexa/smarthome/${encodeURIComponent(entityId)}/control`, token, {
       method: 'POST',
       body: JSON.stringify(patch),
     });
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
+  }, [token]);
+
+  const handleSyncDeviceGroups = useCallback(async () => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      ok: boolean;
+      groups: DeviceGroupSummary[];
+      syncedEcosystems: string[];
+      tapoCount: number;
+      alexaCount: number;
+      alexaGroupsCount: number;
+      haGroupsCount: number;
+      notes: string[];
+    }>('/api/device-groups/sync', token, { method: 'POST' });
+    setDeviceGroups(res.groups);
+    const [devs, rts, integ] = await Promise.all([
+      apiFetch<HomeDevice[]>('/api/devices', token),
+      apiFetch<AlexaRoutine[]>('/api/routines', token),
+      apiFetch<IntegrationsStatus>('/api/integrations', token),
+    ]);
+    setDevices(devs);
+    setRoutines(rts);
+    setIntegrations(integ);
+    loadOverview(token).catch(() => {});
+    return res;
+  }, [token, loadOverview]);
+
+  const handleControlDeviceGroup = useCallback(async (
+    groupId: string,
+    patch: {
+      isOn?: boolean;
+      brightness?: number;
+      colorTemp?: number;
+      colorHex?: string;
+      hue?: number;
+      saturation?: number;
+    }
+  ) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      ok: boolean;
+      controlledCount: number;
+      failedCount: number;
+      errors: string[];
+      groups: DeviceGroupSummary[];
+    }>('/api/device-groups/control', token, {
+      method: 'POST',
+      body: JSON.stringify({ groupId, ...patch }),
+    });
+    setDeviceGroups(res.groups);
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
+    loadOverview(token).catch(() => {});
+    return res;
+  }, [token, loadOverview]);
+
+  const handleSyncRoutines = useCallback(async () => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{ syncedCount: number; routines: AlexaRoutine[] }>('/api/routines/sync', token, {
+      method: 'POST',
+    });
+    setRoutines(res.routines);
+    return res;
   }, [token]);
 
   const handleRunRoutine = useCallback(async (id: number): Promise<void> => {
@@ -755,27 +860,37 @@ export default function App() {
           {recordingToast}
         </div>
       )}
-      {/* Desktop Sidebar (256px) */}
-      <aside className="hidden lg:fixed lg:inset-y-0 lg:z-30 lg:flex lg:w-64 lg:flex-col border-r border-slate-200 bg-white/90 shadow-xl backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90 dark:shadow-[12px_0_40px_-32px_rgba(0,0,0,0.9)]">
-        <div className="flex items-center gap-3 border-b border-slate-200 px-5 py-5 dark:border-white/[0.07]">
+      {/* Desktop Sidebar (256px / 64px in Minimalist Mode) */}
+      <aside
+        className={`hidden lg:fixed lg:inset-y-0 lg:z-30 lg:flex lg:flex-col border-r border-slate-200 bg-white/90 shadow-xl backdrop-blur-2xl transition-[width] duration-200 dark:border-white/[0.07] dark:bg-[#0b1220]/90 dark:shadow-[12px_0_40px_-32px_rgba(0,0,0,0.9)] ${
+          minimalTaskbar ? 'lg:w-16' : 'lg:w-64'
+        }`}
+      >
+        <div
+          className={`flex items-center border-b border-slate-200 dark:border-white/[0.07] ${
+            minimalTaskbar ? 'justify-center px-2 py-4' : 'gap-3 px-5 py-5'
+          }`}
+        >
           <img
             src="/assets/aistudio/image_21c3759d_b0f78f72.jpg"
             alt="SysNest"
             className="h-10 w-10 rounded-xl object-cover shadow-lg shadow-sky-900/30 shrink-0"
           />
-          <div>
-            <span className="block text-lg font-bold tracking-tight font-display text-slate-900 dark:text-white">SysNest</span>
-            <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-500 dark:text-slate-500">Maison connectée</span>
-          </div>
+          {!minimalTaskbar && (
+            <div className="min-w-0">
+              <span className="block text-lg font-bold tracking-tight font-display text-slate-900 dark:text-white">SysNest</span>
+              <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-500 dark:text-slate-500">Maison connectée</span>
+            </div>
+          )}
         </div>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="Navigation principale">
+        <nav className={`flex-1 space-y-1 overflow-y-auto py-4 ${minimalTaskbar ? 'px-2' : 'px-3'}`} aria-label="Navigation principale">
           {NAV_ITEMS.map((item, index) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
               <React.Fragment key={item.id}>
-                {(index === 0 || NAV_ITEMS[index - 1].section !== item.section) && (
+                {!minimalTaskbar && (index === 0 || NAV_ITEMS[index - 1].section !== item.section) && (
                   <p className={`px-3 pb-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-400 dark:text-slate-600 ${index === 0 ? '' : 'pt-4'}`}>
                     {item.section}
                   </p>
@@ -783,8 +898,12 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveTab(item.id)}
+                  title={item.label}
+                  aria-label={item.label}
                   aria-current={active ? 'page' : undefined}
-                  className={`group relative flex w-full cursor-pointer items-center gap-3 overflow-hidden rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
+                  className={`group relative flex w-full cursor-pointer items-center overflow-hidden rounded-xl py-2.5 text-xs font-medium transition ${
+                    minimalTaskbar ? 'justify-center px-2' : 'gap-3 px-3 text-left'
+                  } ${
                     active
                       ? 'bg-gradient-to-r from-sky-500/15 to-violet-500/10 text-sky-800 ring-1 ring-sky-400/15 dark:text-white dark:ring-white/5'
                       : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.04] dark:hover:text-slate-100'
@@ -792,46 +911,69 @@ export default function App() {
                 >
                   {active && <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-gradient-to-b from-cyan-300 to-violet-400" />}
                   <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-sky-500 dark:text-cyan-300' : 'text-slate-400 group-hover:text-sky-500 dark:text-slate-500'}`} />
-                  <span>{item.label}</span>
+                  {!minimalTaskbar && <span>{item.label}</span>}
                 </button>
               </React.Fragment>
             );
           })}
         </nav>
 
-        <div className="space-y-3 border-t border-slate-200 p-4 text-xs dark:border-white/[0.07]">
-          <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-            <span>Synchro temps réel</span>
-            <span
-              className={
-                wsStatus === 'connected'
-                  ? 'font-medium text-emerald-600 dark:text-emerald-300'
-                  : 'font-medium text-amber-600 dark:text-amber-300'
-              }
+        <div className={`border-t border-slate-200 text-xs dark:border-white/[0.07] ${minimalTaskbar ? 'space-y-2 p-2' : 'space-y-3 p-4'}`}>
+          {!minimalTaskbar && (
+            <>
+              <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                <span>Synchro temps réel</span>
+                <span
+                  className={
+                    wsStatus === 'connected'
+                      ? 'font-medium text-emerald-600 dark:text-emerald-300'
+                      : 'font-medium text-amber-600 dark:text-amber-300'
+                  }
+                >
+                  <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                  {wsStatus === 'connected' ? 'En direct' : 'Reconnexion'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                <span>Session : {user.username}</span>
+                <span className="font-mono text-slate-500 dark:text-slate-400">{platform}</span>
+              </div>
+            </>
+          )}
+
+          <div className={`flex items-center gap-1.5 pt-1 ${minimalTaskbar ? 'flex-col' : ''}`}>
+            <button
+              type="button"
+              onClick={() => setMinimalTaskbar((v) => !v)}
+              title={minimalTaskbar ? 'Barre complète' : 'Barre minimaliste'}
+              aria-label={minimalTaskbar ? 'Afficher la barre complète' : 'Passer en barre minimaliste'}
+              aria-pressed={minimalTaskbar}
+              className={`inline-flex cursor-pointer items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07] ${
+                minimalTaskbar ? 'w-full py-2' : 'px-2.5 py-2'
+              }`}
             >
-              <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-              {wsStatus === 'connected' ? 'En direct' : 'Reconnexion'}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-            <span>Session : {user.username}</span>
-            <span className="font-mono text-slate-500 dark:text-slate-400">{platform}</span>
-          </div>
-
-          <div className="flex items-center gap-2 pt-1">
+              {minimalTaskbar ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+            </button>
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
-              className="flex-1 inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07]"
+              title={darkMode ? 'Thème clair' : 'Thème sombre'}
+              aria-label={darkMode ? 'Passer au thème clair' : 'Passer au thème sombre'}
+              className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07] ${
+                minimalTaskbar ? 'w-full py-2' : 'flex-1 px-2.5 py-2'
+              }`}
             >
               {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              <span>{darkMode ? 'Clair' : 'Sombre'}</span>
+              {!minimalTaskbar && <span>{darkMode ? 'Clair' : 'Sombre'}</span>}
             </button>
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-red-950/40 dark:hover:text-red-300"
+              title="Se déconnecter"
+              className={`inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-red-950/40 dark:hover:text-red-300 ${
+                minimalTaskbar ? 'w-full py-2' : 'px-3 py-2'
+              }`}
               aria-label="Se déconnecter"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -841,9 +983,17 @@ export default function App() {
       </aside>
 
       {/* Main Content Shell */}
-      <div className="relative z-10 flex min-h-screen min-w-0 flex-1 flex-col pb-16 lg:pl-64 lg:pb-0">
+      <div
+        className={`relative z-10 flex min-h-screen min-w-0 flex-1 flex-col transition-[padding] duration-200 ${
+          minimalTaskbar ? 'pb-12 lg:pl-16 lg:pb-0' : 'pb-16 lg:pl-64 lg:pb-0'
+        }`}
+      >
         {/* Top Bar Contract (3 zones) */}
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/85 px-4 py-3.5 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/75 sm:px-8">
+        <header
+          className={`sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-200 bg-white/85 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/75 sm:px-8 ${
+            minimalTaskbar ? 'px-3 py-2' : 'px-4 py-3.5'
+          }`}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -854,28 +1004,52 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="truncate text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span className="hidden sm:inline">SysNest</span>
-              <span className="mx-2 hidden sm:inline" aria-hidden="true">/</span>
+              {!minimalTaskbar && (
+                <>
+                  <span className="hidden sm:inline">SysNest</span>
+                  <span className="mx-2 hidden sm:inline" aria-hidden="true">/</span>
+                </>
+              )}
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {activeNav.label}
               </span>
             </div>
           </div>
 
-          <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50/80 px-3 py-2 text-[10px] text-slate-500 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-400 md:flex">
-            <span className={`h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-amber-400'}`} />
-            {connectedClients.length} appareil(s) synchronisé(s)
-          </div>
+          {!minimalTaskbar && (
+            <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50/80 px-3 py-2 text-[10px] text-slate-500 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-400 md:flex">
+              <span className={`h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-amber-400'}`} />
+              {connectedClients.length} appareil(s) synchronisé(s)
+            </div>
+          )}
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMinimalTaskbar((v) => !v)}
+              aria-pressed={minimalTaskbar}
+              title={minimalTaskbar ? 'Afficher la barre des tâches complète' : 'Activer la barre des tâches minimaliste'}
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
+                minimalTaskbar
+                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-200 py-1.5'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07] py-2'
+              }`}
+            >
+              {minimalTaskbar ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{minimalTaskbar ? 'Complet' : 'Minimaliste'}</span>
+            </button>
+
             <button
               type="button"
               disabled={refreshing}
               onClick={() => loadAll(token)}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-violet-500 px-3.5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-violet-900/20 transition hover:brightness-110 disabled:opacity-50"
+              title="Actualiser"
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-violet-500 text-xs font-semibold text-white shadow-lg shadow-violet-900/20 transition hover:brightness-110 disabled:opacity-50 ${
+                minimalTaskbar ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
+              }`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              <span>Actualiser</span>
+              {!minimalTaskbar && <span>Actualiser</span>}
             </button>
           </div>
         </header>
@@ -890,6 +1064,7 @@ export default function App() {
               isAdmin={user.role === 'admin'}
               analytics={analytics}
               devices={devices}
+              deviceGroups={deviceGroups}
               integrations={integrations}
               logs={logs}
               containers={containers}
@@ -913,6 +1088,7 @@ export default function App() {
           {activeTab === 'domotics' && (
             <DomoticsView
               devices={devices}
+              deviceGroups={deviceGroups}
               routines={routines}
               integrations={integrations}
               onUpdateDevice={handleUpdateDevice}
@@ -929,6 +1105,9 @@ export default function App() {
               onLoadAlexaSmarthome={handleLoadAlexaSmarthome}
               onDiscoverAlexaSmarthome={handleDiscoverAlexaSmarthome}
               onControlAlexaSmarthome={handleControlAlexaSmarthome}
+              onSyncDeviceGroups={handleSyncDeviceGroups}
+              onControlDeviceGroup={handleControlDeviceGroup}
+              onSyncRoutines={handleSyncRoutines}
               onRunRoutine={handleRunRoutine}
               onDisconnectAlexa={handleDisconnectAlexa}
               onLoadGigaHubWifiTraffic={handleLoadGigaHubWifiTraffic}
@@ -1013,10 +1192,12 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar (56px <= 15% mobile height) */}
+      {/* Mobile Bottom Navigation Bar (56px / 48px in Minimalist Mode) */}
       <nav
         aria-label="Navigation mobile"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid h-16 grid-cols-5 border-t border-slate-200 bg-white/90 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90"
+        className={`lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white/90 backdrop-blur-2xl dark:border-white/[0.07] dark:bg-[#0b1220]/90 ${
+          minimalTaskbar ? 'h-12' : 'h-16'
+        }`}
       >
         {(
           ['home', 'phone', 'domotics', 'cameras', 'containers'] as TabId[]
@@ -1028,6 +1209,8 @@ export default function App() {
             <button
               key={tabId}
               type="button"
+              title={item.label}
+              aria-label={item.label}
               onClick={() => setActiveTab(tabId)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition ${
                 active
@@ -1036,7 +1219,7 @@ export default function App() {
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span className="truncate max-w-[64px]">{item.shortLabel}</span>
+              {!minimalTaskbar && <span className="truncate max-w-[64px]">{item.shortLabel}</span>}
             </button>
           );
         })}
@@ -1097,6 +1280,13 @@ export default function App() {
                 <span>{wsStatus === 'connected' ? 'Connecté' : 'Hors ligne'}</span>
               </div>
               <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMinimalTaskbar((v) => !v)}
+                  className="py-2 px-3 bg-slate-100 dark:bg-slate-800 rounded-lg font-medium"
+                >
+                  {minimalTaskbar ? 'Barre complète' : 'Minimaliste'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setDarkMode((d) => !d)}

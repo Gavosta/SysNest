@@ -128,12 +128,16 @@ db.exec(`
     power_watts REAL NOT NULL DEFAULT 0,
     brightness INTEGER NOT NULL DEFAULT 100,
     color_temp INTEGER NOT NULL DEFAULT 4000,
+    color_hex TEXT NOT NULL DEFAULT '',
+    hue INTEGER,
+    saturation INTEGER,
     signal_dbm INTEGER NOT NULL DEFAULT -52,
     wifi_band TEXT NOT NULL DEFAULT '5 GHz',
     bandwidth_mbps REAL NOT NULL DEFAULT 0,
     stream_url TEXT NOT NULL DEFAULT '',
     snapshot_url TEXT NOT NULL DEFAULT '',
     motion_enabled INTEGER NOT NULL DEFAULT 1,
+    privacy_mode INTEGER NOT NULL DEFAULT 0,
     ptz_pan INTEGER NOT NULL DEFAULT 0,
     ptz_tilt INTEGER NOT NULL DEFAULT 0,
     night_mode INTEGER NOT NULL DEFAULT 0,
@@ -141,6 +145,7 @@ db.exec(`
     source TEXT NOT NULL DEFAULT 'manual',
     external_id TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
+    groups_json TEXT NOT NULL DEFAULT '[]',
     auth_user TEXT NOT NULL DEFAULT '',
     auth_pass TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -219,7 +224,19 @@ db.exec(`
     echo_device TEXT NOT NULL,
     actions_summary TEXT NOT NULL,
     last_run_at TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1
+    enabled INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'local',
+    external_id TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS device_groups (
+    id TEXT PRIMARY KEY,
+    external_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    ecosystem TEXT NOT NULL CHECK(ecosystem IN ('tapo', 'alexa', 'home_assistant', 'local')),
+    member_ids_json TEXT NOT NULL DEFAULT '[]',
+    alexa_entity_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
   CREATE TABLE IF NOT EXISTS media_items (
@@ -373,6 +390,30 @@ try {
   }
   if (!existingNames.has('auth_pass')) {
     db.exec("ALTER TABLE devices ADD COLUMN auth_pass TEXT NOT NULL DEFAULT ''");
+  }
+  if (!existingNames.has('color_hex')) {
+    db.exec("ALTER TABLE devices ADD COLUMN color_hex TEXT NOT NULL DEFAULT ''");
+  }
+  if (!existingNames.has('hue')) {
+    db.exec('ALTER TABLE devices ADD COLUMN hue INTEGER');
+  }
+  if (!existingNames.has('saturation')) {
+    db.exec('ALTER TABLE devices ADD COLUMN saturation INTEGER');
+  }
+  if (!existingNames.has('privacy_mode')) {
+    db.exec('ALTER TABLE devices ADD COLUMN privacy_mode INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!existingNames.has('groups_json')) {
+    db.exec("ALTER TABLE devices ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  const routineCols = db.prepare('PRAGMA table_info(alexa_routines)').all() as Array<{ name: string }>;
+  const routineNames = new Set(routineCols.map((c) => c.name));
+  if (!routineNames.has('source')) {
+    db.exec("ALTER TABLE alexa_routines ADD COLUMN source TEXT NOT NULL DEFAULT 'local'");
+  }
+  if (!routineNames.has('external_id')) {
+    db.exec("ALTER TABLE alexa_routines ADD COLUMN external_id TEXT NOT NULL DEFAULT ''");
   }
 } catch {
   // Ignore migration errors

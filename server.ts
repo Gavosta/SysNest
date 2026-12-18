@@ -32,17 +32,23 @@ import {
 } from './server/cameraRecording.ts';
 import {
   controlAlexaSmarthomeDevice,
+  controlAlexaSmarthomeGroup,
   disconnectAlexa,
   discoverAlexaSmarthomeDevices,
+  executeAlexaAccountRoutine,
+  getAlexaAccountRoutines,
   getAlexaDevices,
   getAlexaRemoteStatus,
   getAlexaSmarthomeDevices,
+  getAlexaSmarthomeGroups,
   initAlexaAutoReconnect,
   isAlexaConfigured,
   sendAlexaCommand,
   speakOnAlexaDevice,
   startAlexaLogin,
+  type AlexaCommandPatch,
   type AlexaRemoteCommand,
+  type AlexaSmarthomeDevice,
 } from './server/alexaRemote.ts';
 import {
   hashPassword,
@@ -59,6 +65,7 @@ import {
 import {
   buildCameraRtspCandidates,
   classifyCameraFfmpegError,
+  controlCameraPrivacyMode,
   controlPhysicalDevice,
   discoverOnvifStreamUri,
   getLocalNetworkInfo,
@@ -70,6 +77,7 @@ import {
   syncTapoCloudDevices,
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
+import { resolveColorHsv } from './server/tapoCloud.ts';
 import {
   controlFireTv,
   pairSamsungTv,
@@ -95,6 +103,7 @@ import type {
   ContainerStatus,
   DeviceBrand,
   DeviceCategory,
+  DeviceGroupSummary,
   DeviceSource,
   DeviceStatus,
   HomeDevice,
@@ -452,9 +461,26 @@ function logActivity(actor: string, clientType: string, category: string, messag
   }
 }
 
+function parseGroupsJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(parsed.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((s) => s.trim()))
+    );
+  } catch {
+    return [];
+  }
+}
+
+const GENERIC_ROOMS = new Set(['', 'Salon', 'Compte Tapo', 'Alexa Smart Home', 'Wi-Fi Local']);
+
 function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
   const storedName = String(r.name_override || r.name);
   const model = String(r.model || '');
+  const rawHue = r.hue === null || r.hue === undefined ? null : Number(r.hue);
+  const rawSat = r.saturation === null || r.saturation === undefined ? null : Number(r.saturation);
   return {
     id: Number(r.id),
     name: storedName.includes('\uFFFD') ? (model && !model.includes('\uFFFD') ? model : 'Appareil réseau') : storedName,
@@ -468,12 +494,16 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
     powerWatts: Number(r.power_watts),
     brightness: Number(r.brightness),
     colorTemp: Number(r.color_temp),
+    colorHex: String(r.color_hex || ''),
+    hue: rawHue !== null && Number.isFinite(rawHue) ? rawHue : null,
+    saturation: rawSat !== null && Number.isFinite(rawSat) ? rawSat : null,
     signalDbm: Number(r.signal_dbm),
     wifiBand: String(r.wifi_band),
     bandwidthMbps: Number(r.bandwidth_mbps),
     streamUrl: String(r.stream_url || ''),
     snapshotUrl: String(r.snapshot_url || ''),
     motionEnabled: Boolean(r.motion_enabled),
+    privacyMode: Boolean(r.privacy_mode),
     ptzPan: Number(r.ptz_pan),
     ptzTilt: Number(r.ptz_tilt),
     nightMode: Boolean(r.night_mode),
@@ -481,6 +511,7 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
     source: ((r.source as DeviceSource) || 'manual'),
     externalId: String(r.external_id || ''),
     model,
+    groups: parseGroupsJson(r.groups_json),
     authUser: String(r.auth_user || ''),
     hasAuthPass: Boolean(r.auth_pass),
     updatedAt: String(r.updated_at),
@@ -490,6 +521,128 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
 function getAllDevices(): HomeDevice[] {
   const rows = db.prepare('SELECT * FROM devices ORDER BY brand, id').all() as Record<string, unknown>[];
   return rows.map(mapDeviceRow);
+}
+
+function upsertSyncedDeviceGroups(
+  ecosystem: 'tapo' | 'alexa' | 'home_assistant',
+  entries: Array<{ externalId: string; name: string; memberIds: number[]; alexaEntityIds?: string[] }>
+): void {
+  const txn = db.transaction(() => {
+    db.prepare('DELETE FROM device_groups WHERE ecosystem = ?').run(ecosystem);
+    const stmt = db.prepare(`
+      INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(id) DO UPDATE SET
+        external_id = excluded.external_id,
+        name = excluded.name,
+        member_ids_json = excluded.member_ids_json,
+        alexa_entity_ids_json = excluded.alexa_entity_ids_json,
+        updated_at = datetime('now')
+    `);
+    for (const entry of entries) {
+      const cleanName = entry.name.trim().slice(0, 60);
+      if (!cleanName) continue;
+      const key = `${ecosystem}:${entry.externalId || cleanName.toLowerCase()}`;
+      stmt.run(
+        key,
+        entry.externalId.slice(0, 180),
+        cleanName,
+        ecosystem,
+        JSON.stringify(Array.from(new Set(entry.memberIds))),
+        JSON.stringify(Array.from(new Set(entry.alexaEntityIds || [])))
+      );
+    }
+  });
+  txn();
+}
+
+function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
+  const devices = getAllDevices();
+  const deviceById = new Map(devices.map((d) => [d.id, d]));
+  const storedGroups = db.prepare('SELECT * FROM device_groups ORDER BY ecosystem, name').all() as Array<Record<string, unknown>>;
+  const byKey = new Map<string, DeviceGroupSummary>();
+
+  for (const row of storedGroups) {
+    const id = String(row.id);
+    const name = String(row.name || '').trim();
+    if (!name) continue;
+    let memberIds: number[] = [];
+    let alexaEntityIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.member_ids_json || '[]'));
+      if (Array.isArray(parsed)) memberIds = parsed.filter((n): n is number => Number.isInteger(Number(n))).map(Number);
+    } catch {
+      memberIds = [];
+    }
+    try {
+      const parsed = JSON.parse(String(row.alexa_entity_ids_json || '[]'));
+      if (Array.isArray(parsed)) alexaEntityIds = parsed.filter((s): s is string => typeof s === 'string');
+    } catch {
+      alexaEntityIds = [];
+    }
+
+    // Also include any devices that list this group or room
+    const normGroup = name.toLocaleLowerCase();
+    for (const dev of devices) {
+      if (
+        (dev.room.toLocaleLowerCase() === normGroup || dev.groups.some((g) => g.toLocaleLowerCase() === normGroup)) &&
+        !memberIds.includes(dev.id)
+      ) {
+        memberIds.push(dev.id);
+      }
+    }
+
+    const members = memberIds.map((mid) => deviceById.get(mid)).filter((d): d is HomeDevice => Boolean(d));
+    const controllableCount = members.filter((d) => ['bulb', 'plug'].includes(d.category) || d.brand === 'alexa').length + (alexaEntityIds.length > 0 && members.length === 0 ? alexaEntityIds.length : 0);
+
+    byKey.set(name.toLocaleLowerCase(), {
+      id,
+      externalId: String(row.external_id || ''),
+      name,
+      ecosystem: (row.ecosystem as DeviceGroupSummary['ecosystem']) || 'local',
+      deviceCount: Math.max(members.length, alexaEntityIds.length),
+      onlineCount: members.filter((d) => d.status === 'online').length,
+      activeCount: members.filter((d) => d.isOn).length,
+      controllableCount,
+      deviceIds: members.map((m) => m.id),
+      alexaEntityIds,
+      updatedAt: String(row.updated_at || new Date().toISOString()),
+    });
+  }
+
+  // Add room/group aggregations from devices not yet represented in device_groups
+  for (const dev of devices) {
+    const labels = Array.from(new Set([dev.room, ...dev.groups].map((s) => s.trim()).filter(Boolean)));
+    for (const label of labels) {
+      if (GENERIC_ROOMS.has(label) && dev.room !== label) continue;
+      const key = label.toLocaleLowerCase();
+      if (!byKey.has(key)) {
+        const members = devices.filter(
+          (d) => d.room.toLocaleLowerCase() === key || d.groups.some((g) => g.toLocaleLowerCase() === key)
+        );
+        const ecosystem: DeviceGroupSummary['ecosystem'] = members.some((m) => m.brand === 'alexa')
+          ? 'alexa'
+          : members.some((m) => m.brand === 'tapo')
+            ? 'tapo'
+            : 'local';
+        byKey.set(key, {
+          id: `room:${key}`,
+          externalId: '',
+          name: label,
+          ecosystem,
+          deviceCount: members.length,
+          onlineCount: members.filter((d) => d.status === 'online').length,
+          activeCount: members.filter((d) => d.isOn).length,
+          controllableCount: members.filter((d) => ['bulb', 'plug'].includes(d.category) || d.brand === 'alexa').length,
+          deviceIds: members.map((m) => m.id),
+          alexaEntityIds: members.filter((m) => m.brand === 'alexa' && m.externalId).map((m) => m.externalId),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => b.deviceCount - a.deviceCount || a.name.localeCompare(b.name, 'fr'));
 }
 
 function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: number; updatedCount: number } {
@@ -509,13 +662,27 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
           ? (db.prepare('SELECT * FROM devices WHERE ip_address = ?').get(dev.ipAddress) as Record<string, unknown> | undefined)
           : undefined);
 
+      const nextGroups = Array.isArray(dev.groups) ? dev.groups.filter(Boolean) : [];
       if (existing) {
+        const currentRoom = String(existing.room || '');
+        const shouldReplaceRoom = Boolean(dev.room && !GENERIC_ROOMS.has(dev.room) && (GENERIC_ROOMS.has(currentRoom) || dev.source === 'tapo_cloud'));
+        const nextRoom = shouldReplaceRoom ? dev.room : currentRoom || dev.room;
+        const mergedGroups = nextGroups.length > 0
+          ? JSON.stringify(Array.from(new Set(nextGroups)))
+          : String(existing.groups_json || '[]');
         db.prepare(`
           UPDATE devices
-          SET name = ?, brand = ?, category = ?,
+          SET name = ?, brand = ?, category = ?, room = ?,
               ip_address = CASE WHEN ? IN ('', 'Tapo Cloud') THEN ip_address ELSE ? END,
               mac_address = ?, status = 'online',
-              is_on = ?, power_watts = ?, brightness = ?, signal_dbm = ?, wifi_band = ?,
+              is_on = ?, power_watts = ?, brightness = ?,
+              color_temp = COALESCE(?, color_temp),
+              color_hex = CASE WHEN ? != '' THEN ? ELSE color_hex END,
+              hue = COALESCE(?, hue),
+              saturation = COALESCE(?, saturation),
+              privacy_mode = COALESCE(?, privacy_mode),
+              groups_json = ?,
+              signal_dbm = ?, wifi_band = ?,
               stream_url = CASE WHEN ? != '' THEN ? ELSE stream_url END,
               source = ?, external_id = CASE WHEN ? != '' THEN ? ELSE external_id END,
               model = CASE WHEN ? != '' THEN ? ELSE model END,
@@ -525,12 +692,20 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
           dev.name,
           dev.brand,
           dev.category,
+          nextRoom,
           dev.ipAddress,
           dev.ipAddress,
           normMac,
           dev.isOn ? 1 : 0,
           dev.powerWatts,
           dev.brightness,
+          typeof dev.colorTemp === 'number' ? dev.colorTemp : null,
+          dev.colorHex || '',
+          dev.colorHex || '',
+          typeof dev.hue === 'number' ? dev.hue : null,
+          typeof dev.saturation === 'number' ? dev.saturation : null,
+          typeof dev.privacyMode === 'boolean' ? (dev.privacyMode ? 1 : 0) : null,
+          mergedGroups,
           dev.signalDbm,
           dev.wifiBand,
           dev.streamUrl,
@@ -547,9 +722,9 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
         db.prepare(`
           INSERT INTO devices (
             name, brand, category, room, ip_address, mac_address, status, is_on,
-            power_watts, brightness, color_temp, signal_dbm, wifi_band, bandwidth_mbps,
-            stream_url, snapshot_url, motion_enabled, qos_priority, source, external_id, model
-          ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, 4000, ?, ?, ?, ?, ?, 1, 'normal', ?, ?, ?)
+            power_watts, brightness, color_temp, color_hex, hue, saturation, privacy_mode, groups_json,
+            signal_dbm, wifi_band, bandwidth_mbps, stream_url, snapshot_url, motion_enabled, qos_priority, source, external_id, model
+          ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'normal', ?, ?, ?)
         `).run(
           dev.name,
           dev.brand,
@@ -560,6 +735,12 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
           dev.isOn ? 1 : 0,
           dev.powerWatts,
           dev.brightness,
+          typeof dev.colorTemp === 'number' ? dev.colorTemp : 4000,
+          dev.colorHex || '',
+          typeof dev.hue === 'number' ? dev.hue : null,
+          typeof dev.saturation === 'number' ? dev.saturation : null,
+          dev.privacyMode ? 1 : 0,
+          JSON.stringify(nextGroups),
           dev.signalDbm,
           dev.wifiBand,
           dev.brand === 'camera' ? 4.2 : 0.4,
@@ -1979,31 +2160,71 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
-  const hasBrightness = typeof req.body?.brightness === 'number';
-  const hasColorTemp = typeof req.body?.colorTemp === 'number';
+  const hasBrightness = typeof req.body?.brightness === 'number' && Number.isFinite(req.body.brightness);
+  const hasColorTemp = typeof req.body?.colorTemp === 'number' && Number.isFinite(req.body.colorTemp);
+  const colorPatch = resolveColorHsv({
+    colorHex: typeof req.body?.colorHex === 'string' ? req.body.colorHex : undefined,
+    hue: typeof req.body?.hue === 'number' ? req.body.hue : undefined,
+    saturation: typeof req.body?.saturation === 'number' ? req.body.saturation : undefined,
+  });
+  const hasColor = Boolean(colorPatch);
+  const hasPrivacyChange = typeof req.body?.privacyMode === 'boolean';
+
   const isOn = typeof req.body?.isOn === 'boolean'
     ? (req.body.isOn ? 1 : 0)
-    : hasBrightness
+    : (hasBrightness || hasColorTemp || hasColor)
       ? 1
       : Number(existing.is_on);
   const brightness = hasBrightness ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : Number(existing.brightness);
   const colorTemp = hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : Number(existing.color_temp);
+  const colorHex = colorPatch ? colorPatch.hex : hasColorTemp ? '' : String(existing.color_hex || '');
+  const hue = colorPatch ? colorPatch.hue : hasColorTemp ? null : (existing.hue === null || existing.hue === undefined ? null : Number(existing.hue));
+  const saturation = colorPatch ? colorPatch.saturation : hasColorTemp ? null : (existing.saturation === null || existing.saturation === undefined ? null : Number(existing.saturation));
   const motionEnabled = typeof req.body?.motionEnabled === 'boolean' ? (req.body.motionEnabled ? 1 : 0) : Number(existing.motion_enabled);
+  const privacyMode = hasPrivacyChange ? (req.body.privacyMode ? 1 : 0) : Number(existing.privacy_mode || 0);
   const nightMode = typeof req.body?.nightMode === 'boolean' ? (req.body.nightMode ? 1 : 0) : Number(existing.night_mode);
   const ptzPan = typeof req.body?.ptzPan === 'number' ? Math.max(-180, Math.min(180, Math.round(req.body.ptzPan))) : Number(existing.ptz_pan);
   const ptzTilt = typeof req.body?.ptzTilt === 'number' ? Math.max(-45, Math.min(45, Math.round(req.body.ptzTilt))) : Number(existing.ptz_tilt);
   const qosPriority = ['normal', 'high', 'blocked'].includes(req.body?.qosPriority) ? req.body.qosPriority : String(existing.qos_priority);
   const status = qosPriority === 'blocked' ? 'standby' : (['online', 'offline', 'standby'].includes(req.body?.status) ? req.body.status : String(existing.status));
+  const groupsJson = Array.isArray(req.body?.groups)
+    ? JSON.stringify(Array.from(new Set((req.body.groups as unknown[]).filter((g): g is string => typeof g === 'string' && Boolean(g.trim())).map((g) => g.trim().slice(0, 60)))))
+    : String(existing.groups_json || '[]');
 
   let powerWatts = Number(existing.power_watts);
-  if ((typeof req.body?.isOn === 'boolean' || hasBrightness) && existing.category === 'bulb') {
+  if ((typeof req.body?.isOn === 'boolean' || hasBrightness || hasColor || hasColorTemp) && existing.category === 'bulb') {
     powerWatts = isOn ? Number(((brightness / 100) * 9.5).toFixed(1)) : 0.3;
   } else if (typeof req.body?.isOn === 'boolean' && existing.category === 'plug') {
     powerWatts = isOn ? (powerWatts > 1 ? powerWatts : 45.0) : 0.4;
   }
 
+  if (hasPrivacyChange && existing.brand === 'camera') {
+    const cfg = db.prepare('SELECT tapo_email, tapo_password, camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
+      tapo_email: string;
+      tapo_password: string;
+      camera_default_user: string;
+      camera_default_pass: string;
+    } | undefined;
+    const privRes = await controlCameraPrivacyMode({
+      ipAddress,
+      macAddress: String(existing.mac_address || ''),
+      externalId,
+      deviceName: String(existing.name || ''),
+      model,
+      authUser: authUser || cfg?.camera_default_user || '',
+      authPass: authPass || cfg?.camera_default_pass || '',
+      tapoEmail: cfg?.tapo_email || '',
+      tapoPassword: cfg?.tapo_password || '',
+      privacyMode: Boolean(req.body.privacyMode),
+    });
+    if (!privRes.applied) {
+      res.status(502).json({ error: privRes.detail || 'Impossible de modifier le mode privé de la caméra.' });
+      return;
+    }
+  }
+
   if (
-    (typeof req.body?.isOn === 'boolean' || hasBrightness || hasColorTemp) &&
+    (typeof req.body?.isOn === 'boolean' || hasBrightness || hasColorTemp || hasColor) &&
     (existing.brand === 'tapo' || existing.brand === 'tplink' || existing.brand === 'alexa')
   ) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
@@ -2025,6 +2246,9 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
         isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
         brightness: hasBrightness ? brightness : undefined,
         colorTemp: hasColorTemp ? colorTemp : undefined,
+        colorHex: colorPatch ? colorPatch.hex : undefined,
+        hue: colorPatch ? colorPatch.hue : undefined,
+        saturation: colorPatch ? colorPatch.saturation : undefined,
       },
     });
     if (!result.applied) {
@@ -2040,14 +2264,50 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     UPDATE devices
     SET name = ?, name_override = CASE WHEN ? THEN ? ELSE name_override END,
         room = ?, ip_address = ?, external_id = ?, model = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
-        is_on = ?, brightness = ?, color_temp = ?, motion_enabled = ?, night_mode = ?,
-        ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, updated_at = datetime('now')
+        is_on = ?, brightness = ?, color_temp = ?, color_hex = ?, hue = ?, saturation = ?,
+        motion_enabled = ?, privacy_mode = ?, night_mode = ?,
+        ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, groups_json = ?, updated_at = datetime('now')
     WHERE id = ?
-  `).run(name, nameWasProvided ? 1 : 0, name, room, ipAddress, externalId, model, streamUrl, snapshotUrl, authUser, authPass, isOn, brightness, colorTemp, motionEnabled, nightMode, ptzPan, ptzTilt, qosPriority, status, powerWatts, id);
+  `).run(
+    name,
+    nameWasProvided ? 1 : 0,
+    name,
+    room,
+    ipAddress,
+    externalId,
+    model,
+    streamUrl,
+    snapshotUrl,
+    authUser,
+    authPass,
+    isOn,
+    brightness,
+    colorTemp,
+    colorHex,
+    hue,
+    saturation,
+    motionEnabled,
+    privacyMode,
+    nightMode,
+    ptzPan,
+    ptzTilt,
+    qosPriority,
+    status,
+    powerWatts,
+    groupsJson,
+    id
+  );
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   broadcastEvent('device:updated', updated);
-  logActivity(req.user!.username, req.user!.clientPlatform, updated.brand === 'camera' ? 'Caméras' : 'Domotique', `Mise à jour de ${updated.name} (${updated.isOn ? 'Actif' : 'Arrêt'}).`);
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    updated.brand === 'camera' ? 'Caméras' : 'Domotique',
+    hasPrivacyChange
+      ? `Caméra ${updated.name} : mode privé ${updated.privacyMode ? 'activé' : 'désactivé'}.`
+      : `Mise à jour de ${updated.name} (${updated.isOn ? 'Actif' : 'Arrêt'}${updated.colorHex ? ` · ${updated.colorHex}` : ''}).`
+  );
   res.json(updated);
 });
 
@@ -2714,15 +2974,20 @@ app.get('/api/integrations/alexa/smarthome', requireAuth, async (_req, res) => {
 
 app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const smartDevices = await discoverAlexaSmarthomeDevices();
+    const [smartDevices, alexaGroups] = await Promise.all([
+      discoverAlexaSmarthomeDevices(),
+      getAlexaSmarthomeGroups().catch(() => []),
+    ]);
     let addedCount = 0;
     let updatedCount = 0;
 
     if (req.body?.importToDevices !== false) {
-      const existingRows = db.prepare('SELECT id, name, external_id FROM devices').all() as Array<{
+      const existingRows = db.prepare('SELECT id, name, room, external_id, groups_json FROM devices').all() as Array<{
         id: number;
         name: string;
+        room: string;
         external_id: string;
+        groups_json: string;
       }>;
       const normalize = (s: string) => s.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
@@ -2734,12 +2999,21 @@ app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: 
             (r.external_id && (r.external_id === sd.entityId || r.external_id === sd.applianceId)) ||
             normalize(r.name) === normalize(sd.name)
         );
+        const syncedRoom = sd.groups[0] || 'Alexa Smart Home';
+        const groupsJson = JSON.stringify(sd.groups);
+
         if (match) {
+          const nextRoom = GENERIC_ROOMS.has(match.room) && sd.groups[0] ? sd.groups[0] : match.room;
           db.prepare(`
             UPDATE devices
             SET is_on = COALESCE(?, is_on),
                 brightness = COALESCE(?, brightness),
                 color_temp = COALESCE(?, color_temp),
+                color_hex = COALESCE(?, color_hex),
+                hue = COALESCE(?, hue),
+                saturation = COALESCE(?, saturation),
+                room = ?,
+                groups_json = CASE WHEN ? != '[]' THEN ? ELSE groups_json END,
                 status = ?,
                 external_id = CASE WHEN external_id = '' THEN ? ELSE external_id END,
                 updated_at = datetime('now')
@@ -2748,6 +3022,12 @@ app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: 
             typeof sd.isOn === 'boolean' ? (sd.isOn ? 1 : 0) : null,
             typeof sd.brightness === 'number' ? sd.brightness : null,
             typeof sd.colorTemp === 'number' ? sd.colorTemp : null,
+            sd.colorHex || null,
+            typeof sd.hue === 'number' ? sd.hue : null,
+            typeof sd.saturation === 'number' ? sd.saturation : null,
+            nextRoom,
+            groupsJson,
+            groupsJson,
             sd.online ? 'online' : 'offline',
             sd.entityId,
             match.id
@@ -2755,33 +3035,67 @@ app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: 
           updatedCount++;
         } else {
           db.prepare(`
-            INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness, color_temp, signal_dbm, wifi_band, source, external_id, model)
-            VALUES (?, 'alexa', ?, 'Alexa Smart Home', 'Alexa Cloud', 'ALEXA-CLOUD', ?, ?, ?, ?, ?, -42, 'Cloud Alexa', 'manual', ?, ?)
+            INSERT INTO devices (
+              name, brand, category, room, ip_address, mac_address, status, is_on, power_watts,
+              brightness, color_temp, color_hex, hue, saturation, groups_json, signal_dbm, wifi_band, source, external_id, model
+            ) VALUES (?, 'alexa', ?, ?, 'Alexa Cloud', 'ALEXA-CLOUD', ?, ?, ?, ?, ?, ?, ?, ?, ?, -42, 'Cloud Alexa', 'manual', ?, ?)
           `).run(
             sd.name.slice(0, 80),
             mappedCat,
+            syncedRoom.slice(0, 50),
             sd.online ? 'online' : 'offline',
             sd.isOn ? 1 : 0,
             sd.isOn ? (mappedCat === 'bulb' ? 7.5 : 18.0) : 0.3,
             sd.brightness ?? 100,
             sd.colorTemp ?? 4000,
+            sd.colorHex || '',
+            sd.hue,
+            sd.saturation,
+            groupsJson,
             sd.entityId,
             (sd.model || sd.manufacturer || 'Alexa Smart Home').slice(0, 60)
           );
           addedCount++;
         }
       }
-      broadcastEvent('devices:reload', { alexaSynced: smartDevices.length });
+
+      const refreshedRows = db.prepare('SELECT id, name, external_id FROM devices').all() as Array<{
+        id: number;
+        name: string;
+        external_id: string;
+      }>;
+      const smartByAnyId = new Map<string, AlexaSmarthomeDevice>();
+      for (const sd of smartDevices) {
+        smartByAnyId.set(sd.entityId, sd);
+        smartByAnyId.set(sd.applianceId, sd);
+        smartByAnyId.set(sd.endpointId, sd);
+      }
+      upsertSyncedDeviceGroups(
+        'alexa',
+        alexaGroups.map((g) => {
+          const memberIds: number[] = [];
+          const entityIds: string[] = [];
+          for (const mId of g.memberIds) {
+            const sd = smartByAnyId.get(mId);
+            if (sd?.entityId) entityIds.push(sd.entityId);
+            const row = refreshedRows.find((r) => r.external_id === mId || (sd && (r.external_id === sd.entityId || normalize(r.name) === normalize(sd.name))));
+            if (row && !memberIds.includes(row.id)) memberIds.push(row.id);
+          }
+          return { externalId: g.groupId, name: g.name, memberIds, alexaEntityIds: entityIds };
+        })
+      );
+
+      broadcastEvent('devices:reload', { alexaSynced: smartDevices.length, groupsCount: alexaGroups.length });
     }
 
     logActivity(
       req.user!.username,
       req.user!.clientPlatform,
       'Alexa',
-      `Découverte Alexa Smart Home : ${smartDevices.length} appareil(s) (${addedCount} ajouté(s), ${updatedCount} mis à jour).`
+      `Découverte Alexa Smart Home : ${smartDevices.length} appareil(s), ${alexaGroups.length} groupe(s) (${addedCount} ajouté(s), ${updatedCount} mis à jour).`
     );
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ devices: smartDevices, addedCount, updatedCount });
+    res.json({ devices: smartDevices, groups: alexaGroups, addedCount, updatedCount });
   } catch (error) {
     res.status(502).json({
       error: error instanceof Error ? error.message : 'Impossible de découvrir les appareils Alexa Smart Home.',
@@ -2795,21 +3109,44 @@ app.post('/api/integrations/alexa/smarthome/:entityId/control', requireAuth, asy
     res.status(400).json({ error: 'Identifiant d’appareil Alexa Smart Home invalide.' });
     return;
   }
-  const patch: { isOn?: boolean; brightness?: number; colorTemp?: number } = {};
+  const patch: AlexaCommandPatch = {};
   if (typeof req.body?.isOn === 'boolean') patch.isOn = req.body.isOn;
+  else if (typeof req.body?.power === 'boolean') patch.isOn = req.body.power;
+
   if (typeof req.body?.brightness === 'number' && Number.isFinite(req.body.brightness)) {
     patch.brightness = Math.max(1, Math.min(100, Math.round(req.body.brightness)));
   }
   if (typeof req.body?.colorTemp === 'number' && Number.isFinite(req.body.colorTemp)) {
     patch.colorTemp = Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp)));
   }
-  if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number' && typeof patch.colorTemp !== 'number') {
+  const colorPatch = resolveColorHsv({
+    colorHex: typeof req.body?.colorHex === 'string' ? req.body.colorHex : undefined,
+    hue: typeof req.body?.hue === 'number' ? req.body.hue : undefined,
+    saturation: typeof req.body?.saturation === 'number' ? req.body.saturation : undefined,
+  });
+  if (colorPatch) {
+    patch.colorHex = colorPatch.hex;
+    patch.hue = colorPatch.hue;
+    patch.saturation = colorPatch.saturation;
+  }
+
+  if (
+    typeof patch.isOn !== 'boolean' &&
+    typeof patch.brightness !== 'number' &&
+    typeof patch.colorTemp !== 'number' &&
+    !colorPatch
+  ) {
     res.status(400).json({ error: 'Aucune commande fournie.' });
     return;
   }
 
   try {
     await controlAlexaSmarthomeDevice(entityId, patch);
+    const nextIsOn = typeof patch.isOn === 'boolean'
+      ? patch.isOn
+      : (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || Boolean(colorPatch))
+        ? true
+        : undefined;
     const syncedRow = db.prepare('SELECT id FROM devices WHERE external_id = ?').get(entityId) as { id: number } | undefined;
     if (syncedRow) {
       db.prepare(`
@@ -2817,19 +3154,40 @@ app.post('/api/integrations/alexa/smarthome/:entityId/control', requireAuth, asy
         SET is_on = COALESCE(?, is_on),
             brightness = COALESCE(?, brightness),
             color_temp = COALESCE(?, color_temp),
+            color_hex = CASE WHEN ? THEN ? WHEN ? THEN '' ELSE color_hex END,
+            hue = CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE hue END,
+            saturation = CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE saturation END,
             updated_at = datetime('now')
         WHERE id = ?
       `).run(
-        typeof patch.isOn === 'boolean' ? (patch.isOn ? 1 : 0) : typeof patch.brightness === 'number' ? 1 : null,
+        typeof nextIsOn === 'boolean' ? (nextIsOn ? 1 : 0) : null,
         patch.brightness ?? null,
         patch.colorTemp ?? null,
+        colorPatch ? 1 : 0,
+        colorPatch?.hex ?? '',
+        typeof patch.colorTemp === 'number' ? 1 : 0,
+        colorPatch ? 1 : 0,
+        colorPatch?.hue ?? null,
+        typeof patch.colorTemp === 'number' ? 1 : 0,
+        colorPatch ? 1 : 0,
+        colorPatch?.saturation ?? null,
+        typeof patch.colorTemp === 'number' ? 1 : 0,
         syncedRow.id
       );
       const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(syncedRow.id) as Record<string, unknown>);
       broadcastEvent('device:updated', updated);
     }
     logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `Commande Alexa Smart Home appliquée (${entityId.slice(0, 24)}).`);
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      isOn: nextIsOn,
+      power: nextIsOn,
+      brightness: patch.brightness ?? null,
+      colorTemp: patch.colorTemp ?? null,
+      colorHex: colorPatch?.hex ?? null,
+      hue: colorPatch?.hue ?? null,
+      saturation: colorPatch?.saturation ?? null,
+    });
   } catch (error) {
     res.status(502).json({
       error: error instanceof Error ? error.message : 'La commande Alexa Smart Home a échoué.',
@@ -3021,15 +3379,29 @@ app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRe
     `).run(email, password);
 
     const { addedCount, updatedCount } = upsertDiscoveredHardware(syncRes.devices);
+    if (syncRes.groups.length > 0) {
+      const dbDevs = db.prepare('SELECT id, external_id FROM devices').all() as Array<{ id: number; external_id: string }>;
+      upsertSyncedDeviceGroups(
+        'tapo',
+        syncRes.groups.map((g) => ({
+          externalId: g.groupId,
+          name: g.name,
+          memberIds: g.deviceIds
+            .map((extId) => dbDevs.find((d) => d.external_id === extId)?.id)
+            .filter((id): id is number => typeof id === 'number'),
+        }))
+      );
+    }
+
     const camerasFound = syncRes.devices.filter((d) => d.brand === 'camera').length;
     const tapoFound = syncRes.devices.filter((d) => d.brand === 'tapo').length;
 
-    broadcastEvent('devices:reload', { tapoSynced: syncRes.devices.length });
+    broadcastEvent('devices:reload', { tapoSynced: syncRes.devices.length, groupsSynced: syncRes.groups.length });
     logActivity(
       req.user!.username,
       req.user!.clientPlatform,
       'Domotique',
-      `Synchronisation TP-Link Tapo réussie : ${syncRes.devices.length} appareil(s) (${tapoFound} prises/ampoules/capteurs, ${camerasFound} caméras).`
+      `Synchronisation TP-Link Tapo réussie : ${syncRes.devices.length} appareil(s), ${syncRes.groups.length} groupe(s)/pièce(s) (${tapoFound} prises/ampoules/capteurs, ${camerasFound} caméras).`
     );
 
     res.json({
@@ -3039,11 +3411,390 @@ app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRe
       updatedCount,
       tapoFound,
       camerasFound,
+      groupsCount: syncRes.groups.length,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Échec de connexion au compte TP-Link Tapo.';
     res.status(401).json({ error: `Connexion TP-Link Tapo refusée : ${msg}` });
   }
+});
+
+// ==================== SYNCHRONIZED DEVICE GROUPS & ROOMS ====================
+app.get('/api/device-groups', requireAuth, (_req, res) => {
+  res.json(buildDeviceGroupsSummary());
+});
+
+app.post('/api/device-groups/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+  const haCfg = db.prepare('SELECT base_url, access_token FROM home_assistant_config WHERE id = 1').get() as {
+    base_url: string;
+    access_token: string;
+  } | undefined;
+
+  const syncedEcosystems: string[] = [];
+  const notes: string[] = [];
+  let tapoCount = 0;
+  let alexaCount = 0;
+  let alexaGroupsCount = 0;
+  let haGroupsCount = 0;
+
+  // 1. Sync TP-Link Tapo Cloud devices, rooms, and groups
+  if (cfg?.tapo_email && cfg?.tapo_password) {
+    try {
+      const tapoRes = await syncTapoCloudDevices(cfg.tapo_email, cfg.tapo_password);
+      upsertDiscoveredHardware(tapoRes.devices);
+      tapoCount = tapoRes.devices.length;
+      if (tapoRes.groups.length > 0) {
+        const dbDevs = db.prepare('SELECT id, external_id FROM devices').all() as Array<{ id: number; external_id: string }>;
+        upsertSyncedDeviceGroups(
+          'tapo',
+          tapoRes.groups.map((g) => ({
+            externalId: g.groupId,
+            name: g.name,
+            memberIds: g.deviceIds
+              .map((extId) => dbDevs.find((d) => d.external_id === extId)?.id)
+              .filter((id): id is number => typeof id === 'number'),
+          }))
+        );
+      }
+      db.prepare("UPDATE integrations_config SET last_tapo_sync_at = datetime('now'), updated_at = datetime('now') WHERE id = 1").run();
+      syncedEcosystems.push('Tapo');
+    } catch (err) {
+      notes.push(`Tapo : ${err instanceof Error ? err.message : 'erreur de synchronisation'}`);
+    }
+  }
+
+  // 2. Sync Amazon Alexa Smart Home devices, groups, and routines
+  if (isAlexaConfigured()) {
+    try {
+      const [smartDevices, alexaGroups] = await Promise.all([
+        getAlexaSmarthomeDevices(),
+        getAlexaSmarthomeGroups().catch(() => []),
+      ]);
+      alexaCount = smartDevices.length;
+      alexaGroupsCount = alexaGroups.length;
+      const existingRows = db.prepare('SELECT id, name, room, external_id FROM devices').all() as Array<{
+        id: number;
+        name: string;
+        room: string;
+        external_id: string;
+      }>;
+      const normalize = (s: string) => s.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+      for (const sd of smartDevices) {
+        if (!sd.enabled) continue;
+        const mappedCat: DeviceCategory = sd.category === 'bulb' ? 'bulb' : 'plug';
+        const match = existingRows.find(
+          (r) =>
+            (r.external_id && (r.external_id === sd.entityId || r.external_id === sd.applianceId)) ||
+            normalize(r.name) === normalize(sd.name)
+        );
+        const syncedRoom = sd.groups[0] || 'Alexa Smart Home';
+        const groupsJson = JSON.stringify(sd.groups);
+        if (match) {
+          const nextRoom = GENERIC_ROOMS.has(match.room) && sd.groups[0] ? sd.groups[0] : match.room;
+          db.prepare(`
+            UPDATE devices
+            SET is_on = COALESCE(?, is_on),
+                brightness = COALESCE(?, brightness),
+                color_temp = COALESCE(?, color_temp),
+                color_hex = COALESCE(?, color_hex),
+                hue = COALESCE(?, hue),
+                saturation = COALESCE(?, saturation),
+                room = ?,
+                groups_json = CASE WHEN ? != '[]' THEN ? ELSE groups_json END,
+                status = ?,
+                external_id = CASE WHEN external_id = '' THEN ? ELSE external_id END,
+                updated_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            typeof sd.isOn === 'boolean' ? (sd.isOn ? 1 : 0) : null,
+            typeof sd.brightness === 'number' ? sd.brightness : null,
+            typeof sd.colorTemp === 'number' ? sd.colorTemp : null,
+            sd.colorHex || null,
+            typeof sd.hue === 'number' ? sd.hue : null,
+            typeof sd.saturation === 'number' ? sd.saturation : null,
+            nextRoom,
+            groupsJson,
+            groupsJson,
+            sd.online ? 'online' : 'offline',
+            sd.entityId,
+            match.id
+          );
+        } else {
+          db.prepare(`
+            INSERT INTO devices (
+              name, brand, category, room, ip_address, mac_address, status, is_on, power_watts,
+              brightness, color_temp, color_hex, hue, saturation, groups_json, signal_dbm, wifi_band, source, external_id, model
+            ) VALUES (?, 'alexa', ?, ?, 'Alexa Cloud', 'ALEXA-CLOUD', ?, ?, ?, ?, ?, ?, ?, ?, ?, -42, 'Cloud Alexa', 'manual', ?, ?)
+          `).run(
+            sd.name.slice(0, 80),
+            mappedCat,
+            syncedRoom.slice(0, 50),
+            sd.online ? 'online' : 'offline',
+            sd.isOn ? 1 : 0,
+            sd.isOn ? (mappedCat === 'bulb' ? 7.5 : 18.0) : 0.3,
+            sd.brightness ?? 100,
+            sd.colorTemp ?? 4000,
+            sd.colorHex || '',
+            sd.hue,
+            sd.saturation,
+            groupsJson,
+            sd.entityId,
+            (sd.model || sd.manufacturer || 'Alexa Smart Home').slice(0, 60)
+          );
+        }
+      }
+
+      const refreshedRows = db.prepare('SELECT id, name, external_id FROM devices').all() as Array<{
+        id: number;
+        name: string;
+        external_id: string;
+      }>;
+      const smartByAnyId = new Map<string, typeof smartDevices[number]>();
+      for (const sd of smartDevices) {
+        smartByAnyId.set(sd.entityId, sd);
+        smartByAnyId.set(sd.applianceId, sd);
+        smartByAnyId.set(sd.endpointId, sd);
+      }
+      upsertSyncedDeviceGroups(
+        'alexa',
+        alexaGroups.map((g) => {
+          const memberIds: number[] = [];
+          const entityIds: string[] = [];
+          for (const mId of g.memberIds) {
+            const sd = smartByAnyId.get(mId);
+            if (sd?.entityId) entityIds.push(sd.entityId);
+            const row = refreshedRows.find((r) => r.external_id === mId || (sd && (r.external_id === sd.entityId || normalize(r.name) === normalize(sd.name))));
+            if (row && !memberIds.includes(row.id)) memberIds.push(row.id);
+          }
+          return { externalId: g.groupId, name: g.name, memberIds, alexaEntityIds: entityIds };
+        })
+      );
+
+      // Sync real Alexa account routines
+      try {
+        const accountRoutines = await getAlexaAccountRoutines();
+        for (const ar of accountRoutines) {
+          const existingRoutine = db
+            .prepare("SELECT id FROM alexa_routines WHERE source = 'alexa' AND external_id = ?")
+            .get(ar.automationId) as { id: number } | undefined;
+          if (existingRoutine) {
+            db.prepare('UPDATE alexa_routines SET name = ?, trigger_phrase = ?, enabled = ? WHERE id = ?')
+              .run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, existingRoutine.id);
+          } else {
+            db.prepare(`
+              INSERT INTO alexa_routines (name, trigger_phrase, echo_device, actions_summary, enabled, source, external_id)
+              VALUES (?, ?, 'Compte Amazon Alexa', 'Routine synchronisée depuis votre compte Alexa', ?, 'alexa', ?)
+            `).run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, ar.automationId);
+          }
+        }
+      } catch {
+        // Optional routine sync
+      }
+
+      syncedEcosystems.push('Alexa');
+    } catch (err) {
+      notes.push(`Alexa : ${err instanceof Error ? err.message : 'erreur de synchronisation'}`);
+    }
+  }
+
+  // 3. Optional Home Assistant group.* entities
+  if (haCfg?.base_url && haCfg?.access_token) {
+    try {
+      const haRes = await fetch(`${haCfg.base_url}/api/states`, {
+        headers: { Authorization: `Bearer ${haCfg.access_token}` },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (haRes.ok) {
+        const states = await haRes.json() as Array<{ entity_id?: string; attributes?: { friendly_name?: string; entity_id?: unknown } }>;
+        const haGroups = states.filter((s) => typeof s.entity_id === 'string' && s.entity_id.startsWith('group.'));
+        haGroupsCount = haGroups.length;
+        if (haGroups.length > 0) {
+          const allDevs = getAllDevices();
+          upsertSyncedDeviceGroups(
+            'home_assistant',
+            haGroups.map((hg) => {
+              const friendly = hg.attributes?.friendly_name || String(hg.entity_id).replace(/^group\./, '');
+              const memberNames = Array.isArray(hg.attributes?.entity_id)
+                ? (hg.attributes.entity_id as string[]).map((e) => e.replace(/^[^.]+\./, '').replace(/_/g, ' ').toLowerCase())
+                : [];
+              const memberIds = allDevs
+                .filter((d) => memberNames.some((mn) => d.name.toLowerCase().includes(mn)))
+                .map((d) => d.id);
+              return { externalId: String(hg.entity_id), name: friendly, memberIds };
+            })
+          );
+          syncedEcosystems.push('Home Assistant');
+        }
+      }
+    } catch (err) {
+      notes.push(`Home Assistant : ${err instanceof Error ? err.message : 'erreur'}`);
+    }
+  }
+
+  const groups = buildDeviceGroupsSummary();
+  broadcastEvent('devices:reload', { groupsSynced: groups.length });
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Synchronisation des groupes & comptes (${syncedEcosystems.join(', ') || 'Local'}) : ${groups.length} groupe(s) disponible(s).`
+  );
+  res.json({
+    ok: true,
+    groups,
+    syncedEcosystems,
+    tapoCount,
+    alexaCount,
+    alexaGroupsCount,
+    haGroupsCount,
+    notes,
+  });
+});
+
+app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId.trim() : '';
+  const groupName = typeof req.body?.groupName === 'string' ? req.body.groupName.trim() : '';
+  const allGroups = buildDeviceGroupsSummary();
+  const targetGroup = allGroups.find((g) => (groupId && g.id === groupId) || (groupName && g.name.toLocaleLowerCase() === groupName.toLocaleLowerCase()));
+
+  if (!targetGroup) {
+    res.status(404).json({ error: 'Groupe ou pièce introuvable.' });
+    return;
+  }
+
+  const hasBrightness = typeof req.body?.brightness === 'number' && Number.isFinite(req.body.brightness);
+  const hasColorTemp = typeof req.body?.colorTemp === 'number' && Number.isFinite(req.body.colorTemp);
+  const colorPatch = resolveColorHsv({
+    colorHex: typeof req.body?.colorHex === 'string' ? req.body.colorHex : undefined,
+    hue: typeof req.body?.hue === 'number' ? req.body.hue : undefined,
+    saturation: typeof req.body?.saturation === 'number' ? req.body.saturation : undefined,
+  });
+
+  const patch: AlexaCommandPatch = {
+    isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
+    brightness: hasBrightness ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : undefined,
+    colorTemp: hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : undefined,
+    colorHex: colorPatch?.hex,
+    hue: colorPatch?.hue,
+    saturation: colorPatch?.saturation,
+  };
+
+  if (
+    typeof patch.isOn !== 'boolean' &&
+    typeof patch.brightness !== 'number' &&
+    typeof patch.colorTemp !== 'number' &&
+    !colorPatch
+  ) {
+    res.status(400).json({ error: 'Aucune commande de groupe fournie.' });
+    return;
+  }
+
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  let controlledCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  // Native Alexa Group control if this group came from Alexa
+  let alexaGroupHandled = false;
+  if (targetGroup.ecosystem === 'alexa' && targetGroup.externalId && isAlexaConfigured()) {
+    try {
+      await controlAlexaSmarthomeGroup(targetGroup.externalId, patch);
+      alexaGroupHandled = true;
+      controlledCount += Math.max(1, targetGroup.alexaEntityIds.length);
+    } catch (err) {
+      errors.push(`Alexa groupe : ${err instanceof Error ? err.message : 'échec'}`);
+    }
+  }
+
+  const memberDevices = targetGroup.deviceIds
+    .map((id) => db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown> | undefined)
+    .filter((r): r is Record<string, unknown> => Boolean(r))
+    .filter((r) => ['bulb', 'plug'].includes(String(r.category)) || r.brand === 'alexa');
+
+  await Promise.all(
+    memberDevices.map(async (row) => {
+      const devBrand = row.brand as DeviceBrand;
+      const devCategory = row.category as DeviceCategory;
+      const skipPhysical = alexaGroupHandled && devBrand === 'alexa';
+
+      let ok = skipPhysical;
+      if (!skipPhysical) {
+        const devPatch: typeof patch = {
+          isOn: patch.isOn,
+          brightness: devCategory === 'bulb' ? patch.brightness : undefined,
+          colorTemp: devCategory === 'bulb' ? patch.colorTemp : undefined,
+          colorHex: devCategory === 'bulb' ? patch.colorHex : undefined,
+          hue: devCategory === 'bulb' ? patch.hue : undefined,
+          saturation: devCategory === 'bulb' ? patch.saturation : undefined,
+        };
+        if (typeof devPatch.isOn === 'boolean' || devCategory === 'bulb') {
+          const ctrl = await controlPhysicalDevice({
+            source: (row.source as DeviceSource) || 'manual',
+            brand: devBrand,
+            category: devCategory,
+            ipAddress: String(row.ip_address || ''),
+            macAddress: String(row.mac_address || ''),
+            externalId: String(row.external_id || ''),
+            deviceName: String(row.name || ''),
+            model: String(row.model || ''),
+            tapoEmail: cfg?.tapo_email || '',
+            tapoPassword: cfg?.tapo_password || '',
+            patch: devPatch,
+          });
+          ok = ctrl.applied;
+          if (!ctrl.applied && ctrl.detail) {
+            errors.push(`${String(row.name)} : ${ctrl.detail}`);
+          }
+        }
+      }
+
+      if (ok) {
+        if (!skipPhysical) controlledCount++;
+        const nextIsOn = typeof patch.isOn === 'boolean'
+          ? (patch.isOn ? 1 : 0)
+          : (hasBrightness || hasColorTemp || Boolean(colorPatch))
+            ? 1
+            : Number(row.is_on);
+        const nextBrightness = devCategory === 'bulb' && typeof patch.brightness === 'number' ? patch.brightness : Number(row.brightness);
+        const nextColorTemp = devCategory === 'bulb' && typeof patch.colorTemp === 'number' ? patch.colorTemp : Number(row.color_temp);
+        const nextColorHex = devCategory === 'bulb' ? (colorPatch ? colorPatch.hex : hasColorTemp ? '' : String(row.color_hex || '')) : '';
+        const nextHue = devCategory === 'bulb' ? (colorPatch ? colorPatch.hue : hasColorTemp ? null : (row.hue === null ? null : Number(row.hue))) : null;
+        const nextSat = devCategory === 'bulb' ? (colorPatch ? colorPatch.saturation : hasColorTemp ? null : (row.saturation === null ? null : Number(row.saturation))) : null;
+
+        db.prepare(`
+          UPDATE devices
+          SET is_on = ?, brightness = ?, color_temp = ?, color_hex = ?, hue = ?, saturation = ?, updated_at = datetime('now')
+          WHERE id = ?
+        `).run(nextIsOn, nextBrightness, nextColorTemp, nextColorHex, nextHue, nextSat, Number(row.id));
+        const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(Number(row.id)) as Record<string, unknown>);
+        broadcastEvent('device:updated', updated);
+      } else if (!skipPhysical) {
+        failedCount++;
+      }
+    })
+  );
+
+  if (controlledCount === 0 && failedCount > 0) {
+    res.status(502).json({ error: errors[0] || 'Aucun appareil du groupe n’a répondu.' });
+    return;
+  }
+
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Commande de groupe « ${targetGroup.name} » appliquée (${controlledCount} appareil(s)).`
+  );
+  res.json({ ok: true, controlledCount, failedCount, errors, groups: buildDeviceGroupsSummary() });
 });
 
 // ==================== ALEXA ROUTINES ====================
@@ -3058,8 +3809,52 @@ app.get('/api/routines', requireAuth, (_req, res) => {
       actionsSummary: String(r.actions_summary),
       lastRunAt: r.last_run_at ? String(r.last_run_at) : null,
       enabled: Boolean(r.enabled),
+      source: (String(r.source || 'local') === 'alexa' ? 'alexa' : 'local') as 'local' | 'alexa',
+      externalId: String(r.external_id || ''),
     }))
   );
+});
+
+app.post('/api/routines/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (!isAlexaConfigured()) {
+    res.status(400).json({ error: 'Connectez votre compte Amazon Alexa pour synchroniser ses routines.' });
+    return;
+  }
+  try {
+    const accountRoutines = await getAlexaAccountRoutines();
+    for (const ar of accountRoutines) {
+      const existing = db
+        .prepare("SELECT id FROM alexa_routines WHERE source = 'alexa' AND external_id = ?")
+        .get(ar.automationId) as { id: number } | undefined;
+      if (existing) {
+        db.prepare('UPDATE alexa_routines SET name = ?, trigger_phrase = ?, enabled = ? WHERE id = ?')
+          .run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, existing.id);
+      } else {
+        db.prepare(`
+          INSERT INTO alexa_routines (name, trigger_phrase, echo_device, actions_summary, enabled, source, external_id)
+          VALUES (?, ?, 'Compte Amazon Alexa', 'Routine synchronisée depuis votre compte Alexa', ?, 'alexa', ?)
+        `).run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, ar.automationId);
+      }
+    }
+    const rows = db.prepare('SELECT * FROM alexa_routines ORDER BY id').all() as Array<Record<string, unknown>>;
+    logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `${accountRoutines.length} routine(s) Alexa synchronisée(s).`);
+    res.json({
+      syncedCount: accountRoutines.length,
+      routines: rows.map((r) => ({
+        id: Number(r.id),
+        name: String(r.name),
+        triggerPhrase: String(r.trigger_phrase),
+        echoDevice: String(r.echo_device),
+        actionsSummary: String(r.actions_summary),
+        lastRunAt: r.last_run_at ? String(r.last_run_at) : null,
+        enabled: Boolean(r.enabled),
+        source: (String(r.source || 'local') === 'alexa' ? 'alexa' : 'local') as 'local' | 'alexa',
+        externalId: String(r.external_id || ''),
+      })),
+    });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Impossible de lire les routines Alexa.' });
+  }
 });
 
 app.post('/api/routines/:id/run', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -3071,6 +3866,35 @@ app.post('/api/routines/:id/run', requireAuth, async (req: AuthenticatedRequest,
   }
 
   const routineName = String(routine.name);
+  const routineSource = String(routine.source || 'local');
+  const routineExtId = String(routine.external_id || '');
+
+  if (routineSource === 'alexa' && routineExtId) {
+    try {
+      await executeAlexaAccountRoutine(routineExtId);
+      db.prepare("UPDATE alexa_routines SET last_run_at = datetime('now') WHERE id = ?").run(id);
+      const updatedRoutine = db.prepare('SELECT * FROM alexa_routines WHERE id = ?').get(id) as Record<string, unknown>;
+      const routinePayload = {
+        id: Number(updatedRoutine.id),
+        name: String(updatedRoutine.name),
+        triggerPhrase: String(updatedRoutine.trigger_phrase),
+        echoDevice: String(updatedRoutine.echo_device),
+        actionsSummary: String(updatedRoutine.actions_summary),
+        lastRunAt: updatedRoutine.last_run_at ? String(updatedRoutine.last_run_at) : null,
+        enabled: Boolean(updatedRoutine.enabled),
+        source: 'alexa' as const,
+        externalId: routineExtId,
+      };
+      broadcastEvent('routine:executed', routinePayload);
+      logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `Routine Alexa « ${routinePayload.name} » déclenchée.`);
+      res.json(routinePayload);
+      return;
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Impossible d’exécuter la routine Alexa.' });
+      return;
+    }
+  }
+
   const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
     tapo_email: string;
     tapo_password: string;
@@ -3141,6 +3965,8 @@ app.post('/api/routines/:id/run', requireAuth, async (req: AuthenticatedRequest,
     actionsSummary: String(updatedRoutine.actions_summary),
     lastRunAt: updatedRoutine.last_run_at ? String(updatedRoutine.last_run_at) : null,
     enabled: Boolean(updatedRoutine.enabled),
+    source: 'local' as const,
+    externalId: '',
   };
   broadcastEvent('routine:executed', routinePayload);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `Routine Alexa « ${routinePayload.name} » déclenchée.`);
@@ -4297,6 +5123,7 @@ app.put('/api/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
 
   const sanitized: Record<string, unknown> = { ...current };
   if (typeof incoming.darkMode === 'boolean') sanitized.darkMode = incoming.darkMode;
+  if (typeof incoming.minimalTaskbar === 'boolean') sanitized.minimalTaskbar = incoming.minimalTaskbar;
   if (typeof incoming.activeTab === 'string') sanitized.activeTab = incoming.activeTab.slice(0, 32);
   if (typeof incoming.cloudFolder === 'string') sanitized.cloudFolder = incoming.cloudFolder.slice(0, 200);
   if (typeof incoming.domoticsFilter === 'string') sanitized.domoticsFilter = incoming.domoticsFilter.slice(0, 24);

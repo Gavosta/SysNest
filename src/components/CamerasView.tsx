@@ -21,6 +21,8 @@ import {
   HardDrive,
   Play,
   Square,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../lib/api';
 import { SelectionBar } from './SelectionBar';
@@ -103,6 +105,8 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [visibleCameraIds, setVisibleCameraIds] = useState<Set<number>>(() => new Set());
   const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
+  const [privacyBusyIds, setPrivacyBusyIds] = useState<Record<number, boolean>>({});
+  const [privacyErrors, setPrivacyErrors] = useState<Record<number, string>>({});
   const cameraViewportRefs = useRef(new Map<number, HTMLDivElement>());
   const [recordingState, setRecordingState] = useState<CameraRecordingState>({
     disks: [],
@@ -381,6 +385,49 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     const nextPan = Math.max(-180, Math.min(180, cam.ptzPan + dPan));
     const nextTilt = Math.max(-45, Math.min(45, cam.ptzTilt + dTilt));
     await onUpdateDevice(cam.id, { ptzPan: nextPan, ptzTilt: nextTilt });
+  }
+
+  async function handleTogglePrivacyMode(cam: HomeDevice, nextPrivacy: boolean) {
+    setPrivacyBusyIds((prev) => ({ ...prev, [cam.id]: true }));
+    setPrivacyErrors((prev) => {
+      const next = { ...prev };
+      delete next[cam.id];
+      return next;
+    });
+    setNotice(null);
+    try {
+      await onUpdateDevice(cam.id, { privacyMode: nextPrivacy });
+      setNotice({
+        type: 'ok',
+        text: nextPrivacy
+          ? `Mode privé activé sur « ${cam.name} » (objectif masqué).`
+          : `Mode privé désactivé sur « ${cam.name} » — flux vidéo réactivé.`,
+      });
+      if (!nextPrivacy) {
+        setLiveErrorIds((prev) => {
+          const next = { ...prev };
+          delete next[cam.id];
+          return next;
+        });
+        setLiveFallbackIds((prev) => {
+          const next = { ...prev };
+          delete next[cam.id];
+          return next;
+        });
+        setLiveNonceIds((prev) => ({ ...prev, [cam.id]: (prev[cam.id] || 0) + 1 }));
+        setLiveSnapTick(Date.now());
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Impossible de modifier le mode privé de la caméra.';
+      setPrivacyErrors((prev) => ({ ...prev, [cam.id]: msg }));
+      setNotice({ type: 'error', text: msg });
+    } finally {
+      setPrivacyBusyIds((prev) => {
+        const next = { ...prev };
+        delete next[cam.id];
+        return next;
+      });
+    }
   }
 
   async function handleAddCamera(e: React.FormEvent) {
@@ -933,15 +980,40 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       </span>
                     </div>
                   )}
-                  {isLive && liveLoadingIds[cam.id] && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-slate-950/70 text-xs text-white">
-                      Connexion au flux vidéo…
+                  {cam.privacyMode ? (
+                    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-slate-950/90 px-6 text-center text-white">
+                      <EyeOff className="w-8 h-8 text-amber-400" />
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-amber-200">
+                          Mode privé actif
+                        </p>
+                        <p className="text-[11px] text-slate-300 max-w-xs">
+                          L’objectif et le flux vidéo de cette caméra sont actuellement masqués.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(privacyBusyIds[cam.id])}
+                        onClick={() => void handleTogglePrivacyMode(cam, false)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white shadow-lg transition-colors cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        {privacyBusyIds[cam.id] ? 'Désactivation…' : 'Enlever le mode privé'}
+                      </button>
                     </div>
-                  )}
-                  {isLive && liveErrorIds[cam.id] && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-slate-950/85 px-5 text-center text-xs text-red-200">
-                      {liveErrorIds[cam.id]}
-                    </div>
+                  ) : (
+                    <>
+                      {isLive && liveLoadingIds[cam.id] && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/70 text-xs text-white">
+                          Connexion au flux vidéo…
+                        </div>
+                      )}
+                      {isLive && liveErrorIds[cam.id] && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/85 px-5 text-center text-xs text-red-200">
+                          {liveErrorIds[cam.id]}
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {/* Measured scrim overlay for readability */}
@@ -953,8 +1025,8 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         {cam.ipAddress} · {cam.model || 'Wi-Fi Local'} · Pan {cam.ptzPan}° / Tilt {cam.ptzTilt}°
                       </div>
                     </div>
-                    <span className="text-[11px] font-mono text-emerald-300">
-                      {isLive && !liveErrorIds[cam.id] ? 'Vidéo en direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
+                    <span className={`text-[11px] font-mono ${cam.privacyMode ? 'text-amber-300' : 'text-emerald-300'}`}>
+                      {cam.privacyMode ? 'Mode privé' : isLive && !liveErrorIds[cam.id] ? 'Vidéo en direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
                     </span>
                   </div>
                 </div>
@@ -1018,6 +1090,25 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         <Shield className="w-3.5 h-3.5" />
                         Mouvement
                       </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(privacyBusyIds[cam.id])}
+                        onClick={() => void handleTogglePrivacyMode(cam, !cam.privacyMode)}
+                        aria-pressed={cam.privacyMode}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-60 ${
+                          cam.privacyMode
+                            ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-600'
+                            : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {cam.privacyMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        {privacyBusyIds[cam.id]
+                          ? 'Envoi…'
+                          : cam.privacyMode
+                            ? 'Enlever mode privé'
+                            : 'Mode privé'}
+                      </button>
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -1055,12 +1146,18 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                     </div>
                   </div>
 
-                  {isLive && liveErrorIds[cam.id] && (
+                  {privacyErrors[cam.id] && (
+                    <p role="alert" className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-200">
+                      {privacyErrors[cam.id]}
+                    </p>
+                  )}
+
+                  {isLive && !cam.privacyMode && liveErrorIds[cam.id] && (
                     <p role="alert" className="rounded-lg bg-red-50 dark:bg-red-950/30 p-3 text-xs text-red-800 dark:text-red-200">
                       {liveErrorIds[cam.id]}
                     </p>
                   )}
-                  {isLive && needsCameraAccount && (
+                  {isLive && !cam.privacyMode && needsCameraAccount && (
                     <p className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
                       Le mot de passe du compte Tapo n’est pas celui du flux vidéo. Créez un « Compte caméra » dans Tapo (Paramètres de la caméra → Paramètres avancés → Compte caméra), puis entrez ces identifiants avec le bouton ⚙.
                     </p>

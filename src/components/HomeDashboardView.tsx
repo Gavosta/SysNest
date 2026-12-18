@@ -56,6 +56,7 @@ import type {
   DashboardAnalytics,
   AlexaRemoteDevice,
   AlexaSmarthomeDevice,
+  DeviceGroupSummary,
   HomeDevice,
   IntegrationsStatus,
   PlayOnMonitoring,
@@ -72,6 +73,7 @@ interface HomeDashboardViewProps {
   isAdmin: boolean;
   analytics: DashboardAnalytics | null;
   devices: HomeDevice[];
+  deviceGroups?: DeviceGroupSummary[];
   integrations: IntegrationsStatus | null;
   logs: ActivityLog[];
   containers: ContainerMonitor[];
@@ -581,6 +583,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   isAdmin,
   analytics,
   devices,
+  deviceGroups = [],
   integrations,
   logs,
   containers,
@@ -799,23 +802,36 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     }
   }
 
+  async function changeDeviceColor(device: HomeDevice, colorHex: string) {
+    setControllingDeviceId(device.id);
+    setDeviceControlError('');
+    try {
+      await onUpdateDevice(device.id, { colorHex, isOn: true });
+    } catch (cause) {
+      setDeviceControlError(cause instanceof Error ? cause.message : `Impossible de changer la couleur de ${device.name}.`);
+    } finally {
+      setControllingDeviceId(null);
+    }
+  }
+
   async function toggleAlexaSmarthomeDevice(device: AlexaSmarthomeDevice) {
     const nextPower = !(device.isOn ?? false);
     setControllingSmarthomeId(device.entityId);
     setAlexaError('');
     try {
-      const res = await apiFetch<{ ok: boolean; power?: boolean }>(
+      const res = await apiFetch<{ ok: boolean; isOn?: boolean; power?: boolean }>(
         `/api/integrations/alexa/smarthome/${encodeURIComponent(device.entityId)}/control`,
         token,
         {
           method: 'POST',
-          body: JSON.stringify({ power: nextPower }),
+          body: JSON.stringify({ isOn: nextPower }),
         }
       );
+      const finalState = typeof res.isOn === 'boolean' ? res.isOn : typeof res.power === 'boolean' ? res.power : nextPower;
       setAlexaSmarthomeDevices((current) =>
         current.map((entry) =>
           entry.entityId === device.entityId
-            ? { ...entry, isOn: typeof res.power === 'boolean' ? res.power : nextPower }
+            ? { ...entry, isOn: finalState }
             : entry
         )
       );
@@ -826,14 +842,44 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     }
   }
 
-  const roomNames = [...new Set(devices.map((device) => device.room.trim()).filter((room) => room && room !== 'Tout' && room !== 'Serveur'))]
-    .sort((left, right) => left.localeCompare(right, 'fr'));
+  async function changeAlexaSmarthomeColor(device: AlexaSmarthomeDevice, colorHex: string) {
+    setControllingSmarthomeId(device.entityId);
+    setAlexaError('');
+    try {
+      await apiFetch(
+        `/api/integrations/alexa/smarthome/${encodeURIComponent(device.entityId)}/control`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({ colorHex, isOn: true }),
+        }
+      );
+      setAlexaSmarthomeDevices((current) =>
+        current.map((entry) =>
+          entry.entityId === device.entityId
+            ? { ...entry, isOn: true, colorHex }
+            : entry
+        )
+      );
+    } catch (cause) {
+      setAlexaError(cause instanceof Error ? cause.message : `Impossible de changer la couleur de ${device.name}.`);
+    } finally {
+      setControllingSmarthomeId(null);
+    }
+  }
+
+  const roomNames = [
+    ...new Set([
+      ...devices.map((device) => device.room.trim()),
+      ...deviceGroups.map((group) => group.name.trim()),
+    ].filter((room) => room && room !== 'Tout' && room !== 'Serveur')),
+  ].sort((left, right) => left.localeCompare(right, 'fr'));
   const roomDevices = selectedRoom === 'Tout' || selectedRoom === 'Serveur'
     ? devices
-    : devices.filter((device) => device.room === selectedRoom);
+    : devices.filter((device) => device.room === selectedRoom || device.groups.includes(selectedRoom));
   const matchingDevices = roomDevices.filter((device) => {
     const query = searchQuery.trim().toLocaleLowerCase('fr');
-    return !query || `${device.name} ${device.room} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
+    return !query || `${device.name} ${device.room} ${device.groups.join(' ')} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
   });
   const cameras = matchingDevices.filter((device) => device.brand === 'camera');
   const smartDevices = matchingDevices.filter(
@@ -1047,11 +1093,23 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                     <div className="flex items-center gap-2 text-xs text-slate-500"><CheckCircle2 className="h-4 w-4" /> {smartDevices.filter((device) => device.status === 'online').length} en ligne · {smartDevices.length} appareil(s)</div>
                     {deviceControlError && <WidgetError message={deviceControlError} />}
                     {smartDevices.length ? smartDevices.slice(0, 5).map((device) => (
-                      <div key={device.id} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
+                      <div key={device.id} className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
                         <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}<span className="ml-1 text-slate-400">{device.room}</span></span>
-                        <button type="button" disabled={controllingDeviceId !== null} onClick={() => void toggleDevice(device)} className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'}`}>
-                          {controllingDeviceId === device.id ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {device.category === 'bulb' && (
+                            <input
+                              type="color"
+                              value={device.colorHex || '#3b82f6'}
+                              disabled={controllingDeviceId !== null}
+                              aria-label={`Couleur de ${device.name}`}
+                              onChange={(e) => void changeDeviceColor(device, e.target.value)}
+                              className="h-5 w-6 rounded border-0 bg-transparent p-0 cursor-pointer disabled:opacity-50"
+                            />
+                          )}
+                          <button type="button" disabled={controllingDeviceId !== null} onClick={() => void toggleDevice(device)} className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'}`}>
+                            {controllingDeviceId === device.id ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
+                          </button>
+                        </div>
                       </div>
                     )) : <p className="text-xs text-slate-500">Aucun appareil Tapo / TP-Link / Alexa détecté.</p>}
                     <button type="button" onClick={() => onNavigate('domotics')} className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer les appareils →</button>
@@ -1124,18 +1182,30 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                           <div className="space-y-2">
                             <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Lumières &amp; prises Alexa</p>
                             {alexaSmarthomeDevices.slice(0, 4).map((device) => (
-                              <div key={device.entityId} className="flex items-center justify-between gap-3 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
+                              <div key={device.entityId} className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
                                 <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}</span>
-                                <button
-                                  type="button"
-                                  disabled={controllingSmarthomeId !== null}
-                                  onClick={() => void toggleAlexaSmarthomeDevice(device)}
-                                  className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                                    device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'
-                                  }`}
-                                >
-                                  {controllingSmarthomeId === device.entityId ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
-                                </button>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {(device.supportsColor || device.category === 'bulb') && (
+                                    <input
+                                      type="color"
+                                      value={device.colorHex || '#3b82f6'}
+                                      disabled={controllingSmarthomeId !== null}
+                                      aria-label={`Couleur de ${device.name}`}
+                                      onChange={(e) => void changeAlexaSmarthomeColor(device, e.target.value)}
+                                      className="h-5 w-6 rounded border-0 bg-transparent p-0 cursor-pointer disabled:opacity-50"
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={controllingSmarthomeId !== null}
+                                    onClick={() => void toggleAlexaSmarthomeDevice(device)}
+                                    className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                                      device.isOn ? 'bg-amber-400/15 text-amber-700 dark:text-amber-200' : 'bg-slate-500/10 text-slate-500 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {controllingSmarthomeId === device.entityId ? 'Envoi…' : device.isOn ? 'Allumé' : 'Éteint'}
+                                  </button>
+                                </div>
                               </div>
                             ))}
                           </div>

@@ -38,12 +38,16 @@ export interface HomeDevice {
   powerWatts: number;
   brightness: number;
   colorTemp: number;
+  colorHex: string;
+  hue: number | null;
+  saturation: number | null;
   signalDbm: number;
   wifiBand: string;
   bandwidthMbps: number;
   streamUrl: string;
   snapshotUrl: string;
   motionEnabled: boolean;
+  privacyMode: boolean;
   ptzPan: number;
   ptzTilt: number;
   nightMode: boolean;
@@ -51,6 +55,7 @@ export interface HomeDevice {
   source: DeviceSource;
   externalId: string;
   model: string;
+  groups: string[];
   authUser: string;
   hasAuthPass: boolean;
   updatedAt: string;
@@ -223,9 +228,28 @@ export interface AlexaSmarthomeDevice {
   isOn: boolean | null;
   brightness: number | null;
   colorTemp: number | null;
+  colorHex: string | null;
+  hue: number | null;
+  saturation: number | null;
   supportsPower: boolean;
   supportsBrightness: boolean;
   supportsColorTemp: boolean;
+  supportsColor: boolean;
+  groups: string[];
+}
+
+export interface DeviceGroupSummary {
+  id: string;
+  externalId: string;
+  name: string;
+  ecosystem: 'tapo' | 'alexa' | 'home_assistant' | 'local';
+  deviceCount: number;
+  onlineCount: number;
+  activeCount: number;
+  controllableCount: number;
+  deviceIds: number[];
+  alexaEntityIds: string[];
+  updatedAt: string;
 }
 
 export interface AlexaRemoteStatus {
@@ -278,6 +302,8 @@ export interface AlexaRoutine {
   actionsSummary: string;
   lastRunAt: string | null;
   enabled: boolean;
+  source?: 'local' | 'alexa';
+  externalId?: string;
 }
 
 export interface MediaItem {

@@ -8,7 +8,7 @@ const TAPO_CLOUD_URLS = [
   'https://use-wap.tplinkcloud.com/',
 ].filter((url, index, urls): url is string => Boolean(url) && urls.indexOf(url) === index);
 
-type TapoCloudDevice = {
+export type TapoCloudDevice = {
   deviceId: string;
   deviceMac?: string;
   ip?: string;
@@ -18,6 +18,23 @@ type TapoCloudDevice = {
   deviceModel?: string;
   deviceType?: string;
   status?: number;
+  familyId?: string;
+  roomId?: string;
+  roomName?: string;
+  groupName?: string;
+};
+
+export type TapoCloudGroupInfo = {
+  groupId: string;
+  name: string;
+  deviceIds: string[];
+};
+
+export type TapoCloudAccountSnapshot = {
+  devices: TapoCloudDevice[];
+  roomsByDeviceId: Record<string, string>;
+  groupsByDeviceId: Record<string, string[]>;
+  groups: TapoCloudGroupInfo[];
 };
 
 type TapoCloudResponse = {
@@ -27,7 +44,14 @@ type TapoCloudResponse = {
   result?: Record<string, unknown>;
 };
 
-type TapoCommandPatch = { isOn?: boolean; brightness?: number; colorTemp?: number };
+export type TapoCommandPatch = {
+  isOn?: boolean;
+  brightness?: number;
+  colorTemp?: number;
+  colorHex?: string;
+  hue?: number;
+  saturation?: number;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -42,8 +66,10 @@ function normalizeName(value: string): string {
 }
 
 function decodeAlias(alias: string): string {
+  if (!alias) return '';
   try {
-    return Buffer.from(alias, 'base64').toString('utf8');
+    const decoded = Buffer.from(alias, 'base64').toString('utf8');
+    return decoded && /[\p{L}\p{N}]/u.test(decoded) ? decoded : alias;
   } catch {
     return alias;
   }
@@ -51,6 +77,83 @@ function decodeAlias(alias: string): string {
 
 function isTapoCloudDevice(value: unknown): value is TapoCloudDevice {
   return isRecord(value) && typeof value.deviceId === 'string' && typeof value.appServerUrl === 'string';
+}
+
+export function hexToHsv(hex: string): { hue: number; saturation: number; brightness: number } | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+
+  let hue = 0;
+  if (delta > 0) {
+    if (max === r) hue = ((g - b) / delta) % 6;
+    else if (max === g) hue = (b - r) / delta + 2;
+    else hue = (r - g) / delta + 4;
+    hue = Math.round(hue * 60);
+    if (hue < 0) hue += 360;
+  }
+
+  const saturation = max === 0 ? 0 : Math.round((delta / max) * 100);
+  const brightness = Math.max(1, Math.round(max * 100));
+  return {
+    hue: Math.max(0, Math.min(360, hue)),
+    saturation: Math.max(0, Math.min(100, saturation)),
+    brightness,
+  };
+}
+
+export function hsvToHex(hue: number, saturation: number, valuePercent = 100): string {
+  const h = ((hue % 360) + 360) % 360;
+  const s = Math.max(0, Math.min(100, saturation)) / 100;
+  const v = Math.max(1, Math.min(100, valuePercent)) / 100;
+
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+
+  const toHex = (n: number) => Math.round((n + m) * 255).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export function resolveColorHsv(patch: Pick<TapoCommandPatch, 'colorHex' | 'hue' | 'saturation'>): {
+  hue: number;
+  saturation: number;
+  hex: string;
+} | null {
+  if (typeof patch.hue === 'number' && Number.isFinite(patch.hue)) {
+    const hue = ((Math.round(patch.hue) % 360) + 360) % 360;
+    const saturation = typeof patch.saturation === 'number' && Number.isFinite(patch.saturation)
+      ? Math.max(0, Math.min(100, Math.round(patch.saturation)))
+      : 100;
+    return { hue, saturation, hex: hsvToHex(hue, saturation) };
+  }
+  if (typeof patch.colorHex === 'string' && patch.colorHex.trim()) {
+    const parsed = hexToHsv(patch.colorHex);
+    if (parsed) {
+      return {
+        hue: parsed.hue,
+        saturation: parsed.saturation,
+        hex: `#${patch.colorHex.trim().replace(/^#/, '').toLowerCase()}`,
+      };
+    }
+  }
+  return null;
 }
 
 async function postCloudRequest(url: string, payload: unknown, token?: string): Promise<TapoCloudResponse> {
@@ -77,7 +180,11 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
   return data as TapoCloudResponse;
 }
 
-export async function listTapoCloudDevices(email: string, password: string): Promise<TapoCloudDevice[]> {
+async function loginAndFetchCloudSession(email: string, password: string): Promise<{
+  token: string;
+  cloudUrl: string;
+  devices: TapoCloudDevice[];
+}> {
   let loginError: unknown;
   for (const url of TAPO_CLOUD_URLS) {
     try {
@@ -96,7 +203,11 @@ export async function listTapoCloudDevices(email: string, password: string): Pro
       const devicesResponse = await postCloudRequest(url, { method: 'getDeviceList' }, token);
       const deviceList = devicesResponse.result?.deviceList;
       if (!Array.isArray(deviceList)) throw new Error('liste des appareils TP-Link invalide');
-      return deviceList.filter(isTapoCloudDevice);
+      return {
+        token,
+        cloudUrl: url,
+        devices: deviceList.filter(isTapoCloudDevice),
+      };
     } catch (error) {
       loginError = error;
     }
@@ -104,6 +215,145 @@ export async function listTapoCloudDevices(email: string, password: string): Pro
   throw loginError instanceof Error
     ? loginError
     : new Error('connexion TP-Link Tapo indisponible');
+}
+
+export async function listTapoCloudDevices(email: string, password: string): Promise<TapoCloudDevice[]> {
+  const session = await loginAndFetchCloudSession(email, password);
+  return session.devices;
+}
+
+function addDeviceToRoomAndGroup(
+  deviceId: string,
+  roomName: string | undefined,
+  groupName: string | undefined,
+  roomsByDeviceId: Record<string, string>,
+  groupsByDeviceId: Record<string, Set<string>>
+) {
+  if (!deviceId) return;
+  const cleanRoom = roomName?.trim();
+  const cleanGroup = groupName?.trim();
+  if (cleanRoom && !roomsByDeviceId[deviceId]) {
+    roomsByDeviceId[deviceId] = cleanRoom;
+  }
+  if (!groupsByDeviceId[deviceId]) groupsByDeviceId[deviceId] = new Set<string>();
+  if (cleanRoom) groupsByDeviceId[deviceId].add(cleanRoom);
+  if (cleanGroup) groupsByDeviceId[deviceId].add(cleanGroup);
+}
+
+export async function listTapoCloudWithRoomsAndGroups(email: string, password: string): Promise<TapoCloudAccountSnapshot> {
+  const { token, cloudUrl, devices } = await loginAndFetchCloudSession(email, password);
+  const roomsByDeviceId: Record<string, string> = {};
+  const groupSetsByDeviceId: Record<string, Set<string>> = {};
+  const groupsMap = new Map<string, TapoCloudGroupInfo>();
+
+  // Extract inline room/group metadata if present on device entries
+  for (const dev of devices) {
+    addDeviceToRoomAndGroup(dev.deviceId, dev.roomName, dev.groupName, roomsByDeviceId, groupSetsByDeviceId);
+  }
+
+  // Best-effort query TP-Link family/room/group structures without breaking sync if unsupported
+  const candidateUrls = [cloudUrl, ...devices.map((d) => d.appServerUrl)]
+    .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+  for (const endpoint of candidateUrls) {
+    try {
+      const famRes = await postCloudRequest(endpoint, { method: 'getFamilyList', params: {} }, token);
+      const familyList = Array.isArray(famRes.result?.familyList) ? famRes.result.familyList : [];
+      for (const rawFamily of familyList) {
+        if (!isRecord(rawFamily)) continue;
+        const familyId = typeof rawFamily.familyId === 'string' ? rawFamily.familyId : '';
+        const familyName = typeof rawFamily.familyName === 'string' ? decodeAlias(rawFamily.familyName) : '';
+        const rooms = Array.isArray(rawFamily.rooms) ? rawFamily.rooms : [];
+        for (const rawRoom of rooms) {
+          if (!isRecord(rawRoom)) continue;
+          const roomName = typeof rawRoom.roomName === 'string' ? decodeAlias(rawRoom.roomName) : '';
+          const roomId = typeof rawRoom.roomId === 'string' ? rawRoom.roomId : roomName;
+          const devIds = Array.isArray(rawRoom.deviceIds)
+            ? rawRoom.deviceIds.filter((id): id is string => typeof id === 'string')
+            : [];
+          if (roomName && devIds.length > 0) {
+            const key = `tapo-room:${roomId || roomName}`;
+            const existing = groupsMap.get(key) || { groupId: roomId || roomName, name: roomName, deviceIds: [] };
+            for (const devId of devIds) {
+              if (!existing.deviceIds.includes(devId)) existing.deviceIds.push(devId);
+              addDeviceToRoomAndGroup(devId, roomName, familyName || undefined, roomsByDeviceId, groupSetsByDeviceId);
+            }
+            groupsMap.set(key, existing);
+          }
+        }
+
+        if (familyId && rooms.length === 0) {
+          try {
+            const roomRes = await postCloudRequest(endpoint, { method: 'getRoomList', params: { familyId } }, token);
+            const roomList = Array.isArray(roomRes.result?.roomList) ? roomRes.result.roomList : [];
+            for (const rawRoom of roomList) {
+              if (!isRecord(rawRoom)) continue;
+              const roomName = typeof rawRoom.roomName === 'string' ? decodeAlias(rawRoom.roomName) : '';
+              const roomId = typeof rawRoom.roomId === 'string' ? rawRoom.roomId : roomName;
+              const devIds = Array.isArray(rawRoom.deviceIds)
+                ? rawRoom.deviceIds.filter((id): id is string => typeof id === 'string')
+                : [];
+              if (roomName && devIds.length > 0) {
+                const key = `tapo-room:${roomId || roomName}`;
+                const existing = groupsMap.get(key) || { groupId: roomId || roomName, name: roomName, deviceIds: [] };
+                for (const devId of devIds) {
+                  if (!existing.deviceIds.includes(devId)) existing.deviceIds.push(devId);
+                  addDeviceToRoomAndGroup(devId, roomName, familyName || undefined, roomsByDeviceId, groupSetsByDeviceId);
+                }
+                groupsMap.set(key, existing);
+              }
+            }
+          } catch {
+            // Optional room query
+          }
+        }
+      }
+      if (groupsMap.size > 0) break;
+    } catch {
+      // Optional family query
+    }
+  }
+
+  for (const endpoint of candidateUrls) {
+    try {
+      const grpRes = await postCloudRequest(endpoint, { method: 'getGroupList', params: {} }, token);
+      const groupList = Array.isArray(grpRes.result?.groupList) ? grpRes.result.groupList : [];
+      for (const rawGrp of groupList) {
+        if (!isRecord(rawGrp)) continue;
+        const groupName = typeof rawGrp.groupName === 'string' ? decodeAlias(rawGrp.groupName) : '';
+        const groupId = typeof rawGrp.groupId === 'string' ? rawGrp.groupId : groupName;
+        const devIds = Array.isArray(rawGrp.deviceIds)
+          ? rawGrp.deviceIds.filter((id): id is string => typeof id === 'string')
+          : Array.isArray(rawGrp.deviceList)
+            ? rawGrp.deviceList.map((d) => (isRecord(d) && typeof d.deviceId === 'string' ? d.deviceId : '')).filter(Boolean)
+            : [];
+        if (groupName) {
+          const key = `tapo-group:${groupId || groupName}`;
+          const existing = groupsMap.get(key) || { groupId: groupId || groupName, name: groupName, deviceIds: [] };
+          for (const devId of devIds) {
+            if (!existing.deviceIds.includes(devId)) existing.deviceIds.push(devId);
+            addDeviceToRoomAndGroup(devId, undefined, groupName, roomsByDeviceId, groupSetsByDeviceId);
+          }
+          groupsMap.set(key, existing);
+        }
+      }
+      if (groupList.length > 0) break;
+    } catch {
+      // Optional group query
+    }
+  }
+
+  const groupsByDeviceId: Record<string, string[]> = {};
+  for (const [devId, set] of Object.entries(groupSetsByDeviceId)) {
+    groupsByDeviceId[devId] = Array.from(set);
+  }
+
+  return {
+    devices,
+    roomsByDeviceId,
+    groupsByDeviceId,
+    groups: Array.from(groupsMap.values()),
+  };
 }
 
 function isTapoProtocolDevice(modelOrType?: string): boolean {
@@ -120,21 +370,30 @@ export function buildTapoCloudCommand(
   patch: TapoCommandPatch,
   modelOrType?: string
 ): Record<string, unknown> {
+  const color = resolveColorHsv(patch);
+
   if (isTapoProtocolDevice(modelOrType)) {
     if (category !== 'plug' && category !== 'bulb') {
       throw new Error('type d’appareil non pris en charge par Tapo Cloud');
     }
-    if (typeof patch.colorTemp === 'number' && (patch.colorTemp < 2500 || patch.colorTemp > 6500)) {
-      throw new Error('température de couleur hors plage (2500–6500 K)');
+    if (typeof patch.colorTemp === 'number' && (patch.colorTemp < 2200 || patch.colorTemp > 6500)) {
+      throw new Error('température de couleur hors plage (2200–6500 K)');
     }
     if (typeof patch.brightness === 'number' && (patch.brightness < 1 || patch.brightness > 100)) {
       throw new Error('luminosité hors plage (1–100 %)');
     }
     const params: Record<string, boolean | number> = {};
     if (typeof patch.isOn === 'boolean') params.device_on = patch.isOn;
-    else if (typeof patch.brightness === 'number') params.device_on = true;
+    else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) params.device_on = true;
+
     if (category === 'bulb' && typeof patch.brightness === 'number') params.brightness = patch.brightness;
-    if (category === 'bulb' && typeof patch.colorTemp === 'number') params.color_temp = patch.colorTemp;
+    if (category === 'bulb' && color) {
+      params.hue = color.hue;
+      params.saturation = color.saturation;
+      params.color_temp = 0;
+    } else if (category === 'bulb' && typeof patch.colorTemp === 'number') {
+      params.color_temp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+    }
     if (Object.keys(params).length === 0) throw new Error('aucune commande Tapo à envoyer');
     return { method: 'set_device_info', params };
   }
@@ -145,17 +404,24 @@ export function buildTapoCloudCommand(
   }
 
   if (category === 'bulb') {
-    if (typeof patch.colorTemp === 'number' && (patch.colorTemp < 2500 || patch.colorTemp > 6500)) {
-      throw new Error('température de couleur hors plage (2500–6500 K)');
+    if (typeof patch.colorTemp === 'number' && (patch.colorTemp < 2200 || patch.colorTemp > 6500)) {
+      throw new Error('température de couleur hors plage (2200–6500 K)');
     }
     if (typeof patch.brightness === 'number' && (patch.brightness < 1 || patch.brightness > 100)) {
       throw new Error('luminosité hors plage (1–100 %)');
     }
     const state: Record<string, number> = {};
     if (typeof patch.isOn === 'boolean') state.on_off = patch.isOn ? 1 : 0;
-    else if (typeof patch.brightness === 'number') state.on_off = 1;
+    else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) state.on_off = 1;
+
     if (typeof patch.brightness === 'number') state.brightness = patch.brightness;
-    if (typeof patch.colorTemp === 'number') state.color_temp = patch.colorTemp;
+    if (color) {
+      state.hue = color.hue;
+      state.saturation = color.saturation;
+      state.color_temp = 0;
+    } else if (typeof patch.colorTemp === 'number') {
+      state.color_temp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+    }
     if (Object.keys(state).length === 0) throw new Error('aucune commande d’ampoule à envoyer');
     return { 'smartlife.iot.smartbulb.lightingservice': { transition_light_state: state } };
   }
@@ -192,68 +458,22 @@ function checkDeviceResponse(responseData: unknown): void {
   if (errorCode !== undefined) throw new Error(`l’appareil a refusé la commande (code ${errorCode})`);
 }
 
-export async function controlTapoCloudDevice(options: {
-  email: string;
-  password: string;
-  category: DeviceCategory;
-  externalId: string;
-  macAddress: string;
-  ipAddress: string;
-  deviceName: string;
-  model: string;
-  patch: TapoCommandPatch;
-}): Promise<{ deviceId: string; ip?: string; model?: string; mac?: string }> {
-  let login: TapoCloudResponse | undefined;
-  let loginError: unknown;
-  for (const url of TAPO_CLOUD_URLS) {
-    try {
-      login = await postCloudRequest(url, {
-        method: 'login',
-        params: {
-          appType: 'Tapo_Android',
-          cloudUserName: options.email,
-          cloudPassword: options.password,
-          terminalUUID: crypto.randomUUID(),
-        },
-      });
-      break;
-    } catch (error) {
-      loginError = error;
-    }
+function findMatchingCloudDevice(
+  devices: TapoCloudDevice[],
+  options: {
+    externalId: string;
+    macAddress: string;
+    ipAddress: string;
+    deviceName: string;
+    model: string;
+    category: DeviceCategory;
   }
-  const token = login?.result?.token;
-  if (typeof token !== 'string' || !token) {
-    throw loginError instanceof Error
-      ? loginError
-      : new Error('jeton de session TP-Link manquant');
-  }
-
-  let devicesResponse: TapoCloudResponse | undefined;
-  let devicesError: unknown;
-  for (const url of TAPO_CLOUD_URLS) {
-    try {
-      devicesResponse = await postCloudRequest(url, { method: 'getDeviceList' }, token);
-      break;
-    } catch (error) {
-      devicesError = error;
-    }
-  }
-  if (!devicesResponse) {
-    throw devicesError instanceof Error
-      ? devicesError
-      : loginError instanceof Error
-        ? loginError
-        : new Error('connexion TP-Link indisponible');
-  }
-  const deviceList = devicesResponse.result?.deviceList;
-  if (!Array.isArray(deviceList)) throw new Error('liste des appareils TP-Link invalide');
-
-  const devices = deviceList.filter(isTapoCloudDevice);
+): TapoCloudDevice | undefined {
   const targetIds = new Set([options.externalId.trim().toLocaleLowerCase()].filter(Boolean));
   const targetMacs = new Set([options.macAddress, options.externalId.replace(/^tapo-/i, '')]
     .map(normalizeMac)
     .filter((mac) => mac.length === 12));
-  const device = devices.find((candidate) => {
+  return devices.find((candidate) => {
     const candidateId = candidate.deviceId.trim().toLocaleLowerCase();
     const candidateMac = normalizeMac(candidate.deviceMac || '');
     const idIsMac = normalizeMac(candidate.deviceId);
@@ -278,11 +498,28 @@ export async function controlTapoCloudDevice(options: {
           normalizeName(candidate.deviceModel || '') === targetModel &&
           (options.category === 'bulb'
             ? candidate.deviceType?.toUpperCase().includes('BULB')
-            : options.category === 'plug' && candidate.deviceType?.toUpperCase().includes('PLUG'))
+            : options.category === 'plug'
+              ? candidate.deviceType?.toUpperCase().includes('PLUG')
+              : options.category === 'camera' && candidate.deviceType?.toUpperCase().includes('CAM'))
         )
       : [];
     return modelMatches.length === 1 ? modelMatches[0] : undefined;
   })();
+}
+
+export async function controlTapoCloudDevice(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+  patch: TapoCommandPatch;
+}): Promise<{ deviceId: string; ip?: string; model?: string; mac?: string }> {
+  const { token, devices } = await loginAndFetchCloudSession(options.email, options.password);
+  const device = findMatchingCloudDevice(devices, options);
   if (!device) throw new Error('appareil absent du compte TP-Link; relancez la synchronisation Tapo');
 
   const sendPassthrough = async (command: Record<string, unknown>) => {
@@ -306,14 +543,18 @@ export async function controlTapoCloudDevice(options: {
     await sendPassthrough(buildTapoCloudCommand(options.category, primaryPatch, preferTapo ? (detectedHint || 'SMART.TAPO') : ''));
   } catch (primaryErr) {
     const message = primaryErr instanceof Error ? primaryErr.message : '';
-    // If colorTemp alone or combined wasn't supported by a white-only bulb, retry without colorTemp when other fields exist
+    const hasColor = Boolean(resolveColorHsv(primaryPatch));
+    // If color/colorTemp wasn't supported by a white/dimmable bulb, retry without color when power/brightness exists
     if (
       options.category === 'bulb' &&
-      typeof primaryPatch.colorTemp === 'number' &&
+      (typeof primaryPatch.colorTemp === 'number' || hasColor) &&
       (typeof primaryPatch.isOn === 'boolean' || typeof primaryPatch.brightness === 'number') &&
       /(-1008|-1003|code -1)/i.test(message)
     ) {
-      const reducedPatch = { ...primaryPatch, colorTemp: undefined };
+      const reducedPatch: TapoCommandPatch = {
+        isOn: primaryPatch.isOn,
+        brightness: primaryPatch.brightness,
+      };
       await sendPassthrough(buildTapoCloudCommand(options.category, reducedPatch, preferTapo ? (detectedHint || 'SMART.TAPO') : ''));
     } else if (/(-1003|-1002|module not support|malformed|invalide)/i.test(message) || (preferTapo && /code -1\b/i.test(message))) {
       // Fallback between Tapo RPC and Kasa format in case deviceModel/deviceType was ambiguous
@@ -329,4 +570,47 @@ export async function controlTapoCloudDevice(options: {
     model: device.deviceModel || device.deviceName,
     mac: device.deviceMac,
   };
+}
+
+export async function controlTapoCloudCameraPrivacy(options: {
+  email: string;
+  password: string;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+  privacyMode: boolean;
+}): Promise<{ deviceId: string; ip?: string }> {
+  const { token, devices } = await loginAndFetchCloudSession(options.email, options.password);
+  const device = findMatchingCloudDevice(devices, { ...options, category: 'camera' });
+  if (!device) throw new Error('caméra absente du compte TP-Link; relancez la synchronisation Tapo');
+
+  const enabledStr = options.privacyMode ? 'on' : 'off';
+  const sendPassthrough = async (command: Record<string, unknown>) => {
+    const response = await postCloudRequest(device.appServerUrl, {
+      method: 'passthrough',
+      params: {
+        deviceId: device.deviceId,
+        requestData: JSON.stringify(command),
+      },
+    }, token);
+    const result = response.result;
+    if (!result || !('responseData' in result)) throw new Error('réponse de commande caméra TP-Link incomplète');
+    checkDeviceResponse(result.responseData);
+  };
+
+  try {
+    await sendPassthrough({
+      method: 'set',
+      lens_mask: { lens_mask_info: { enabled: enabledStr } },
+    });
+  } catch {
+    await sendPassthrough({
+      method: 'setLensMaskConfig',
+      params: { lens_mask: { enabled: enabledStr } },
+    });
+  }
+
+  return { deviceId: device.deviceId, ip: device.ip };
 }

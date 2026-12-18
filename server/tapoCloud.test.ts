@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildTapoCloudCommand, controlTapoCloudDevice, listTapoCloudDevices } from './tapoCloud.ts';
+import {
+  buildTapoCloudCommand,
+  controlTapoCloudCameraPrivacy,
+  controlTapoCloudDevice,
+  hexToHsv,
+  hsvToHex,
+  listTapoCloudDevices,
+  resolveColorHsv,
+} from './tapoCloud.ts';
 
 test('builds relay and smart-bulb cloud commands', () => {
   assert.deepEqual(buildTapoCloudCommand('plug', { isOn: true }), {
@@ -18,7 +26,7 @@ test('builds relay and smart-bulb cloud commands', () => {
   });
   assert.deepEqual(buildTapoCloudCommand('bulb', { colorTemp: 4200 }), {
     'smartlife.iot.smartbulb.lightingservice': {
-      transition_light_state: { color_temp: 4200 },
+      transition_light_state: { on_off: 1, color_temp: 4200 },
     },
   });
 });
@@ -261,4 +269,78 @@ test('falls back from Tapo RPC to Kasa format when -1003 error_code occurs', asy
     system: { set_relay_state: { state: 1 } },
   });
 });
+
+test('converts hex colors to HSV and builds Tapo/Kasa RGB color commands', () => {
+  assert.deepEqual(hexToHsv('#ff0000'), { hue: 0, saturation: 100, brightness: 100 });
+  assert.deepEqual(hexToHsv('#00ff00'), { hue: 120, saturation: 100, brightness: 100 });
+  assert.deepEqual(hexToHsv('#0000ff'), { hue: 240, saturation: 100, brightness: 100 });
+  assert.equal(hsvToHex(240, 100, 100), '#0000ff');
+  assert.deepEqual(resolveColorHsv({ colorHex: '#00ff00' }), {
+    hue: 120,
+    saturation: 100,
+    hex: '#00ff00',
+  });
+
+  assert.deepEqual(buildTapoCloudCommand('bulb', { colorHex: '#0000ff' }, 'L530'), {
+    method: 'set_device_info',
+    params: { device_on: true, hue: 240, saturation: 100, color_temp: 0 },
+  });
+  assert.deepEqual(buildTapoCloudCommand('bulb', { hue: 120, saturation: 85 }), {
+    'smartlife.iot.smartbulb.lightingservice': {
+      transition_light_state: { on_off: 1, hue: 120, saturation: 85, color_temp: 0 },
+    },
+  });
+});
+
+test('disables camera privacy mode (lens_mask) via Tapo cloud passthrough', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const passthroughPayloads: unknown[] = [];
+
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'login') {
+      return new Response(JSON.stringify({ error_code: 0, result: { token: 'cam-token' } }), { status: 200 });
+    }
+    if (body.method === 'getDeviceList') {
+      return new Response(JSON.stringify({
+        error_code: 0,
+        result: {
+          deviceList: [{
+            deviceId: 'cam-c210',
+            deviceMac: 'AA:BB:CC:11:22:33',
+            deviceType: 'SMART.IPCAMERA',
+            deviceModel: 'C210',
+            appServerUrl: 'https://cam-cloud.example.test/',
+          }],
+        },
+      }), { status: 200 });
+    }
+
+    const params = body.params as Record<string, unknown>;
+    passthroughPayloads.push(JSON.parse(String(params.requestData)));
+    return new Response(
+      JSON.stringify({ error_code: 0, result: { responseData: JSON.stringify({ error_code: 0 }) } }),
+      { status: 200 }
+    );
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await controlTapoCloudCameraPrivacy({
+    email: 'user@example.test',
+    password: 'not-a-real-password',
+    externalId: 'cam-c210',
+    macAddress: 'AA:BB:CC:11:22:33',
+    ipAddress: '192.168.1.50',
+    deviceName: 'Salon C210',
+    model: 'C210',
+    privacyMode: false,
+  });
+
+  assert.equal(passthroughPayloads.length, 1);
+  assert.deepEqual(passthroughPayloads[0], {
+    method: 'set',
+    lens_mask: { lens_mask_info: { enabled: 'off' } },
+  });
+});
+
 

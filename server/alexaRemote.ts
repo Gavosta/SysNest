@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { db, getOrCreateSessionSecret } from './db.ts';
+import { hsvToHex, resolveColorHsv } from './tapoCloud.ts';
 
 const require = createRequire(path.join(process.cwd(), 'package.json'));
 
@@ -77,10 +78,38 @@ export interface AlexaSmarthomeDevice {
   isOn: boolean | null;
   brightness: number | null;
   colorTemp: number | null;
+  colorHex: string | null;
+  hue: number | null;
+  saturation: number | null;
   supportsPower: boolean;
   supportsBrightness: boolean;
   supportsColorTemp: boolean;
+  supportsColor: boolean;
+  groups: string[];
 }
+
+export interface AlexaSmarthomeGroup {
+  groupId: string;
+  name: string;
+  groupType: string;
+  memberIds: string[];
+}
+
+export interface AlexaAccountRoutine {
+  automationId: string;
+  name: string;
+  utterance: string;
+  enabled: boolean;
+}
+
+export type AlexaCommandPatch = {
+  isOn?: boolean;
+  brightness?: number;
+  colorTemp?: number;
+  colorHex?: string;
+  hue?: number;
+  saturation?: number;
+};
 
 interface AlexaRemoteClient {
   cookieData?: unknown;
@@ -101,11 +130,14 @@ interface AlexaRemoteClient {
   sendSequenceCommand(
     serialNumber: string,
     command: string,
-    value: number | string,
+    value: unknown,
     callback: (error?: Error | null) => void
   ): void;
   getSmarthomeDevices(callback: (error?: Error | null, result?: unknown) => void): void;
   getSmarthomeDevicesV2(callback: (error?: Error | null, result?: AlexaSmarthomeEndpointV2[]) => void): void;
+  getSmarthomeGroups(callback: (error?: Error | null, result?: unknown) => void): void;
+  getAutomationRoutines(limit: number, callback: (error?: Error | null, result?: unknown) => void): void;
+  executeAutomationRoutine(serialOrName: string, routine: unknown, callback: (error?: Error | null) => void): void;
   querySmarthomeDevices(
     toQuery: string[],
     entityType: string,
@@ -559,10 +591,83 @@ function mapPhoenixError(code?: string, message?: string | null): string {
   }
 }
 
+function parseAlexaSmarthomeGroupsPayload(raw: unknown): AlexaSmarthomeGroup[] {
+  const container = (raw && typeof raw === 'object' ? raw : {}) as {
+    applianceGroups?: Array<Record<string, unknown>>;
+    groups?: Array<Record<string, unknown>>;
+  };
+  const list = Array.isArray(container.applianceGroups)
+    ? container.applianceGroups
+    : Array.isArray(container.groups)
+      ? container.groups
+      : [];
+
+  const groups: AlexaSmarthomeGroup[] = [];
+  for (const g of list) {
+    if (!g || typeof g !== 'object') continue;
+    const identity = (g.groupIdentity && typeof g.groupIdentity === 'object' ? g.groupIdentity : {}) as {
+      groupId?: unknown;
+    };
+    const groupId = String(identity.groupId || g.groupId || g.id || '').trim();
+    const name = String(g.groupName || g.name || '').trim();
+    const groupType = String(g.groupType || 'APPLIANCE_GROUP').trim();
+    if (!groupId || !name) continue;
+
+    const memberSet = new Set<string>();
+    for (const key of ['applianceIds', 'endpointIds', 'associatedUnitIds', 'childGroupIds']) {
+      const arr = g[key];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (typeof item === 'string' && item.trim()) memberSet.add(item.trim());
+          else if (item && typeof item === 'object') {
+            const obj = item as { entityId?: unknown; endpointId?: unknown; applianceId?: unknown };
+            const val = String(obj.entityId || obj.endpointId || obj.applianceId || '').trim();
+            if (val) memberSet.add(val);
+          }
+        }
+      }
+    }
+    const members = g.members;
+    if (Array.isArray(members)) {
+      for (const m of members) {
+        if (typeof m === 'string' && m.trim()) memberSet.add(m.trim());
+        else if (m && typeof m === 'object') {
+          const obj = m as { entityId?: unknown; endpointId?: unknown; applianceId?: unknown; id?: unknown };
+          const val = String(obj.entityId || obj.endpointId || obj.applianceId || obj.id || '').trim();
+          if (val) memberSet.add(val);
+        }
+      }
+    }
+
+    groups.push({
+      groupId,
+      name,
+      groupType,
+      memberIds: Array.from(memberSet),
+    });
+  }
+  return groups;
+}
+
+export async function getAlexaSmarthomeGroups(): Promise<AlexaSmarthomeGroup[]> {
+  const remote = await initializeRemote();
+  const raw = await new Promise<unknown>((resolve, reject) => {
+    remote.getSmarthomeGroups((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  return parseAlexaSmarthomeGroupsPayload(raw);
+}
+
 export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]> {
   const remote = await initializeRemote();
 
   let endpoints: AlexaSmarthomeEndpointV2[] = [];
+  const groupsPromise = new Promise<AlexaSmarthomeGroup[]>((resolve) => {
+    remote.getSmarthomeGroups((err, res) => {
+      if (err) resolve([]);
+      else resolve(parseAlexaSmarthomeGroupsPayload(res));
+    });
+  });
+
   try {
     endpoints = await new Promise<AlexaSmarthomeEndpointV2[]>((resolve, reject) => {
       remote.getSmarthomeDevicesV2((err, items) => {
@@ -588,6 +693,19 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
           legacyAppliance: app,
         });
       }
+    }
+  }
+
+  const groupsList = await groupsPromise;
+  const groupsByMemberId = new Map<string, Set<string>>();
+  for (const grp of groupsList) {
+    for (const mId of grp.memberIds) {
+      let set = groupsByMemberId.get(mId);
+      if (!set) {
+        set = new Set<string>();
+        groupsByMemberId.set(mId, set);
+      }
+      set.add(grp.name);
     }
   }
 
@@ -633,13 +751,28 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
       featureNames.includes('colortemperature') ||
       featureOps.includes('setcolortemperature');
 
-    if (!supportsPower && !supportsBrightness && !['LIGHT', 'SMARTPLUG', 'SWITCH'].some((t) => primaryCat.includes(t) || applianceTypes.includes(t))) {
+    const supportsColor =
+      actions.includes('setColor') ||
+      caps.some((c) => c.includes('ColorController')) ||
+      featureNames.includes('color') ||
+      featureOps.includes('setcolor');
+
+    if (!supportsPower && !supportsBrightness && !supportsColor && !['LIGHT', 'SMARTPLUG', 'SWITCH'].some((t) => primaryCat.includes(t) || applianceTypes.includes(t))) {
       continue;
     }
 
     const name = item.friendlyName || legacy.friendlyName || legacy.modelName || 'Appareil Alexa';
     const description = legacy.friendlyDescription || '';
     const category = categorizeSmarthomeDevice(primaryCat, applianceTypes, name, description);
+
+    const memberGroupNames = new Set<string>();
+    for (const candidateId of [entityId, legacy.applianceId || '', item.endpointId || '', item.id || '']) {
+      if (!candidateId) continue;
+      const gSet = groupsByMemberId.get(candidateId);
+      if (gSet) {
+        for (const gName of gSet) memberGroupNames.add(gName);
+      }
+    }
 
     seenIds.add(entityId);
     mapped.push({
@@ -656,13 +789,18 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
       isOn: null,
       brightness: null,
       colorTemp: null,
+      colorHex: null,
+      hue: null,
+      saturation: null,
       supportsPower,
       supportsBrightness,
       supportsColorTemp,
+      supportsColor,
+      groups: Array.from(memberGroupNames),
     });
   }
 
-  // Query live power/brightness/connectivity states in batches
+  // Query live power/brightness/color/connectivity states in batches
   const queryIds = mapped.map((d) => d.entityId).filter(Boolean);
   for (let i = 0; i < queryIds.length; i += 25) {
     const batch = queryIds.slice(i, i + 25);
@@ -703,6 +841,17 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
             } else if (parsed.namespace === 'Alexa.ColorTemperatureController' && parsed.name === 'colorTemperatureInKelvin') {
               const kelvin = Number(parsed.value);
               if (Number.isFinite(kelvin)) target.colorTemp = Math.round(kelvin);
+            } else if (parsed.namespace === 'Alexa.ColorController' && parsed.name === 'color' && parsed.value && typeof parsed.value === 'object') {
+              const col = parsed.value as { hue?: unknown; saturation?: unknown; brightness?: unknown };
+              const hueVal = Number(col.hue);
+              const satVal = Number(col.saturation);
+              if (Number.isFinite(hueVal) && Number.isFinite(satVal)) {
+                const normHue = ((Math.round(hueVal) % 360) + 360) % 360;
+                const normSat = Math.max(0, Math.min(100, Math.round(satVal <= 1 ? satVal * 100 : satVal)));
+                target.hue = normHue;
+                target.saturation = normSat;
+                target.colorHex = hsvToHex(normHue, normSat, 100);
+              }
             } else if (parsed.namespace === 'Alexa.EndpointHealth' && parsed.name === 'connectivity') {
               const val = typeof parsed.value === 'object' && parsed.value !== null
                 ? (parsed.value as { value?: string }).value
@@ -723,16 +872,30 @@ export async function getAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]
   return mapped.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
 }
 
+function nearestAlexaColorName(hue: number, saturation: number): string {
+  if (saturation < 15) return 'white';
+  const h = ((hue % 360) + 360) % 360;
+  if (h < 18 || h >= 340) return 'red';
+  if (h < 42) return 'orange';
+  if (h < 72) return 'yellow';
+  if (h < 155) return 'green';
+  if (h < 200) return 'cyan';
+  if (h < 258) return 'blue';
+  if (h < 298) return 'purple';
+  return 'pink';
+}
+
 async function runPhoenixAction(
   remote: AlexaRemoteClient,
   entityId: string,
-  parameters: Record<string, unknown>
+  parameters: Record<string, unknown>,
+  entityType: 'APPLIANCE' | 'GROUP' = 'APPLIANCE'
 ): Promise<void> {
   const result = await new Promise<{
     controlResponses?: Array<Record<string, unknown>>;
     errors?: Array<{ code?: string; message?: string | null }>;
   }>((resolve, reject) => {
-    remote.executeSmarthomeDeviceAction([entityId], parameters, 'APPLIANCE', (err, res) => {
+    remote.executeSmarthomeDeviceAction([entityId], parameters, entityType, (err, res) => {
       if (err) reject(err);
       else resolve(res || {});
     });
@@ -744,9 +907,78 @@ async function runPhoenixAction(
   }
 }
 
+async function executePhoenixPatch(
+  remote: AlexaRemoteClient,
+  entityId: string,
+  patch: AlexaCommandPatch,
+  entityType: 'APPLIANCE' | 'GROUP'
+): Promise<void> {
+  const color = resolveColorHsv(patch);
+
+  if (typeof patch.isOn === 'boolean') {
+    await runPhoenixAction(remote, entityId, { action: patch.isOn ? 'turnOn' : 'turnOff' }, entityType);
+  } else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
+    await runPhoenixAction(remote, entityId, { action: 'turnOn' }, entityType);
+  }
+
+  if (typeof patch.brightness === 'number') {
+    const clamped = Math.max(1, Math.min(100, Math.round(patch.brightness)));
+    try {
+      await runPhoenixAction(remote, entityId, {
+        action: 'setBrightness',
+        brightness: Number((clamped / 100).toFixed(2)),
+      }, entityType);
+    } catch {
+      await runPhoenixAction(remote, entityId, {
+        action: 'setBrightness',
+        brightness: clamped,
+      }, entityType);
+    }
+  }
+
+  if (color) {
+    const briVal = typeof patch.brightness === 'number'
+      ? Math.max(0.05, Math.min(1, Number((patch.brightness / 100).toFixed(2))))
+      : 1;
+    try {
+      await runPhoenixAction(remote, entityId, {
+        action: 'setColor',
+        color: {
+          hue: color.hue,
+          saturation: Number((color.saturation / 100).toFixed(3)),
+          brightness: briVal,
+        },
+      }, entityType);
+    } catch (colorErr) {
+      try {
+        await runPhoenixAction(remote, entityId, {
+          action: 'setColor',
+          colorName: nearestAlexaColorName(color.hue, color.saturation),
+        }, entityType);
+      } catch {
+        if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
+          throw colorErr;
+        }
+      }
+    }
+  } else if (typeof patch.colorTemp === 'number') {
+    const kelvin = Math.max(2200, Math.min(6500, Math.round(patch.colorTemp)));
+    try {
+      await runPhoenixAction(remote, entityId, {
+        action: 'setColorTemperature',
+        colorTemperatureInKelvin: kelvin,
+      }, entityType);
+    } catch (err) {
+      if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
+        throw err;
+      }
+    }
+  }
+}
+
 export async function controlAlexaSmarthomeDevice(
   entityId: string,
-  patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+  patch: AlexaCommandPatch
 ): Promise<void> {
   if (!entityId.trim()) {
     throw new Error('Identifiant d’appareil Alexa Smart Home manquant.');
@@ -760,42 +992,7 @@ export async function controlAlexaSmarthomeDevice(
       remotePromise = null;
     }
     const remote = await initializeRemote();
-
-    if (typeof patch.isOn === 'boolean') {
-      await runPhoenixAction(remote, entityId, { action: patch.isOn ? 'turnOn' : 'turnOff' });
-    } else if (typeof patch.brightness === 'number') {
-      await runPhoenixAction(remote, entityId, { action: 'turnOn' });
-    }
-
-    if (typeof patch.brightness === 'number') {
-      const clamped = Math.max(1, Math.min(100, Math.round(patch.brightness)));
-      try {
-        await runPhoenixAction(remote, entityId, {
-          action: 'setBrightness',
-          brightness: Number((clamped / 100).toFixed(2)),
-        });
-      } catch {
-        await runPhoenixAction(remote, entityId, {
-          action: 'setBrightness',
-          brightness: clamped,
-        });
-      }
-    }
-
-    if (typeof patch.colorTemp === 'number') {
-      const kelvin = Math.max(2200, Math.min(6500, Math.round(patch.colorTemp)));
-      try {
-        await runPhoenixAction(remote, entityId, {
-          action: 'setColorTemperature',
-          colorTemperatureInKelvin: kelvin,
-        });
-      } catch (err) {
-        // Color temp is optional if combined with power/brightness on a dimmable-only bulb
-        if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
-          throw err;
-        }
-      }
-    }
+    await executePhoenixPatch(remote, entityId, patch, 'APPLIANCE');
   };
 
   try {
@@ -807,6 +1004,69 @@ export async function controlAlexaSmarthomeDevice(
     }
     await execute(true);
   }
+}
+
+export async function controlAlexaSmarthomeGroup(
+  groupId: string,
+  patch: AlexaCommandPatch
+): Promise<void> {
+  if (!groupId.trim()) {
+    throw new Error('Identifiant de groupe Alexa manquant.');
+  }
+  const remote = await initializeRemote();
+  await executePhoenixPatch(remote, groupId, patch, 'GROUP');
+}
+
+export async function getAlexaAccountRoutines(): Promise<AlexaAccountRoutine[]> {
+  const remote = await initializeRemote();
+  const raw = await new Promise<unknown>((resolve, reject) => {
+    remote.getAutomationRoutines(200, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  if (!Array.isArray(raw)) return [];
+  const routines: AlexaAccountRoutine[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const automationId = String(rec.automationId || '').trim();
+    if (!automationId) continue;
+    const name = String(rec.name || '').trim();
+    let utterance = '';
+    const triggers = Array.isArray(rec.triggers) ? rec.triggers : [];
+    for (const t of triggers) {
+      if (t && typeof t === 'object') {
+        const payload = (t as { payload?: { utterance?: unknown } }).payload;
+        if (typeof payload?.utterance === 'string' && payload.utterance.trim()) {
+          utterance = payload.utterance.trim();
+          break;
+        }
+      }
+    }
+    routines.push({
+      automationId,
+      name: name || (utterance ? `Alexa : ${utterance}` : `Routine Alexa (${automationId.slice(0, 8)})`),
+      utterance: utterance ? `Alexa, ${utterance}` : 'Routine Amazon Alexa',
+      enabled: rec.status === undefined || String(rec.status).toUpperCase() === 'ENABLED',
+    });
+  }
+  return routines;
+}
+
+export async function executeAlexaAccountRoutine(automationId: string): Promise<void> {
+  const remote = await initializeRemote();
+  const raw = await new Promise<unknown>((resolve, reject) => {
+    remote.getAutomationRoutines(200, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  const list = Array.isArray(raw) ? raw : [];
+  const match = list.find(
+    (item) => item && typeof item === 'object' && String((item as { automationId?: unknown }).automationId || '') === automationId
+  );
+  if (!match) {
+    throw new Error('Routine Alexa introuvable dans le compte Amazon.');
+  }
+  const firstSerial = Object.keys(remote.serialNumbers || {})[0] || '';
+  await new Promise<void>((resolve, reject) => {
+    remote.executeAutomationRoutine(firstSerial, match, (err) => (err ? reject(err) : resolve()));
+  });
 }
 
 export async function discoverAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDevice[]> {
@@ -821,7 +1081,7 @@ export async function discoverAlexaSmarthomeDevices(): Promise<AlexaSmarthomeDev
 export async function findAndControlAlexaDeviceByName(
   targetName: string,
   externalId: string,
-  patch: { isOn?: boolean; brightness?: number; colorTemp?: number }
+  patch: AlexaCommandPatch
 ): Promise<{ matched: boolean; entityId?: string; detail?: string }> {
   if (!isAlexaConfigured()) {
     return { matched: false };

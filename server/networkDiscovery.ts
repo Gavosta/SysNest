@@ -9,7 +9,15 @@ import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
 import { loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
-import { controlTapoCloudDevice, listTapoCloudDevices } from './tapoCloud.ts';
+import {
+  controlTapoCloudCameraPrivacy,
+  controlTapoCloudDevice,
+  hsvToHex,
+  listTapoCloudDevices,
+  listTapoCloudWithRoomsAndGroups,
+  resolveColorHsv,
+  type TapoCloudGroupInfo,
+} from './tapoCloud.ts';
 import {
   controlAlexaSmarthomeDevice,
   findAndControlAlexaDeviceByName,
@@ -30,6 +38,12 @@ export interface DiscoveredHardware {
   isOn: boolean;
   powerWatts: number;
   brightness: number;
+  colorTemp?: number;
+  colorHex?: string;
+  hue?: number | null;
+  saturation?: number | null;
+  privacyMode?: boolean;
+  groups?: string[];
   signalDbm: number;
   streamUrl: string;
   snapshotUrl: string;
@@ -1064,18 +1078,229 @@ export async function scanLocalNetwork(): Promise<{
   };
 }
 
+// ==================== TAPO CAMERA LOCAL HTTPS (:443) PRIVACY MODE ====================
+function postTapoCameraHttps(
+  ip: string,
+  stokPath: string,
+  body: Record<string, unknown>,
+  timeoutMs = 3500
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const req = https.request(
+      {
+        hostname: ip,
+        port: 443,
+        path: stokPath,
+        method: 'POST',
+        rejectUnauthorized: false,
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          try {
+            const text = Buffer.concat(chunks).toString('utf8');
+            const parsed = JSON.parse(text) as Record<string, unknown>;
+            resolve(parsed);
+          } catch {
+            reject(new Error('Réponse invalide de la caméra Tapo'));
+          }
+        });
+      }
+    );
+    req.on('error', (err) => reject(err));
+    req.on('timeout', () => {
+      req.destroy(new Error('Délai expiré lors de la connexion HTTPS caméra Tapo'));
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+async function loginTapoCameraHttps(ip: string, password: string, username = 'admin'): Promise<string> {
+  const md5Upper = (val: string) => crypto.createHash('md5').update(val).digest('hex').toUpperCase();
+  const sha256Upper = (val: string) => crypto.createHash('sha256').update(val).digest('hex').toUpperCase();
+
+  const candidates = Array.from(new Set([username || 'admin', 'admin'])).filter(Boolean);
+  let lastError = 'Authentification caméra Tapo refusée';
+
+  for (const user of candidates) {
+    // Attempt 1: Classic MD5 hashed login
+    const resp = await postTapoCameraHttps(ip, '/', {
+      method: 'login',
+      params: {
+        hashed: true,
+        username: user,
+        password: md5Upper(password),
+      },
+    });
+
+    const errCode = Number(resp.error_code ?? -1);
+    const result = isRecord(resp.result) ? resp.result : {};
+    if (errCode === 0 && typeof result.stok === 'string' && result.stok) {
+      return result.stok;
+    }
+
+    // Attempt 2: Newer Tapo camera SHA256 challenge-response (error_code -40413 with nonce)
+    const data = isRecord(result.data) ? result.data : {};
+    const nonce = typeof data.nonce === 'string' ? data.nonce : '';
+    const encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
+    if (nonce && encTypes.includes('3')) {
+      const cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
+      const passHash = sha256Upper(password);
+      const digestPasswd = `${sha256Upper(`${passHash}:${nonce}:${cnonce}`)}:${nonce}:${cnonce}`;
+      const shaResp = await postTapoCameraHttps(ip, '/', {
+        method: 'login',
+        params: {
+          encrypt_type: '3',
+          username: user,
+          digest_passwd: digestPasswd,
+          cnonce,
+        },
+      });
+      const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
+      if (Number(shaResp.error_code ?? -1) === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
+        return shaResult.stok;
+      }
+      lastError = `Caméra Tapo code ${String(shaResp.error_code ?? errCode)}`;
+    } else if (errCode !== 0) {
+      lastError = `Caméra Tapo code ${errCode}`;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+export async function readTapoLocalCameraPrivacy(
+  ip: string,
+  tapoPassword: string,
+  cameraUser = ''
+): Promise<boolean | null> {
+  if (!net.isIPv4(ip) || !tapoPassword) return null;
+  try {
+    if (!(await probeTcpPort(ip, 443, 600))) return null;
+    const stok = await loginTapoCameraHttps(ip, tapoPassword, cameraUser || 'admin');
+    const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
+      method: 'get',
+      lens_mask: { name: ['lens_mask_info'] },
+    });
+    if (Number(resp.error_code ?? 0) !== 0) return null;
+    const lensMask = isRecord(resp.lens_mask) ? resp.lens_mask : {};
+    const info = isRecord(lensMask.lens_mask_info) ? lensMask.lens_mask_info : {};
+    if (typeof info.enabled === 'string') {
+      return info.enabled.toLowerCase() === 'on';
+    }
+  } catch {
+    // Best-effort probe
+  }
+  return null;
+}
+
+export async function controlTapoLocalCameraPrivacy(
+  ip: string,
+  password: string,
+  privacyMode: boolean,
+  cameraUser = ''
+): Promise<void> {
+  const stok = await loginTapoCameraHttps(ip, password, cameraUser || 'admin');
+  const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
+    method: 'set',
+    lens_mask: {
+      lens_mask_info: {
+        enabled: privacyMode ? 'on' : 'off',
+      },
+    },
+  });
+  const code = Number(resp.error_code ?? 0);
+  if (code !== 0) {
+    throw new Error(`La caméra Tapo a refusé le changement de mode privé (code ${code}).`);
+  }
+}
+
+export async function controlCameraPrivacyMode(opts: {
+  ipAddress: string;
+  macAddress: string;
+  externalId: string;
+  deviceName: string;
+  model: string;
+  authUser: string;
+  authPass: string;
+  tapoEmail: string;
+  tapoPassword: string;
+  privacyMode: boolean;
+}): Promise<{ applied: boolean; detail?: string }> {
+  const { isCloudSandbox } = getLocalNetworkInfo();
+  const passwords = Array.from(new Set([opts.tapoPassword, opts.authPass].filter(Boolean)));
+  let localError = '';
+
+  if (net.isIPv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
+    const port443Open = await probeTcpPort(opts.ipAddress, 443, 750);
+    if (port443Open) {
+      for (const pwd of passwords) {
+        try {
+          await controlTapoLocalCameraPrivacy(opts.ipAddress, pwd, opts.privacyMode, opts.authUser);
+          return { applied: true, detail: 'Caméra Tapo LAN (HTTPS)' };
+        } catch (err) {
+          localError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    } else {
+      localError = `Port HTTPS 443 fermé sur ${opts.ipAddress}`;
+    }
+  }
+
+  if (opts.tapoEmail && opts.tapoPassword) {
+    try {
+      await controlTapoCloudCameraPrivacy({
+        email: opts.tapoEmail,
+        password: opts.tapoPassword,
+        externalId: opts.externalId,
+        macAddress: opts.macAddress,
+        ipAddress: opts.ipAddress,
+        deviceName: opts.deviceName,
+        model: opts.model,
+        privacyMode: opts.privacyMode,
+      });
+      return { applied: true, detail: 'TP-Link Tapo Cloud' };
+    } catch (cloudErr) {
+      const cloudMsg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
+      return {
+        applied: false,
+        detail: localError
+          ? `Impossible de modifier le mode privé (${localError} · Cloud : ${cloudMsg}).`
+          : `Impossible de modifier le mode privé via TP-Link Cloud (${cloudMsg}).`,
+      };
+    }
+  }
+
+  return {
+    applied: false,
+    detail: localError
+      ? `Mode privé local échoué (${localError}). Connectez votre compte TP-Link Tapo dans Domotique pour le contrôle cloud.`
+      : 'Connectez votre compte TP-Link Tapo dans Domotique (ou vérifiez l’IP locale) pour contrôler le mode privé.',
+  };
+}
+
 // ==================== TP-LINK TAPO CLOUD + LOCAL KLAP SYNC ====================
 export async function syncTapoCloudDevices(email: string, password: string): Promise<{
   devices: DiscoveredHardware[];
   cloudTotal: number;
+  groups: TapoCloudGroupInfo[];
 }> {
   const { subnets, isCloudSandbox } = getLocalNetworkInfo();
   const broadcastTargets = ['255.255.255.255', ...subnets.map((s) => s.broadcast)];
-  const [rawDevices, arpMacs, tdpDevices] = await Promise.all([
-    listTapoCloudDevices(email, password),
+  const [cloudSnapshot, arpMacs, tdpDevices] = await Promise.all([
+    listTapoCloudWithRoomsAndGroups(email, password),
     isCloudSandbox ? Promise.resolve(new Map<string, string>()) : readSystemArpTable(),
     isCloudSandbox ? Promise.resolve([] as DiscoveredHardware[]) : discoverTapoTdpUdp(broadcastTargets),
   ]);
+  const rawDevices = cloudSnapshot.devices;
 
   const ipByMac = new Map<string, string>();
   for (const [ip, mac] of arpMacs.entries()) {
@@ -1103,19 +1328,32 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     let isOn = d.status === 1;
     let powerWatts = isCamera ? 4.8 : isBulb ? 7.5 : 14.0;
     let brightness = 100;
+    let colorTemp = 4000;
+    let hue: number | null = null;
+    let saturation: number | null = null;
+    let colorHex = '';
+    let privacyMode = false;
     let signalDbm = -48;
     let resolvedIp = localIp || 'Tapo Cloud';
 
-    // Try reading live local KLAP/Passthrough telemetry if reachable on LAN
-    if (!isCamera && !isSensor && localIp) {
+    // Try reading live local KLAP telemetry if reachable on LAN
+    if (!isCamera && !isSensor && localIp && !isCloudSandbox) {
       try {
         const localDev = await loginDeviceByIp(email, password, localIp);
-        const info = await localDev.getDeviceInfo();
+        const info = await localDev.getDeviceInfo() as unknown as Record<string, unknown>;
         isOn = Boolean(info.device_on);
         signalDbm = Number(info.rssi || -48);
-        resolvedIp = info.ip || localIp;
-        if ('brightness' in info && typeof (info as { brightness?: number }).brightness === 'number') {
-          brightness = Number((info as { brightness?: number }).brightness);
+        resolvedIp = typeof info.ip === 'string' && info.ip ? info.ip : localIp;
+        if (typeof info.brightness === 'number') {
+          brightness = Number(info.brightness);
+        }
+        if (typeof info.color_temp === 'number' && info.color_temp >= 2200) {
+          colorTemp = Number(info.color_temp);
+        }
+        if (typeof info.hue === 'number' && typeof info.saturation === 'number' && Number(info.color_temp || 0) === 0) {
+          hue = ((Math.round(Number(info.hue)) % 360) + 360) % 360;
+          saturation = Math.max(0, Math.min(100, Math.round(Number(info.saturation))));
+          colorHex = hsvToHex(hue, saturation, 100);
         }
         if (upperModel.includes('P110') || upperModel.includes('P115')) {
           try {
@@ -1132,23 +1370,38 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
       }
     }
 
+    if (isCamera && localIp && !isCloudSandbox) {
+      const localPrivacy = await readTapoLocalCameraPrivacy(localIp, password);
+      if (typeof localPrivacy === 'boolean') {
+        privacyMode = localPrivacy;
+      }
+    }
+
     const brand: DeviceBrand = isCamera ? 'camera' : 'tapo';
     const category: DeviceCategory = isCamera ? 'camera' : isBulb ? 'bulb' : isSensor ? 'sensor' : 'plug';
 
     const alias = typeof d.alias === 'string' ? decodeTapoAlias(d.alias.trim()) : '';
+    const syncedRoom = cloudSnapshot.roomsByDeviceId[d.deviceId] || d.roomName?.trim() || 'Compte Tapo';
+    const syncedGroups = cloudSnapshot.groupsByDeviceId[d.deviceId] || [];
 
     mapped.push({
       key: mac,
       name: usableDeviceName(alias, `${model} (${mac.slice(-5)})`),
       brand,
       category,
-      room: 'Compte Tapo',
+      room: syncedRoom,
+      groups: syncedGroups,
       ipAddress: resolvedIp,
       macAddress: mac,
       wifiBand: '2.4 GHz',
       isOn,
       powerWatts: isOn ? powerWatts : 0.3,
       brightness,
+      colorTemp,
+      colorHex,
+      hue,
+      saturation,
+      privacyMode,
       signalDbm,
       streamUrl: isCamera && localIp ? `rtsp://${localIp}:554/stream1` : '',
       snapshotUrl: '',
@@ -1158,7 +1411,7 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     });
   }
 
-  return { devices: mapped, cloudTotal: rawDevices.length };
+  return { devices: mapped, cloudTotal: rawDevices.length, groups: cloudSnapshot.groups };
 }
 
 export async function controlPhysicalDevice(opts: {
@@ -1172,7 +1425,14 @@ export async function controlPhysicalDevice(opts: {
   model: string;
   tapoEmail: string;
   tapoPassword: string;
-  patch: { isOn?: boolean; brightness?: number; colorTemp?: number };
+  patch: {
+    isOn?: boolean;
+    brightness?: number;
+    colorTemp?: number;
+    colorHex?: string;
+    hue?: number;
+    saturation?: number;
+  };
 }): Promise<{
   applied: boolean;
   detail?: string;
@@ -1195,6 +1455,7 @@ export async function controlPhysicalDevice(opts: {
   } = opts;
   let localError = '';
   const { isCloudSandbox } = getLocalNetworkInfo();
+  const color = resolveColorHsv(patch);
 
   if (brand === 'alexa') {
     if (!isAlexaConfigured()) {
@@ -1254,9 +1515,15 @@ export async function controlPhysicalDevice(opts: {
       if (category === 'bulb') {
         const lightState: Record<string, number> = {};
         if (typeof patch.isOn === 'boolean') lightState.on_off = patch.isOn ? 1 : 0;
-        else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number') lightState.on_off = 1;
+        else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) lightState.on_off = 1;
         if (typeof patch.brightness === 'number') lightState.brightness = patch.brightness;
-        if (typeof patch.colorTemp === 'number') lightState.color_temp = Math.max(2500, Math.min(6500, patch.colorTemp));
+        if (color) {
+          lightState.hue = color.hue;
+          lightState.saturation = color.saturation;
+          lightState.color_temp = 0;
+        } else if (typeof patch.colorTemp === 'number') {
+          lightState.color_temp = Math.max(2500, Math.min(6500, patch.colorTemp));
+        }
         const resp = await sendKasaTcpCommand(resolvedIp, {
           'smartlife.iot.smartbulb.lightingservice': {
             transition_light_state: lightState,
@@ -1293,19 +1560,30 @@ export async function controlPhysicalDevice(opts: {
           ]);
           if (patch.isOn === false) {
             await dev.turnOff();
-          } else if (patch.isOn === true || typeof patch.brightness === 'number') {
+          } else if (patch.isOn === true || typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
             await dev.turnOn();
           }
-          if (typeof patch.brightness === 'number' && category === 'bulb') {
-            await dev.setBrightness(patch.brightness);
-          }
-          if (typeof patch.colorTemp === 'number' && category === 'bulb') {
-            const clampedTemp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+          if (category === 'bulb' && color) {
             try {
-              await dev.setColour(`${clampedTemp}k`);
+              const targetLum = typeof patch.brightness === 'number' ? patch.brightness : 100;
+              await dev.setHSL(color.hue, color.saturation, targetLum);
             } catch (colorErr) {
               if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
                 throw colorErr;
+              }
+            }
+          } else {
+            if (typeof patch.brightness === 'number' && category === 'bulb') {
+              await dev.setBrightness(patch.brightness);
+            }
+            if (typeof patch.colorTemp === 'number' && category === 'bulb') {
+              const clampedTemp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+              try {
+                await dev.setColour(`${clampedTemp}k`);
+              } catch (colorErr) {
+                if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
+                  throw colorErr;
+                }
               }
             }
           }
