@@ -135,8 +135,13 @@ jobs:
           Push-Location $appServer
           npm install --omit=dev --no-audit --no-fund
           $installCode = $LASTEXITCODE
+          if ($installCode -ne 0) { Pop-Location; exit $installCode }
+          $electronVer = ($desktopPackage.devDependencies.electron -replace '^[^0-9]*', '')
+          if (-not $electronVer) { $electronVer = "35.0.0" }
+          npx --yes @electron/rebuild --force --only=better-sqlite3 --version="$electronVer" --module-dir="$appServer"
+          $rebuildCode = $LASTEXITCODE
           Pop-Location
-          if ($installCode -ne 0) { exit $installCode }
+          if ($rebuildCode -ne 0) { exit $rebuildCode }
 
       - name: Empaqueter Electron et compiler l'installeur Windows (.exe)
         working-directory: desktop-windows
@@ -194,6 +199,8 @@ jobs:
 
           cd desktop-windows/app-server
           npm install --omit=dev --no-audit --no-fund
+          ELECTRON_VER=$(node -e "const j=require('../package.json'); console.log(String(j.devDependencies.electron || '35.0.0').replace(/^[^0-9]*/, ''))")
+          npx --yes @electron/rebuild --force --only=better-sqlite3 --version="$ELECTRON_VER" --module-dir="$(pwd)"
 
       - name: Empaqueter Electron pour macOS
         working-directory: desktop-windows

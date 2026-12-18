@@ -4541,7 +4541,10 @@ app.post('/api/system/restore', requireAuth, requireAdmin, (req: AuthenticatedRe
 
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const localDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
+    const bundledDist = path.resolve(localDir, 'dist');
+    const cwdDist = path.resolve(process.cwd(), 'dist');
+    const distDir = fs.existsSync(path.join(bundledDist, 'index.html')) ? bundledDist : cwdDist;
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));

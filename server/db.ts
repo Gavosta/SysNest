@@ -3,17 +3,44 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as {
-  DatabaseSync: new (path: string) => {
-    exec(sql: string): void;
-    prepare(sql: string): {
-      get(...params: unknown[]): unknown;
-      all(...params: unknown[]): unknown[];
-      run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+interface SqliteStatement {
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+}
+
+interface SqliteAdapter {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+}
+
+const localRequire: NodeRequire =
+  typeof require === 'function'
+    ? require
+    : createRequire(path.join(process.cwd(), 'package.json'));
+
+function openSqliteDatabase(dbPath: string): SqliteAdapter {
+  let nodeSqliteError: unknown;
+  try {
+    const sqliteModule = localRequire('node:sqlite') as {
+      DatabaseSync?: new (filePath: string) => SqliteAdapter;
     };
-  };
-};
+    if (sqliteModule?.DatabaseSync) {
+      return new sqliteModule.DatabaseSync(dbPath);
+    }
+  } catch (err) {
+    nodeSqliteError = err;
+  }
+
+  try {
+    const BetterSqlite3 = localRequire('better-sqlite3') as new (filePath: string) => SqliteAdapter;
+    return new BetterSqlite3(dbPath);
+  } catch (betterSqliteError) {
+    const nodeMsg = nodeSqliteError instanceof Error ? nodeSqliteError.message : String(nodeSqliteError || 'indisponible');
+    const betterMsg = betterSqliteError instanceof Error ? betterSqliteError.message : String(betterSqliteError);
+    throw new Error(`Impossible d'ouvrir la base SQLite (node:sqlite: ${nodeMsg}; better-sqlite3: ${betterMsg})`);
+  }
+}
 
 export const DATA_DIR = path.resolve(process.env.SYSNEST_DATA_DIR || path.join(process.cwd(), 'data'));
 export const CLOUD_DIR = path.resolve(DATA_DIR, 'cloud');
@@ -26,7 +53,7 @@ fs.mkdirSync(CLOUD_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
-const rawDb = new DatabaseSync(DB_PATH);
+const rawDb = openSqliteDatabase(DB_PATH);
 
 export const db = {
   exec(sql: string) {
