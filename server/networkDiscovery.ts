@@ -4,10 +4,11 @@ import os from 'os';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
+import path from 'path';
+import { createRequire } from 'module';
 import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
-import { loginDeviceByIp } from 'tp-link-tapo-connect';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
 import {
   controlTapoCloudCameraPrivacy,
@@ -23,6 +24,47 @@ import {
   findAndControlAlexaDeviceByName,
   isAlexaConfigured,
 } from './alexaRemote.ts';
+
+const require = createRequire(path.join(process.cwd(), 'package.json'));
+
+interface TapoLocalDeviceClient {
+  turnOn: (deviceId?: string) => Promise<void>;
+  turnOff: (deviceId?: string) => Promise<void>;
+  setBrightness: (brightnessLevel?: number) => Promise<void>;
+  setColour: (colour?: string) => Promise<void>;
+  setHSL: (hue: number, sat: number, lum: number) => Promise<void>;
+  getDeviceInfo: () => Promise<Record<string, unknown>>;
+  getEnergyUsage: () => Promise<Record<string, unknown>>;
+}
+
+const klapTransport = require('tp-link-tapo-connect/dist/klap-transport.js') as {
+  loginDeviceByIp: (email: string, password: string, deviceIp: string) => Promise<TapoLocalDeviceClient>;
+};
+const securePassthroughTransport = require('tp-link-tapo-connect/dist/secure-passthrough-transport.js') as {
+  loginDeviceByIp: (email: string, password: string, deviceIp: string) => Promise<TapoLocalDeviceClient>;
+};
+
+async function loginTapoLocalStrict(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
+  const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+  let lastError: unknown;
+
+  for (const candidateEmail of emailCandidates) {
+    try {
+      return await klapTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
+    } catch (klapErr) {
+      lastError = klapErr;
+      const msg = klapErr instanceof Error ? klapErr.message : String(klapErr);
+      if (/klap protocol not supported/i.test(msg)) {
+        return securePassthroughTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
+      }
+      if (!/email or password incorrect|invalid credentials/i.test(msg)) {
+        throw klapErr;
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Échec de connexion locale Tapo'));
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -113,7 +155,13 @@ function decodeTapoAlias(alias: string): string {
 
 function humanizeTapoLocalError(error: string): string {
   if (/legacy login not supported/i.test(error)) {
-    return 'cet appareil utilise un ancien protocole non pris en charge localement';
+    return 'protocole local KLAP requis (activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
+  }
+  if (/403|forbidden/i.test(error)) {
+    return 'accès local KLAP refusé par l’appareil (activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
+  }
+  if (/email or password incorrect|invalid credentials/i.test(error)) {
+    return 'identifiants locaux refusés par l’appareil (vérifiez le mot de passe TP-Link ou « Compatibilité tierce »)';
   }
   if (/klap protocol/i.test(error)) {
     return 'connexion locale KLAP refusée par cet appareil';
@@ -1083,7 +1131,7 @@ function postTapoCameraHttps(
   ip: string,
   stokPath: string,
   body: Record<string, unknown>,
-  timeoutMs = 1800
+  timeoutMs = 1100
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -1151,8 +1199,8 @@ async function loginTapoCameraHttps(ip: string, password: string, username = 'ad
     let nonce = typeof data.nonce === 'string' ? data.nonce : '';
     let encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
 
-    // Explicit encrypt_type 3 challenge if MD5 probe didn't return nonce directly
-    if (!nonce) {
+    // Explicit encrypt_type 3 challenge only if MD5 probe didn't return nonce and didn't explicitly reject password (-40401)
+    if (!nonce && errCode !== -40401) {
       const challengeResp = await postTapoCameraHttps(ip, '/', {
         method: 'login',
         params: {
@@ -1275,13 +1323,31 @@ export async function controlCameraPrivacyMode(opts: {
   if (net.isIPv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
     const port443Open = await probeTcpPort(opts.ipAddress, 443, 550);
     if (port443Open) {
-      for (const pwd of passwords) {
-        try {
-          await controlTapoLocalCameraPrivacy(opts.ipAddress, pwd, opts.privacyMode, opts.authUser);
+      const tryLocalWithBudget = async (): Promise<boolean> => {
+        for (const pwd of passwords) {
+          try {
+            await controlTapoLocalCameraPrivacy(opts.ipAddress, pwd, opts.privacyMode, opts.authUser);
+            return true;
+          } catch (err) {
+            localError = err instanceof Error ? err.message : String(err);
+            if (/ECONNREFUSED|EHOSTUNREACH|Délai expiré/i.test(localError)) break;
+          }
+        }
+        return false;
+      };
+      try {
+        const okLocal = await Promise.race([
+          tryLocalWithBudget(),
+          new Promise<boolean>((_, reject) =>
+            setTimeout(() => reject(new Error('Délai local HTTPS caméra expiré')), 4_500)
+          ),
+        ]);
+        if (okLocal) {
           return { applied: true, detail: 'Caméra Tapo LAN (HTTPS)' };
-        } catch (err) {
-          localError = err instanceof Error ? err.message : String(err);
-          if (/ECONNREFUSED|EHOSTUNREACH|Délai expiré/i.test(localError)) break;
+        }
+      } catch (budgetErr) {
+        if (!localError) {
+          localError = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
         }
       }
     } else {
@@ -1373,7 +1439,10 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     // Try reading live local KLAP telemetry if reachable on LAN
     if (!isCamera && !isSensor && localIp && !isCloudSandbox) {
       try {
-        const localDev = await loginDeviceByIp(email, password, localIp);
+        const localDev = await Promise.race([
+          loginTapoLocalStrict(email, password, localIp),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3_000)),
+        ]);
         const info = await localDev.getDeviceInfo() as unknown as Record<string, unknown>;
         isOn = Boolean(info.device_on);
         signalDbm = Number(info.rssi || -48);
@@ -1587,8 +1656,8 @@ export async function controlPhysicalDevice(opts: {
     if (tapoEmail && tapoPassword && resolvedIp && !isCloudSandbox) {
       const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 500);
       if (tapoPortOpen) {
-        const executeLocalTapo = async (loginEmail: string) => {
-          const dev = await loginDeviceByIp(loginEmail, tapoPassword, resolvedIp);
+        const executeLocalTapo = async () => {
+          const dev = await loginTapoLocalStrict(tapoEmail, tapoPassword, resolvedIp);
           if (patch.isOn === false) {
             await dev.turnOff();
           } else if (patch.isOn === true || typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
@@ -1627,20 +1696,10 @@ export async function controlPhysicalDevice(opts: {
           ]);
 
         try {
-          await runWithTimeout(() => executeLocalTapo(tapoEmail), 4_500);
+          await runWithTimeout(executeLocalTapo, 4_500);
           return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          if (/email or password incorrect/i.test(msg) && tapoEmail !== tapoEmail.toLowerCase()) {
-            try {
-              await runWithTimeout(() => executeLocalTapo(tapoEmail.toLowerCase()), 3_500);
-              return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
-            } catch (retryErr) {
-              localError = retryErr instanceof Error ? retryErr.message : String(retryErr);
-            }
-          } else {
-            localError = msg;
-          }
+          localError = error instanceof Error ? error.message : String(error);
         }
       } else if (!localError) {
         localError = `appareil injoignable sur ${resolvedIp}`;
@@ -1674,14 +1733,17 @@ export async function controlPhysicalDevice(opts: {
     }
 
     // Automatic cloud fallback through linked Amazon Alexa Smart Home if Tapo Cloud/LAN couldn't reach it
+    let alexaError = '';
     if (isAlexaConfigured()) {
       const alexaFallback = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
-      if (alexaFallback.matched && !alexaFallback.detail?.startsWith('Erreur') && alexaFallback.entityId) {
+      if (alexaFallback.matched && alexaFallback.applied) {
         return {
           applied: true,
           detail: 'Amazon Alexa (relais Cloud)',
-          resolvedExternalId: alexaFallback.entityId,
         };
+      }
+      if (alexaFallback.matched && !alexaFallback.applied && alexaFallback.detail) {
+        alexaError = alexaFallback.detail;
       }
     }
 
@@ -1694,8 +1756,12 @@ export async function controlPhysicalDevice(opts: {
       };
     }
 
-    const localDetail = localError ? ` (réseau local : ${humanizeTapoLocalError(localError)})` : '';
-    return { applied: false, detail: `TP-Link Cloud : ${cloudError || 'échec'}${localDetail}` };
+    const formattedCloudError = /-20571|device is offline/i.test(cloudError)
+      ? 'appareil hors ligne sur TP-Link Cloud (-20571)'
+      : (cloudError || 'échec');
+    const localDetail = localError ? ` · réseau local : ${humanizeTapoLocalError(localError)}` : '';
+    const alexaDetail = alexaError ? ` · Alexa : ${alexaError}` : '';
+    return { applied: false, detail: `TP-Link Cloud : ${formattedCloudError}${localDetail}${alexaDetail}` };
   }
 
   return { applied: false };
@@ -1761,7 +1827,7 @@ export async function probeAndSyncAddedDevice(opts: {
     if (resolvedSource === 'manual' && opts.tapoEmail && opts.tapoPassword && (await probeTcpPort(resolvedIp, 80, 750))) {
       try {
         const dev = await Promise.race([
-          loginDeviceByIp(opts.tapoEmail, opts.tapoPassword, resolvedIp),
+          loginTapoLocalStrict(opts.tapoEmail, opts.tapoPassword, resolvedIp),
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
         ]);
         const info = await dev.getDeviceInfo();

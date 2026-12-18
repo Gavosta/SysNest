@@ -520,7 +520,7 @@ export default function App() {
     const updated = await apiFetch<HomeDevice>(`/api/devices/${id}`, token, {
       method: 'PATCH',
       body: JSON.stringify(patch),
-      timeoutMs: 16_000,
+      timeoutMs: 25_000,
     });
     setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };

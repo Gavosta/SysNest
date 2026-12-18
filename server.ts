@@ -43,9 +43,11 @@ import {
   getAlexaSmarthomeGroups,
   initAlexaAutoReconnect,
   isAlexaConfigured,
+  normalizeSmarthomeName,
   sendAlexaCommand,
   speakOnAlexaDevice,
   startAlexaLogin,
+  stripDeviceModelSuffix,
   type AlexaCommandPatch,
   type AlexaRemoteCommand,
   type AlexaSmarthomeDevice,
@@ -3040,15 +3042,15 @@ app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: 
         external_id: string;
         groups_json: string;
       }>;
-      const normalize = (s: string) => s.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
       for (const sd of smartDevices) {
         if (!sd.enabled) continue;
         const mappedCat: DeviceCategory = sd.category === 'bulb' ? 'bulb' : 'plug';
+        const normSd = normalizeSmarthomeName(sd.name);
         const match = existingRows.find(
           (r) =>
             (r.external_id && (r.external_id === sd.entityId || r.external_id === sd.applianceId)) ||
-            normalize(r.name) === normalize(sd.name)
+            normalizeSmarthomeName(r.name) === normSd ||
+            (normSd && normalizeSmarthomeName(stripDeviceModelSuffix(r.name)) === normSd)
         );
         const syncedRoom = sd.groups[0] || 'Alexa Smart Home';
         const groupsJson = JSON.stringify(sd.groups);
@@ -3128,8 +3130,17 @@ app.post('/api/integrations/alexa/smarthome/discover', requireAuth, async (req: 
           const entityIds: string[] = [];
           for (const mId of g.memberIds) {
             const sd = smartByAnyId.get(mId);
-            if (sd?.entityId) entityIds.push(sd.entityId);
-            const row = refreshedRows.find((r) => r.external_id === mId || (sd && (r.external_id === sd.entityId || normalize(r.name) === normalize(sd.name))));
+            if (sd?.entityId && !entityIds.includes(sd.entityId)) entityIds.push(sd.entityId);
+            const normSd = sd ? normalizeSmarthomeName(sd.name) : '';
+            const row = refreshedRows.find(
+              (r) =>
+                r.external_id === mId ||
+                (sd && (
+                  r.external_id === sd.entityId ||
+                  normalizeSmarthomeName(r.name) === normSd ||
+                  (normSd && normalizeSmarthomeName(stripDeviceModelSuffix(r.name)) === normSd)
+                ))
+            );
             if (row && !memberIds.includes(row.id)) memberIds.push(row.id);
           }
           return { externalId: g.groupId, name: g.name, memberIds, alexaEntityIds: entityIds };
@@ -3533,15 +3544,15 @@ app.post('/api/device-groups/sync', requireAuth, async (req: AuthenticatedReques
         room: string;
         external_id: string;
       }>;
-      const normalize = (s: string) => s.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
       for (const sd of smartDevices) {
         if (!sd.enabled) continue;
         const mappedCat: DeviceCategory = sd.category === 'bulb' ? 'bulb' : 'plug';
+        const normSd = normalizeSmarthomeName(sd.name);
         const match = existingRows.find(
           (r) =>
             (r.external_id && (r.external_id === sd.entityId || r.external_id === sd.applianceId)) ||
-            normalize(r.name) === normalize(sd.name)
+            normalizeSmarthomeName(r.name) === normSd ||
+            (normSd && normalizeSmarthomeName(stripDeviceModelSuffix(r.name)) === normSd)
         );
         const syncedRoom = sd.groups[0] || 'Alexa Smart Home';
         const groupsJson = JSON.stringify(sd.groups);
@@ -3618,8 +3629,17 @@ app.post('/api/device-groups/sync', requireAuth, async (req: AuthenticatedReques
           const entityIds: string[] = [];
           for (const mId of g.memberIds) {
             const sd = smartByAnyId.get(mId);
-            if (sd?.entityId) entityIds.push(sd.entityId);
-            const row = refreshedRows.find((r) => r.external_id === mId || (sd && (r.external_id === sd.entityId || normalize(r.name) === normalize(sd.name))));
+            if (sd?.entityId && !entityIds.includes(sd.entityId)) entityIds.push(sd.entityId);
+            const normSd = sd ? normalizeSmarthomeName(sd.name) : '';
+            const row = refreshedRows.find(
+              (r) =>
+                r.external_id === mId ||
+                (sd && (
+                  r.external_id === sd.entityId ||
+                  normalizeSmarthomeName(r.name) === normSd ||
+                  (normSd && normalizeSmarthomeName(stripDeviceModelSuffix(r.name)) === normSd)
+                ))
+            );
             if (row && !memberIds.includes(row.id)) memberIds.push(row.id);
           }
           return { externalId: g.groupId, name: g.name, memberIds, alexaEntityIds: entityIds };
@@ -3750,26 +3770,36 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
     tapo_password: string;
   } | undefined;
 
-  let controlledCount = 0;
-  let failedCount = 0;
-  const errors: string[] = [];
-
-  // Native Alexa Group control if this group came from Alexa
-  let alexaGroupHandled = false;
-  if (targetGroup.ecosystem === 'alexa' && targetGroup.externalId && isAlexaConfigured()) {
-    try {
-      await controlAlexaSmarthomeGroup(targetGroup.externalId, patch);
-      alexaGroupHandled = true;
-      controlledCount += Math.max(1, targetGroup.alexaEntityIds.length);
-    } catch (err) {
-      errors.push(`Alexa groupe : ${err instanceof Error ? err.message : 'échec'}`);
-    }
-  }
-
   const memberDevices = targetGroup.deviceIds
     .map((id) => db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown> | undefined)
     .filter((r): r is Record<string, unknown> => Boolean(r))
     .filter((r) => ['bulb', 'plug'].includes(String(r.category)) || r.brand === 'alexa');
+
+  const fallbackAlexaEntityIds = Array.from(
+    new Set([
+      ...targetGroup.alexaEntityIds,
+      ...memberDevices
+        .filter((r) => r.brand === 'alexa' && typeof r.external_id === 'string' && r.external_id.trim())
+        .map((r) => String(r.external_id).trim()),
+    ])
+  );
+
+  let controlledCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  // Native Alexa Group control if this group came from Alexa (with member APPLIANCE fallback)
+  let alexaGroupHandled = false;
+  let alexaGroupError = '';
+  if (targetGroup.ecosystem === 'alexa' && targetGroup.externalId && isAlexaConfigured()) {
+    try {
+      const groupRes = await controlAlexaSmarthomeGroup(targetGroup.externalId, patch, fallbackAlexaEntityIds);
+      alexaGroupHandled = true;
+      controlledCount += Math.max(1, groupRes.controlledCount || targetGroup.alexaEntityIds.length);
+    } catch (err) {
+      alexaGroupError = `Alexa groupe : ${err instanceof Error ? err.message : 'échec'}`;
+    }
+  }
 
   await Promise.all(
     memberDevices.map(async (row) => {
@@ -3834,7 +3864,11 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
     })
   );
 
-  if (controlledCount === 0 && failedCount > 0) {
+  if (alexaGroupError && controlledCount === 0) {
+    errors.unshift(alexaGroupError);
+  }
+
+  if (controlledCount === 0 && (failedCount > 0 || errors.length > 0)) {
     res.status(502).json({ error: errors[0] || 'Aucun appareil du groupe n’a répondu.' });
     return;
   }

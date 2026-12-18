@@ -351,7 +351,7 @@ function initializeRemote(): Promise<AlexaRemoteClient> {
   });
   const initialized = withAlexaTimeout(
     pending,
-    7_000,
+    8_500,
     'Délai dépassé lors de la connexion à Amazon Alexa.'
   ).catch((error: unknown) => {
     if (remoteClient === remote) remoteClient = null;
@@ -574,8 +574,21 @@ export async function speakOnAlexaDevice(serialOrName: string, text: string): Pr
   });
 }
 
-function normalizeSmarthomeName(value: string): string {
-  return value.normalize('NFKC').trim().toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+export function normalizeSmarthomeName(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .normalize('NFKC')
+    .trim()
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+export function stripDeviceModelSuffix(value: string): string {
+  return value
+    .replace(/\s*[-–—]\s*(?:tapo|tp-?link|kasa|alexa|smart\s*home)\b.*$/iu, '')
+    .replace(/\s*\((?:tapo|tp-?link|kasa)[^)]*\)\s*$/iu, '')
+    .trim();
 }
 
 function categorizeSmarthomeDevice(
@@ -936,27 +949,33 @@ function nearestAlexaColorName(hue: number, saturation: number): string {
 
 async function runPhoenixAction(
   remote: AlexaRemoteClient,
-  entityId: string,
+  entityIds: string | string[],
   parameters: Record<string, unknown>,
   entityType: 'APPLIANCE' | 'GROUP' = 'APPLIANCE'
 ): Promise<void> {
+  const targets = (Array.isArray(entityIds) ? entityIds : [entityIds]).map((id) => id.trim()).filter(Boolean);
+  if (targets.length === 0) return;
+
   const result = await withAlexaTimeout(
     new Promise<{
       controlResponses?: Array<Record<string, unknown>>;
       errors?: Array<{ code?: string; message?: string | null }>;
     }>((resolve, reject) => {
-      remote.executeSmarthomeDeviceAction([entityId], parameters, entityType, (err, res) => {
+      remote.executeSmarthomeDeviceAction(targets, parameters, entityType, (err, res) => {
         if (err) reject(err);
         else resolve(res || {});
       });
     }),
-    6_000,
+    10_000,
     'Délai dépassé lors de l’envoi de la commande Alexa.'
   );
 
   if (Array.isArray(result.errors) && result.errors.length > 0) {
-    const first = result.errors[0];
-    throw new Error(mapPhoenixError(first.code, first.message));
+    const hasControlResponse = Array.isArray(result.controlResponses) && result.controlResponses.length > 0;
+    if (!hasControlResponse || targets.length === 1) {
+      const first = result.errors[0];
+      throw new Error(mapPhoenixError(first.code, first.message));
+    }
   }
 }
 
@@ -1061,13 +1080,68 @@ export async function controlAlexaSmarthomeDevice(
 
 export async function controlAlexaSmarthomeGroup(
   groupId: string,
-  patch: AlexaCommandPatch
-): Promise<void> {
+  patch: AlexaCommandPatch,
+  fallbackMemberEntityIds: string[] = []
+): Promise<{ method: 'group' | 'members'; controlledCount: number }> {
   if (!groupId.trim()) {
     throw new Error('Identifiant de groupe Alexa manquant.');
   }
   const remote = await initializeRemote();
-  await executePhoenixPatch(remote, groupId, patch, 'GROUP');
+
+  try {
+    await executePhoenixPatch(remote, groupId, patch, 'GROUP');
+    return {
+      method: 'group',
+      controlledCount: Math.max(1, fallbackMemberEntityIds.length),
+    };
+  } catch (groupErr) {
+    let memberIds = Array.from(new Set(fallbackMemberEntityIds.map((id) => id.trim()).filter(Boolean)));
+    if (memberIds.length === 0) {
+      try {
+        const [groups, smartDevices] = await Promise.all([
+          withAlexaTimeout(getAlexaSmarthomeGroups(), 4_000, 'timeout').catch(() => [] as AlexaSmarthomeGroup[]),
+          getAlexaSmarthomeDevices({ includeLiveState: false }).catch(() => [] as AlexaSmarthomeDevice[]),
+        ]);
+        const targetGroup = groups.find((g) => g.groupId === groupId);
+        if (targetGroup) {
+          const validById = new Map<string, string>();
+          for (const sd of smartDevices) {
+            if (!sd.enabled) continue;
+            validById.set(sd.entityId, sd.entityId);
+            validById.set(sd.applianceId, sd.entityId);
+            validById.set(sd.endpointId, sd.entityId);
+          }
+          memberIds = Array.from(
+            new Set(
+              targetGroup.memberIds
+                .map((mId) => validById.get(mId) || '')
+                .filter(Boolean)
+            )
+          );
+        }
+      } catch {
+        // Fallback discovery optional
+      }
+    }
+
+    if (memberIds.length > 0) {
+      const results = await Promise.allSettled(
+        memberIds.map((entityId) => executePhoenixPatch(remote, entityId, patch, 'APPLIANCE'))
+      );
+      const succeededCount = results.filter((r) => r.status === 'fulfilled').length;
+      if (succeededCount > 0) {
+        return { method: 'members', controlledCount: succeededCount };
+      }
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) {
+        throw firstRejected.reason instanceof Error
+          ? firstRejected.reason
+          : new Error(String(firstRejected.reason));
+      }
+    }
+
+    throw groupErr;
+  }
 }
 
 export async function getAlexaAccountRoutines(): Promise<AlexaAccountRoutine[]> {
@@ -1135,26 +1209,50 @@ export async function findAndControlAlexaDeviceByName(
   targetName: string,
   externalId: string,
   patch: AlexaCommandPatch
-): Promise<{ matched: boolean; entityId?: string; detail?: string }> {
+): Promise<{ matched: boolean; applied?: boolean; entityId?: string; detail?: string }> {
   if (!isAlexaConfigured()) {
-    return { matched: false };
+    return { matched: false, applied: false };
   }
   try {
     const smartDevices = await getAlexaSmarthomeDevices({ includeLiveState: false });
     const normTarget = normalizeSmarthomeName(targetName);
-    const match = smartDevices.find(
+    const normStrippedTarget = normalizeSmarthomeName(stripDeviceModelSuffix(targetName));
+
+    let match = smartDevices.find(
       (d) =>
         (externalId && (d.entityId === externalId || d.applianceId === externalId || d.endpointId === externalId)) ||
         (normTarget && normalizeSmarthomeName(d.name) === normTarget)
     );
+
+    if (!match && normStrippedTarget) {
+      match = smartDevices.find((d) => {
+        const normD = normalizeSmarthomeName(d.name);
+        const normStrippedD = normalizeSmarthomeName(stripDeviceModelSuffix(d.name));
+        return normD === normStrippedTarget || normStrippedD === normStrippedTarget;
+      });
+    }
+
+    if (!match && normStrippedTarget.length >= 5) {
+      const prefixMatches = smartDevices.filter((d) => {
+        if (!d.enabled) return false;
+        const normD = normalizeSmarthomeName(d.name);
+        if (normD.length < 5) return false;
+        return normStrippedTarget.startsWith(normD) || normD.startsWith(normStrippedTarget);
+      });
+      if (prefixMatches.length === 1) {
+        match = prefixMatches[0];
+      }
+    }
+
     if (!match) {
-      return { matched: false };
+      return { matched: false, applied: false };
     }
     await controlAlexaSmarthomeDevice(match.entityId, patch);
-    return { matched: true, entityId: match.entityId, detail: 'Amazon Alexa Smart Home' };
+    return { matched: true, applied: true, entityId: match.entityId, detail: 'Amazon Alexa Smart Home' };
   } catch (err) {
     return {
       matched: true,
+      applied: false,
       detail: err instanceof Error ? err.message : 'Erreur Alexa Smart Home',
     };
   }

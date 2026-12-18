@@ -700,7 +700,11 @@ export async function controlTapoCloudCameraPrivacy(options: {
       method: 'set',
       lens_mask: { lens_mask_info: { enabled: enabledStr } },
     });
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/(-20571|offline|délai|timeout)/i.test(msg)) {
+      throw err;
+    }
     await sendPassthrough({
       method: 'setLensMaskConfig',
       params: { lens_mask: { enabled: enabledStr } },
