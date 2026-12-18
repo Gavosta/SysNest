@@ -725,12 +725,16 @@ export async function getAlexaSmarthomeDevices(
       5_500,
       'Délai dépassé lors de la lecture des appareils Alexa Smart Home.'
     );
-  } catch {
+  } catch (v2Err) {
+    const v2Msg = v2Err instanceof Error ? v2Err.message : '';
+    if (/délai dépassé|timeout/i.test(v2Msg)) {
+      throw v2Err;
+    }
     const legacy = await withAlexaTimeout(
       new Promise<unknown>((resolve, reject) => {
         remote.getSmarthomeDevices((err, res) => err ? reject(err) : resolve(res));
       }),
-      5_500,
+      4_500,
       'Délai dépassé lors de la lecture des appareils Alexa.'
     );
     const bridges = (
@@ -966,7 +970,7 @@ async function runPhoenixAction(
         else resolve(res || {});
       });
     }),
-    10_000,
+    6_500,
     'Délai dépassé lors de l’envoi de la commande Alexa.'
   );
 
@@ -1071,7 +1075,8 @@ export async function controlAlexaSmarthomeDevice(
     await execute(false);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    if (/introuvable|hors ligne|injoignable|refusée/i.test(msg)) {
+    const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|connectez|not initialized/i.test(msg);
+    if (!isAuthOrSessionError) {
       throw err;
     }
     await execute(true);

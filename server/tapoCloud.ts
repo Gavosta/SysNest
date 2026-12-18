@@ -3,9 +3,9 @@ import type { DeviceCategory } from '../src/types.ts';
 
 const DEFAULT_TAPO_CLOUD_URLS = [
   process.env.TAPO_CLOUD_URL?.trim(),
-  'https://use-wap.tplinkcloud.com/',
   'https://wap.tplinkcloud.com/',
   'https://eu-wap.tplinkcloud.com/',
+  'https://aps1-wap.tplinkcloud.com/',
 ].filter((url, index, urls): url is string => Boolean(url) && urls.indexOf(url) === index);
 
 let preferredCloudUrl = '';
@@ -173,7 +173,7 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(4_500),
+    signal: AbortSignal.timeout(3_500),
   });
   if (!response.ok) throw new Error(`réponse HTTP ${response.status}`);
 
@@ -207,6 +207,7 @@ async function loginAndFetchCloudSession(
   token: string;
   cloudUrl: string;
   devices: TapoCloudDevice[];
+  fromCache: boolean;
 }> {
   const credKey = makeCredKey(email, password);
   if (!forceRefresh && cachedCloudSession && cachedCloudSession.credKey === credKey && cachedCloudSession.expiresAt > Date.now()) {
@@ -214,6 +215,7 @@ async function loginAndFetchCloudSession(
       token: cachedCloudSession.token,
       cloudUrl: cachedCloudSession.cloudUrl,
       devices: cachedCloudSession.devices,
+      fromCache: true,
     };
   }
 
@@ -252,6 +254,7 @@ async function loginAndFetchCloudSession(
         token,
         cloudUrl: url,
         devices,
+        fromCache: false,
       };
     } catch (error) {
       loginError = error;
@@ -527,13 +530,26 @@ function findMatchingCloudDevice(
       targetMacs.has(idIsMac) ||
       Boolean(options.ipAddress && candidate.ip === options.ipAddress);
   }) ?? (() => {
+    const stripModel = (value: string) =>
+      value
+        .replace(/\s*[-–—]\s*(?:tapo|tp-?link|kasa|alexa|smart\s*home)\b.*$/iu, '')
+        .replace(/\s*\((?:tapo|tp-?link|kasa)[^)]*\)\s*$/iu, '')
+        .trim();
     const targetName = normalizeName(options.deviceName);
+    const strippedTargetName = normalizeName(stripModel(options.deviceName));
     const nameMatches = targetName
       ? devices.filter((candidate) => [
           candidate.alias || '',
           candidate.alias ? decodeAlias(candidate.alias) : '',
           candidate.deviceName || '',
-        ].some((name) => normalizeName(name) === targetName))
+        ].some((name) => {
+          const norm = normalizeName(name);
+          const strippedNorm = normalizeName(stripModel(name));
+          return (
+            norm === targetName ||
+            (strippedTargetName && (norm === strippedTargetName || strippedNorm === strippedTargetName))
+          );
+        }))
       : [];
     if (nameMatches.length === 1) return nameMatches[0];
 
@@ -565,7 +581,7 @@ export async function controlTapoCloudDevice(options: {
 }): Promise<{ deviceId: string; ip?: string; model?: string; mac?: string }> {
   let session = await loginAndFetchCloudSession(options.email, options.password);
   let device = findMatchingCloudDevice(session.devices, options);
-  if (!device) {
+  if (!device && session.fromCache) {
     session = await loginAndFetchCloudSession(options.email, options.password, true);
     device = findMatchingCloudDevice(session.devices, options);
   }
@@ -654,7 +670,7 @@ export async function controlTapoCloudCameraPrivacy(options: {
 }): Promise<{ deviceId: string; ip?: string }> {
   let session = await loginAndFetchCloudSession(options.email, options.password);
   let device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' });
-  if (!device) {
+  if (!device && session.fromCache) {
     session = await loginAndFetchCloudSession(options.email, options.password, true);
     device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' });
   }

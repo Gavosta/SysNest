@@ -1554,38 +1554,66 @@ export async function controlPhysicalDevice(opts: {
     tapoPassword,
     patch,
   } = opts;
+  const startedAt = Date.now();
   let localError = '';
   const { isCloudSandbox } = getLocalNetworkInfo();
   const color = resolveColorHsv(patch);
 
   if (brand === 'alexa') {
-    if (!isAlexaConfigured()) {
-      return {
-        applied: false,
-        detail: 'Connectez votre compte Amazon Alexa dans Domotique pour commander cet appareil.',
-      };
-    }
-    if (externalId) {
-      try {
-        await controlAlexaSmarthomeDevice(externalId, patch);
-        return { applied: true, detail: 'Amazon Alexa Smart Home', resolvedExternalId: externalId };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Erreur Alexa Smart Home';
-        const byName = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
-        if (byName.matched && byName.entityId) {
+    let alexaErrDetail = '';
+    if (isAlexaConfigured()) {
+      if (externalId) {
+        try {
+          await controlAlexaSmarthomeDevice(externalId, patch);
+          return { applied: true, detail: 'Amazon Alexa Smart Home', resolvedExternalId: externalId };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Erreur Alexa Smart Home';
+          alexaErrDetail = msg;
+          if (/introuvable|no_such_endpoint|manquant/i.test(msg) && Date.now() - startedAt < 12_000) {
+            const byName = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
+            if (byName.matched && byName.applied && byName.entityId) {
+              return { applied: true, detail: byName.detail, resolvedExternalId: byName.entityId };
+            }
+            if (byName.detail) alexaErrDetail = byName.detail;
+          }
+        }
+      } else {
+        const byName = await findAndControlAlexaDeviceByName(deviceName, '', patch);
+        if (byName.matched && byName.applied && byName.entityId) {
           return { applied: true, detail: byName.detail, resolvedExternalId: byName.entityId };
         }
-        return { applied: false, detail: msg };
+        alexaErrDetail = byName.detail || 'Appareil introuvable dans Amazon Alexa Smart Home. Synchronisez Alexa puis réessayez.';
+      }
+    } else {
+      alexaErrDetail = 'Connectez votre compte Amazon Alexa dans Domotique pour commander cet appareil.';
+    }
+
+    // Fallback to TP-Link Tapo Cloud if this Alexa-imported bulb/plug is also linked to a configured Tapo account
+    if ((category === 'bulb' || category === 'plug') && tapoEmail && tapoPassword && Date.now() - startedAt < 14_000) {
+      try {
+        const cloudRes = await controlTapoCloudDevice({
+          email: tapoEmail,
+          password: tapoPassword,
+          category,
+          externalId: '',
+          macAddress,
+          ipAddress: net.isIPv4(ipAddress) ? ipAddress : '',
+          deviceName,
+          model,
+          patch,
+        });
+        return {
+          applied: true,
+          detail: 'TP-Link Cloud (relais Tapo)',
+          resolvedIp: cloudRes.ip && net.isIPv4(cloudRes.ip) ? cloudRes.ip : undefined,
+          resolvedModel: cloudRes.model || undefined,
+        };
+      } catch {
+        // Keep primary Alexa diagnostic if Tapo Cloud fallback did not match
       }
     }
-    const byName = await findAndControlAlexaDeviceByName(deviceName, '', patch);
-    if (byName.matched && byName.entityId) {
-      return { applied: true, detail: byName.detail, resolvedExternalId: byName.entityId };
-    }
-    return {
-      applied: false,
-      detail: byName.detail || 'Appareil introuvable dans Amazon Alexa Smart Home. Synchronisez Alexa puis réessayez.',
-    };
+
+    return { applied: false, detail: alexaErrDetail };
   }
 
   if (brand === 'tplink' && category !== 'plug' && category !== 'bulb' && category !== 'sensor') {
@@ -1593,8 +1621,11 @@ export async function controlPhysicalDevice(opts: {
   }
 
   let resolvedIp = net.isIPv4(ipAddress) ? ipAddress : '';
-  if (!resolvedIp && !isCloudSandbox && macAddress) {
-    const arp = await readSystemArpTable();
+  if (!resolvedIp && !isCloudSandbox && macAddress && normalizeMac(macAddress).includes(':')) {
+    const arp = await Promise.race([
+      readSystemArpTable(),
+      new Promise<Map<string, string>>((resolve) => setTimeout(() => resolve(new Map()), 1_800)),
+    ]);
     const targetMac = normalizeMac(macAddress);
     for (const [ip, arpMac] of arp.entries()) {
       if (normalizeMac(arpMac) === targetMac) {
@@ -1694,7 +1725,7 @@ export async function controlPhysicalDevice(opts: {
           ]);
 
         try {
-          await runWithTimeout(executeLocalTapo, 4_500);
+          await runWithTimeout(executeLocalTapo, 3_500);
           return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
         } catch (error) {
           localError = error instanceof Error ? error.message : String(error);
@@ -1732,7 +1763,7 @@ export async function controlPhysicalDevice(opts: {
 
     // Automatic cloud fallback through linked Amazon Alexa Smart Home if Tapo Cloud/LAN couldn't reach it
     let alexaError = '';
-    if (isAlexaConfigured()) {
+    if (isAlexaConfigured() && Date.now() - startedAt < 12_000) {
       const alexaFallback = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
       if (alexaFallback.matched && alexaFallback.applied) {
         return {
