@@ -4,11 +4,11 @@ import os from 'os';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
-import path from 'path';
-import { createRequire } from 'module';
 import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
+import * as klapTransportModule from 'tp-link-tapo-connect/dist/klap-transport.js';
+import * as securePassthroughTransportModule from 'tp-link-tapo-connect/dist/secure-passthrough-transport.js';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
 import {
   controlTapoCloudCameraPrivacy,
@@ -25,8 +25,6 @@ import {
   isAlexaConfigured,
 } from './alexaRemote.ts';
 
-const require = createRequire(path.join(process.cwd(), 'package.json'));
-
 interface TapoLocalDeviceClient {
   turnOn: (deviceId?: string) => Promise<void>;
   turnOff: (deviceId?: string) => Promise<void>;
@@ -37,12 +35,12 @@ interface TapoLocalDeviceClient {
   getEnergyUsage: () => Promise<Record<string, unknown>>;
 }
 
-const klapTransport = require('tp-link-tapo-connect/dist/klap-transport.js') as {
+interface TapoLocalTransport {
   loginDeviceByIp: (email: string, password: string, deviceIp: string) => Promise<TapoLocalDeviceClient>;
-};
-const securePassthroughTransport = require('tp-link-tapo-connect/dist/secure-passthrough-transport.js') as {
-  loginDeviceByIp: (email: string, password: string, deviceIp: string) => Promise<TapoLocalDeviceClient>;
-};
+}
+
+const klapTransport = klapTransportModule as unknown as TapoLocalTransport;
+const securePassthroughTransport = securePassthroughTransportModule as unknown as TapoLocalTransport;
 
 async function loginTapoLocalStrict(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
   const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
