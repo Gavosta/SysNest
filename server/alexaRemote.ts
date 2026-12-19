@@ -1698,3 +1698,230 @@ export function disconnectAlexa(): void {
   loginError = '';
   loginStarting = false;
 }
+
+async function alexaHttpsJson(
+  remote: AlexaRemoteClient,
+  method: 'POST' | 'PUT' | 'DELETE',
+  endpointPath: string,
+  body?: Record<string, unknown>,
+  timeoutMs = 8_000
+): Promise<unknown> {
+  if (typeof remote.httpsGet !== 'function') {
+    throw new Error('Client Alexa indisponible pour cette opération.');
+  }
+  const activeLimit = getActiveAlexaPhoenixRateLimitError();
+  if (activeLimit) throw activeLimit;
+  try {
+    return await withAlexaTimeout(
+      new Promise<unknown>((resolve, reject) => {
+        remote.httpsGet!(
+          true,
+          endpointPath,
+          (err, res) => {
+            if (err) reject(err);
+            else resolve(res ?? {});
+          },
+          {
+            method,
+            ...(body ? { data: JSON.stringify(body) } : {}),
+            timeout: timeoutMs,
+            failOnHttpError: true,
+          }
+        );
+      }),
+      timeoutMs,
+      'Délai dépassé lors de la synchronisation avec Amazon Alexa.'
+    );
+  } catch (err) {
+    throw normalizeAlexaRequestError(err, 'phoenix');
+  }
+}
+
+export async function createAlexaSmarthomeGroup(
+  name: string,
+  memberEntityIds: string[]
+): Promise<{ synced: boolean; groupId?: string; detail: string }> {
+  const cleanName = name.trim().slice(0, 60);
+  if (!cleanName) return { synced: false, detail: 'Nom de groupe invalide.' };
+  if (!isAlexaConfigured()) {
+    return { synced: false, detail: 'Compte Amazon Alexa non connecté.' };
+  }
+  const applianceIds = Array.from(new Set(memberEntityIds.map((id) => id.trim()).filter(Boolean)));
+  try {
+    const remote = await initializeRemote();
+    const res = await alexaHttpsJson(remote, 'POST', '/api/phoenix/group', {
+      groupName: cleanName,
+      groupType: 'APPLIANCE_GROUP',
+      applianceIds,
+    }) as {
+      groupId?: unknown;
+      groupIdentity?: { groupId?: unknown };
+      applianceGroup?: { groupId?: unknown; groupIdentity?: { groupId?: unknown } };
+    };
+    const groupId = String(
+      res?.groupIdentity?.groupId ||
+      res?.groupId ||
+      res?.applianceGroup?.groupIdentity?.groupId ||
+      res?.applianceGroup?.groupId ||
+      ''
+    ).trim();
+    cachedSmarthomeDirectory = null;
+    cachedSmarthomeLive = null;
+    return {
+      synced: Boolean(groupId),
+      groupId: groupId || undefined,
+      detail: groupId
+        ? 'Groupe créé et synchronisé avec Amazon Alexa.'
+        : 'Amazon Alexa n’a pas confirmé d’identifiant de groupe (enregistré localement).',
+    };
+  } catch (err) {
+    return {
+      synced: false,
+      detail: `Alexa : ${err instanceof Error ? err.message : 'création du groupe refusée'}.`,
+    };
+  }
+}
+
+export async function updateAlexaSmarthomeGroup(
+  groupId: string,
+  name: string,
+  memberEntityIds: string[],
+  groupType = 'APPLIANCE_GROUP'
+): Promise<{ synced: boolean; detail: string }> {
+  const cleanGroupId = groupId.trim();
+  const cleanName = name.trim().slice(0, 60);
+  if (!cleanGroupId || !cleanName) {
+    return { synced: false, detail: 'Identifiant ou nom de groupe Alexa invalide.' };
+  }
+  if (!isAlexaConfigured()) {
+    return { synced: false, detail: 'Compte Amazon Alexa non connecté.' };
+  }
+  const applianceIds = Array.from(new Set(memberEntityIds.map((id) => id.trim()).filter(Boolean)));
+  try {
+    const remote = await initializeRemote();
+    await alexaHttpsJson(
+      remote,
+      'PUT',
+      `/api/phoenix/group/${encodeURIComponent(cleanGroupId)}`,
+      {
+        groupId: cleanGroupId,
+        groupName: cleanName,
+        groupType,
+        applianceIds,
+      }
+    );
+    cachedSmarthomeDirectory = null;
+    cachedSmarthomeLive = null;
+    return { synced: true, detail: 'Groupe mis à jour dans Amazon Alexa.' };
+  } catch (err) {
+    return {
+      synced: false,
+      detail: `Alexa : ${err instanceof Error ? err.message : 'mise à jour du groupe refusée'}.`,
+    };
+  }
+}
+
+export async function deleteAlexaSmarthomeGroup(
+  groupId: string
+): Promise<{ synced: boolean; detail: string }> {
+  const cleanGroupId = groupId.trim();
+  if (!cleanGroupId) return { synced: false, detail: 'Identifiant de groupe Alexa manquant.' };
+  if (!isAlexaConfigured()) {
+    return { synced: false, detail: 'Compte Amazon Alexa non connecté.' };
+  }
+  try {
+    const remote = await initializeRemote();
+    await alexaHttpsJson(
+      remote,
+      'DELETE',
+      `/api/phoenix/group/${encodeURIComponent(cleanGroupId)}`
+    );
+    cachedSmarthomeDirectory = null;
+    cachedSmarthomeLive = null;
+    return { synced: true, detail: 'Groupe supprimé d’Amazon Alexa.' };
+  } catch (err) {
+    return {
+      synced: false,
+      detail: `Alexa : ${err instanceof Error ? err.message : 'suppression du groupe refusée'}.`,
+    };
+  }
+}
+
+export async function renameAlexaDevice(
+  externalId: string,
+  currentName: string,
+  newName: string
+): Promise<{ synced: boolean; detail: string }> {
+  const cleanName = newName.trim().slice(0, 80);
+  if (!cleanName || !isAlexaConfigured()) {
+    return { synced: false, detail: 'Compte Amazon Alexa non connecté.' };
+  }
+  try {
+    const remote = await initializeRemote();
+    const echoMatch =
+      (externalId && remote.serialNumbers[externalId]) ||
+      Object.values(remote.serialNumbers || {}).find(
+        (d) =>
+          currentName &&
+          normalizeSmarthomeName(d.accountName || '') === normalizeSmarthomeName(currentName)
+      );
+
+    if (echoMatch?.serialNumber) {
+      await alexaHttpsJson(
+        remote,
+        'PUT',
+        `/api/devices-v2/device/${encodeURIComponent(echoMatch.serialNumber)}`,
+        {
+          accountName: cleanName,
+          serialNumber: echoMatch.serialNumber,
+          deviceType: echoMatch.deviceType,
+        }
+      );
+      cachedEchoDevices = null;
+      return { synced: true, detail: 'Enceinte Echo renommée sur Amazon Alexa.' };
+    }
+
+    const smartDevices = await getAlexaSmarthomeDevices({ includeLiveState: false }).catch(() => [] as AlexaSmarthomeDevice[]);
+    const normCurrent = normalizeSmarthomeName(currentName);
+    const match = smartDevices.find(
+      (d) =>
+        (externalId && (d.entityId === externalId || d.applianceId === externalId || d.endpointId === externalId)) ||
+        (normCurrent && normalizeSmarthomeName(d.name) === normCurrent)
+    );
+    if (!match) {
+      return {
+        synced: false,
+        detail: 'Appareil absent du compte Amazon Alexa (renommé localement uniquement).',
+      };
+    }
+
+    await alexaHttpsJson(
+      remote,
+      'PUT',
+      `/api/phoenix/appliance/${encodeURIComponent(match.applianceId || match.entityId)}`,
+      { friendlyName: cleanName }
+    );
+    cachedSmarthomeDirectory = null;
+    cachedSmarthomeLive = null;
+    return { synced: true, detail: 'Appareil renommé dans Amazon Alexa Smart Home.' };
+  } catch (err) {
+    return {
+      synced: false,
+      detail: `Alexa : ${err instanceof Error ? err.message : 'renommage refusé par Amazon'}.`,
+    };
+  }
+}
+
+export async function triggerAlexaDiscoveryQuiet(): Promise<boolean> {
+  if (!isAlexaConfigured() || getActiveAlexaPhoenixRateLimitError()) return false;
+  try {
+    const remote = await initializeRemote();
+    await alexaHttpsJson(remote, 'POST', '/api/phoenix/discovery', undefined, 5_000);
+    cachedSmarthomeDirectory = null;
+    cachedSmarthomeLive = null;
+    return true;
+  } catch {
+    return false;
+  }
+}
+

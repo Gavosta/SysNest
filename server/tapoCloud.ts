@@ -756,3 +756,211 @@ export async function controlTapoCloudCameraPrivacy(options: {
 
   return { deviceId: device.deviceId, ip: device.ip };
 }
+
+export function invalidateTapoCloudCache(): void {
+  cachedCloudSession = null;
+}
+
+export async function renameTapoCloudDevice(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+  newName: string;
+}): Promise<{ synced: boolean; deviceId?: string; detail: string }> {
+  const cleanName = options.newName.trim().slice(0, 64);
+  if (!cleanName) {
+    return { synced: false, detail: 'Nom vide.' };
+  }
+
+  let session = await loginAndFetchCloudSession(options.email, options.password);
+  let device = findMatchingCloudDevice(session.devices, options);
+  if (!device && session.fromCache) {
+    session = await loginAndFetchCloudSession(options.email, options.password, true);
+    device = findMatchingCloudDevice(session.devices, options);
+  }
+  if (!device) {
+    return {
+      synced: false,
+      detail: 'Appareil absent du compte TP-Link Tapo (renommé localement uniquement).',
+    };
+  }
+
+  const postPassthroughTo = async (url: string, targetDeviceId: string, command: Record<string, unknown>, token: string) => {
+    const response = await postCloudRequest(url, {
+      method: 'passthrough',
+      params: {
+        deviceId: targetDeviceId,
+        requestData: JSON.stringify(command),
+      },
+    }, token);
+    const result = response.result;
+    if (!result || !('responseData' in result)) throw new Error('réponse TP-Link incomplète');
+    checkDeviceResponse(result.responseData);
+  };
+
+  const sendPassthrough = async (command: Record<string, unknown>) => {
+    try {
+      await postPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const isTokenError = /(-20651|-20652|token)/i.test(msg);
+      const isOfflineError = /(-20571|device is offline)/i.test(msg);
+      if (isTokenError || (isOfflineError && session.fromCache)) {
+        invalidateCachedCloudSession(options.email, options.password);
+        session = await loginAndFetchCloudSession(options.email, options.password, true);
+        device = findMatchingCloudDevice(session.devices, options) ?? device;
+        await postPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
+        return;
+      }
+      if (isOfflineError && device!.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+        await postPassthroughTo(session.cloudUrl, device!.deviceId, command, session.token);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  const detectedHint = device.deviceType || device.deviceModel || options.model;
+  const preferTapo = isTapoProtocolDevice(detectedHint) || options.category === 'camera';
+  const tapoPayload: Record<string, unknown> = options.category === 'camera'
+    ? { method: 'setDeviceAlias', params: { system: { sys: { dev_alias: cleanName } } } }
+    : {
+        method: 'set_device_info',
+        params: { nickname: Buffer.from(cleanName, 'utf8').toString('base64') },
+      };
+  const kasaPayload: Record<string, unknown> = {
+    system: { set_dev_alias: { alias: cleanName } },
+  };
+
+  try {
+    await sendPassthrough(preferTapo ? tapoPayload : kasaPayload);
+  } catch (primaryErr) {
+    const msg = primaryErr instanceof Error ? primaryErr.message : '';
+    if (/(-1003|-1002|module not support|malformed|invalide|code -1\b)/i.test(msg)) {
+      await sendPassthrough(preferTapo ? kasaPayload : tapoPayload);
+    } else {
+      return {
+        synced: false,
+        deviceId: device.deviceId,
+        detail: `Tapo Cloud : renommage refusé (${msg || 'erreur inconnue'}).`,
+      };
+    }
+  }
+
+  invalidateCachedCloudSession(options.email, options.password);
+  return {
+    synced: true,
+    deviceId: device.deviceId,
+    detail: 'Renommé sur TP-Link Tapo Cloud.',
+  };
+}
+
+export async function trySyncTapoCloudGroup(options: {
+  email: string;
+  password: string;
+  action: 'create' | 'update' | 'delete';
+  groupId?: string;
+  name: string;
+  deviceIds: string[];
+}): Promise<{ synced: boolean; externalId?: string; detail: string }> {
+  const cleanName = options.name.trim().slice(0, 60);
+  if (!cleanName && options.action !== 'delete') {
+    return { synced: false, detail: 'Nom de groupe invalide.' };
+  }
+
+  try {
+    const { token, cloudUrl, devices } = await loginAndFetchCloudSession(options.email, options.password);
+    const candidateUrls = [cloudUrl, ...devices.map((d) => d.appServerUrl)]
+      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+    const methodCandidates: Array<{ method: string; params: Record<string, unknown> }> =
+      options.action === 'create'
+        ? [
+            {
+              method: 'addGroup',
+              params: {
+                groupName: Buffer.from(cleanName, 'utf8').toString('base64'),
+                deviceIds: options.deviceIds,
+              },
+            },
+            {
+              method: 'createGroup',
+              params: {
+                groupName: cleanName,
+                deviceIds: options.deviceIds,
+              },
+            },
+          ]
+        : options.action === 'update'
+          ? [
+              {
+                method: 'modifyGroup',
+                params: {
+                  groupId: options.groupId || '',
+                  groupName: Buffer.from(cleanName, 'utf8').toString('base64'),
+                  deviceIds: options.deviceIds,
+                },
+              },
+              {
+                method: 'setGroup',
+                params: {
+                  groupId: options.groupId || '',
+                  groupName: cleanName,
+                  deviceIds: options.deviceIds,
+                },
+              },
+            ]
+          : [
+              {
+                method: 'deleteGroup',
+                params: { groupId: options.groupId || '' },
+              },
+              {
+                method: 'removeGroup',
+                params: { groupId: options.groupId || '' },
+              },
+            ];
+
+    let lastErr = '';
+    for (const endpoint of candidateUrls.slice(0, 2)) {
+      for (const candidate of methodCandidates) {
+        if (options.action !== 'create' && !options.groupId) continue;
+        try {
+          const res = await postCloudRequest(endpoint, candidate, token);
+          const returnedId =
+            typeof res.result?.groupId === 'string' && res.result.groupId.trim()
+              ? res.result.groupId.trim()
+              : options.groupId;
+          return {
+            synced: true,
+            externalId: returnedId,
+            detail:
+              options.action === 'delete'
+                ? 'Groupe supprimé sur TP-Link Tapo Cloud.'
+                : 'Groupe synchronisé avec TP-Link Tapo Cloud.',
+          };
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    return {
+      synced: false,
+      detail: lastErr
+        ? `Tapo Cloud : gestion des groupes non prise en charge hors app Tapo (${lastErr}).`
+        : 'Tapo Cloud : groupe enregistré localement (gestion distante non exposée par TP-Link).',
+    };
+  } catch (err) {
+    return {
+      synced: false,
+      detail: `Tapo Cloud : ${err instanceof Error ? err.message : 'synchronisation indisponible'}.`,
+    };
+  }
+}
+

@@ -46,6 +46,7 @@ import type {
   DeviceBrand,
   DeviceCategory,
   DeviceGroupSummary,
+  GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
   MediaItem,
@@ -358,6 +359,10 @@ export default function App() {
           loadOverview(token).catch(() => {});
           break;
         }
+        case 'groups:updated': {
+          setDeviceGroups(evt.payload as DeviceGroupSummary[]);
+          break;
+        }
         case 'devices:reload': {
           Promise.all([
             apiFetch<HomeDevice[]>('/api/devices', token),
@@ -515,14 +520,15 @@ export default function App() {
     }
   }, [activeTab, sendRealtimeMessage, wsStatus]);
 
-  const handleUpdateDevice = async (id: number, patch: Partial<HomeDevice>) => {
-    if (!token) return;
+  const handleUpdateDevice = async (id: number, patch: Partial<HomeDevice & { authPass?: string }>): Promise<HomeDevice | undefined> => {
+    if (!token) return undefined;
     const updated = await apiFetch<HomeDevice>(`/api/devices/${id}`, token, {
       method: 'PATCH',
       body: JSON.stringify(patch),
       timeoutMs: 35_000,
     });
     setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+    return updated;
   };
 
   const handleCreateDevice = async (payload: {
@@ -540,6 +546,7 @@ export default function App() {
     authPass?: string;
     externalId?: string;
     source?: HomeDevice['source'];
+    groups?: string[];
   }): Promise<HomeDevice> => {
     if (!token) throw new Error('Non authentifié');
     const created = await apiFetch<HomeDevice>('/api/devices', token, {
@@ -769,6 +776,62 @@ export default function App() {
     loadOverview(token).catch(() => {});
     return res;
   }, [token, loadOverview]);
+
+  const handleCreateDeviceGroup = useCallback(async (payload: {
+    name: string;
+    memberIds: number[];
+    syncEcosystems?: boolean;
+  }) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      group: DeviceGroupSummary | null;
+      groups: DeviceGroupSummary[];
+      syncResults: GroupSyncResult[];
+    }>('/api/device-groups', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 25_000,
+    });
+    setDeviceGroups(res.groups);
+    return res;
+  }, [token]);
+
+  const handleUpdateDeviceGroup = useCallback(async (
+    groupId: string,
+    payload: {
+      name?: string;
+      memberIds?: number[];
+      addMemberIds?: number[];
+      removeMemberIds?: number[];
+    }
+  ) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      group: DeviceGroupSummary | null;
+      groups: DeviceGroupSummary[];
+      syncResults: GroupSyncResult[];
+    }>(`/api/device-groups/${encodeURIComponent(groupId)}`, token, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      timeoutMs: 25_000,
+    });
+    setDeviceGroups(res.groups);
+    return res;
+  }, [token]);
+
+  const handleDeleteDeviceGroup = useCallback(async (groupId: string) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{
+      ok: boolean;
+      groups: DeviceGroupSummary[];
+      syncResults: GroupSyncResult[];
+    }>(`/api/device-groups/${encodeURIComponent(groupId)}`, token, {
+      method: 'DELETE',
+      timeoutMs: 25_000,
+    });
+    setDeviceGroups(res.groups);
+    return res;
+  }, [token]);
 
   const handleSyncRoutines = useCallback(async () => {
     if (!token) throw new Error('Non authentifié');
@@ -1075,7 +1138,9 @@ export default function App() {
               connectedClientCount={connectedClients.length}
               phoneRelayConnected={phoneRelayConnected}
               onPhoneRelayStatus={setPhoneRelayConnected}
-              onUpdateDevice={handleUpdateDevice}
+              onUpdateDevice={async (id, patch) => {
+                await handleUpdateDevice(id, patch);
+              }}
               onControlDeviceGroup={handleControlDeviceGroup}
               onNavigate={setActiveTab}
             />
@@ -1112,6 +1177,9 @@ export default function App() {
               onControlAlexaSmarthome={handleControlAlexaSmarthome}
               onSyncDeviceGroups={handleSyncDeviceGroups}
               onControlDeviceGroup={handleControlDeviceGroup}
+              onCreateDeviceGroup={handleCreateDeviceGroup}
+              onUpdateDeviceGroup={handleUpdateDeviceGroup}
+              onDeleteDeviceGroup={handleDeleteDeviceGroup}
               onSyncRoutines={handleSyncRoutines}
               onRunRoutine={handleRunRoutine}
               onDisconnectAlexa={handleDisconnectAlexa}
@@ -1124,7 +1192,9 @@ export default function App() {
               isAdmin={user.role === 'admin'}
               devices={devices}
               integrations={integrations}
-              onUpdateDevice={handleUpdateDevice}
+              onUpdateDevice={async (id, patch) => {
+                await handleUpdateDevice(id, patch);
+              }}
               onCreateDevice={async (payload) => {
                 await handleCreateDevice(payload);
               }}

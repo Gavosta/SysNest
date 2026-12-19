@@ -35,6 +35,8 @@ import {
 import {
   controlAlexaSmarthomeDevice,
   controlAlexaSmarthomeGroup,
+  createAlexaSmarthomeGroup,
+  deleteAlexaSmarthomeGroup,
   disconnectAlexa,
   discoverAlexaSmarthomeDevices,
   executeAlexaAccountRoutine,
@@ -46,10 +48,13 @@ import {
   initAlexaAutoReconnect,
   isAlexaConfigured,
   normalizeSmarthomeName,
+  renameAlexaDevice,
   sendAlexaCommand,
   speakOnAlexaDevice,
   startAlexaLogin,
   stripDeviceModelSuffix,
+  triggerAlexaDiscoveryQuiet,
+  updateAlexaSmarthomeGroup,
   type AlexaCommandPatch,
   type AlexaRemoteCommand,
   type AlexaSmarthomeDevice,
@@ -83,7 +88,11 @@ import {
   syncTapoCloudDevices,
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
-import { resolveColorHsv } from './server/tapoCloud.ts';
+import {
+  renameTapoCloudDevice,
+  resolveColorHsv,
+  trySyncTapoCloudGroup,
+} from './server/tapoCloud.ts';
 import {
   controlFireTv,
   pairSamsungTv,
@@ -562,50 +571,98 @@ function upsertSyncedDeviceGroups(
   txn();
 }
 
+function parseJsonNumberArray(raw: unknown): number[] {
+  try {
+    const parsed = JSON.parse(String(raw || '[]'));
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(new Set(parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)));
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonStringArray(raw: unknown): string[] {
+  try {
+    const parsed = JSON.parse(String(raw || '[]'));
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(new Set(parsed.filter((s): s is string => typeof s === 'string' && Boolean(s.trim())).map((s) => s.trim().slice(0, 120))));
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeGroupNames(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .filter((g): g is string => typeof g === 'string' && Boolean(g.trim()))
+        .map((g) => g.trim().slice(0, 60))
+    )
+  );
+}
+
+function syncDeviceMembershipAcrossGroups(deviceId: number, desiredNames: string[]): void {
+  const desiredLower = new Set(desiredNames.map((n) => n.toLocaleLowerCase()));
+  const storedGroups = db.prepare('SELECT id, name, ecosystem, member_ids_json FROM device_groups').all() as Array<{
+    id: string;
+    name: string;
+    ecosystem: string;
+    member_ids_json: string;
+  }>;
+
+  const updateStmt = db.prepare("UPDATE device_groups SET member_ids_json = ?, updated_at = datetime('now') WHERE id = ?");
+  for (const grp of storedGroups) {
+    const norm = grp.name.trim().toLocaleLowerCase();
+    const members = parseJsonNumberArray(grp.member_ids_json);
+    const hasMember = members.includes(deviceId);
+    const shouldHaveMember = desiredLower.has(norm);
+    if (shouldHaveMember && !hasMember) {
+      updateStmt.run(JSON.stringify([...members, deviceId]), grp.id);
+    } else if (!shouldHaveMember && hasMember && grp.ecosystem === 'local') {
+      updateStmt.run(JSON.stringify(members.filter((m) => m !== deviceId)), grp.id);
+    }
+  }
+}
+
 function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
   const devices = getAllDevices();
   const deviceById = new Map(devices.map((d) => [d.id, d]));
   const storedGroups = db.prepare('SELECT * FROM device_groups ORDER BY ecosystem, name').all() as Array<Record<string, unknown>>;
-  const byKey = new Map<string, DeviceGroupSummary>();
+  const byId = new Map<string, DeviceGroupSummary>();
+  const storedNames = new Set<string>();
 
   for (const row of storedGroups) {
     const id = String(row.id);
     const name = String(row.name || '').trim();
     if (!name) continue;
-    let memberIds: number[] = [];
-    let alexaEntityIds: string[] = [];
-    try {
-      const parsed = JSON.parse(String(row.member_ids_json || '[]'));
-      if (Array.isArray(parsed)) memberIds = parsed.filter((n): n is number => Number.isInteger(Number(n))).map(Number);
-    } catch {
-      memberIds = [];
-    }
-    try {
-      const parsed = JSON.parse(String(row.alexa_entity_ids_json || '[]'));
-      if (Array.isArray(parsed)) alexaEntityIds = parsed.filter((s): s is string => typeof s === 'string');
-    } catch {
-      alexaEntityIds = [];
-    }
+    const ecosystem = (row.ecosystem as DeviceGroupSummary['ecosystem']) || 'local';
+    const memberIds = parseJsonNumberArray(row.member_ids_json);
+    const alexaEntityIds = parseJsonStringArray(row.alexa_entity_ids_json);
 
-    // Also include any devices that list this group or room
+    // For synced cloud groups, also attach matching devices that list this room/group.
+    // For custom local groups, respect member_ids_json strictly so removals persist.
     const normGroup = name.toLocaleLowerCase();
-    for (const dev of devices) {
-      if (
-        (dev.room.toLocaleLowerCase() === normGroup || dev.groups.some((g) => g.toLocaleLowerCase() === normGroup)) &&
-        !memberIds.includes(dev.id)
-      ) {
-        memberIds.push(dev.id);
+    if (ecosystem !== 'local') {
+      for (const dev of devices) {
+        if (
+          (dev.room.toLocaleLowerCase() === normGroup || dev.groups.some((g) => g.toLocaleLowerCase() === normGroup)) &&
+          !memberIds.includes(dev.id)
+        ) {
+          memberIds.push(dev.id);
+        }
       }
     }
 
     const members = memberIds.map((mid) => deviceById.get(mid)).filter((d): d is HomeDevice => Boolean(d));
     const controllableCount = members.filter((d) => ['bulb', 'plug'].includes(d.category) || d.brand === 'alexa').length + (alexaEntityIds.length > 0 && members.length === 0 ? alexaEntityIds.length : 0);
 
-    byKey.set(name.toLocaleLowerCase(), {
+    storedNames.add(normGroup);
+    byId.set(id, {
       id,
       externalId: String(row.external_id || ''),
       name,
-      ecosystem: (row.ecosystem as DeviceGroupSummary['ecosystem']) || 'local',
+      ecosystem,
       deviceCount: Math.max(members.length, alexaEntityIds.length),
       onlineCount: members.filter((d) => d.status === 'online').length,
       activeCount: members.filter((d) => d.isOn).length,
@@ -622,7 +679,8 @@ function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
     for (const label of labels) {
       if (GENERIC_ROOMS.has(label) && dev.room !== label) continue;
       const key = label.toLocaleLowerCase();
-      if (!byKey.has(key)) {
+      const virtualId = `room:${key}`;
+      if (!storedNames.has(key) && !byId.has(virtualId)) {
         const members = devices.filter(
           (d) => d.room.toLocaleLowerCase() === key || d.groups.some((g) => g.toLocaleLowerCase() === key)
         );
@@ -631,8 +689,8 @@ function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
           : members.some((m) => m.brand === 'tapo')
             ? 'tapo'
             : 'local';
-        byKey.set(key, {
-          id: `room:${key}`,
+        byId.set(virtualId, {
+          id: virtualId,
           externalId: '',
           name: label,
           ecosystem,
@@ -648,7 +706,7 @@ function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
     }
   }
 
-  return Array.from(byKey.values()).sort((a, b) => b.deviceCount - a.deviceCount || a.name.localeCompare(b.name, 'fr'));
+  return Array.from(byId.values()).sort((a, b) => b.deviceCount - a.deviceCount || a.name.localeCompare(b.name, 'fr'));
 }
 
 function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: number; updatedCount: number } {
@@ -2005,6 +2063,7 @@ app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => 
   const suppliedSource = (['lan_scan', 'tapo_cloud', 'kasa_lan', 'onvif', 'manual'].includes(req.body?.source)
     ? req.body.source
     : 'manual') as DeviceSource;
+  const groups = sanitizeGroupNames(req.body?.groups);
 
   if (!name || !['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'].includes(brand) || !['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'].includes(category)) {
     res.status(400).json({ error: 'Paramètres d’appareil invalides.' });
@@ -2056,6 +2115,7 @@ app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => 
   const existingDup = synced.externalId
     ? (db.prepare('SELECT id FROM devices WHERE external_id = ?').get(synced.externalId) as { id: number } | undefined)
     : undefined;
+  const groupsJson = JSON.stringify(groups);
 
   let createdId: number;
   if (existingDup) {
@@ -2068,6 +2128,7 @@ app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => 
           source = ?, model = CASE WHEN ? != '' THEN ? ELSE model END,
           auth_user = CASE WHEN ? != '' THEN ? ELSE auth_user END,
           auth_pass = CASE WHEN ? != '' THEN ? ELSE auth_pass END,
+          groups_json = CASE WHEN ? != '[]' THEN ? ELSE groups_json END,
           updated_at = datetime('now')
       WHERE id = ?
     `).run(
@@ -2093,14 +2154,16 @@ app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => 
       authUser,
       authPass,
       authPass,
+      groupsJson,
+      groupsJson,
       existingDup.id
     );
     createdId = existingDup.id;
   } else {
     const info = db
       .prepare(
-        `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness, signal_dbm, wifi_band, stream_url, snapshot_url, source, external_id, model, auth_user, auth_pass)
-         VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO devices (name, brand, category, room, ip_address, mac_address, status, is_on, power_watts, brightness, signal_dbm, wifi_band, stream_url, snapshot_url, source, external_id, model, auth_user, auth_pass, groups_json)
+         VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         synced.name || name,
@@ -2120,13 +2183,25 @@ app.post('/api/devices', requireAuth, async (req: AuthenticatedRequest, res) => 
         synced.externalId,
         synced.model,
         authUser,
-        authPass
+        authPass,
+        groupsJson
       );
     createdId = Number(info.lastInsertRowid);
   }
 
+  if (groups.length > 0) {
+    syncDeviceMembershipAcrossGroups(createdId, groups);
+  }
+
+  if ((brand === 'alexa' || brand === 'tapo' || brand === 'tplink') && isAlexaConfigured()) {
+    void triggerAlexaDiscoveryQuiet();
+  }
+
   const created = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(createdId) as Record<string, unknown>);
   broadcastEvent(existingDup ? 'device:updated' : 'device:created', created);
+  if (groups.length > 0) {
+    broadcastEvent('groups:updated', buildDeviceGroupsSummary());
+  }
   logActivity(
     req.user!.username,
     req.user!.clientPlatform,
@@ -2148,14 +2223,28 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
+  const previousName = String(existing.name_override || existing.name || '');
   const nameWasProvided = typeof req.body?.name === 'string' && req.body.name.trim().length > 0;
   const name = nameWasProvided
     ? req.body.name.trim().slice(0, 80)
-    : String(existing.name_override || existing.name);
+    : previousName;
+  const isRenamed = nameWasProvided && name !== previousName;
+  const brand = (['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'].includes(req.body?.brand)
+    ? req.body.brand
+    : existing.brand) as DeviceBrand;
+  const category = (['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'].includes(req.body?.category)
+    ? req.body.category
+    : existing.category) as DeviceCategory;
   const room = typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim().slice(0, 50) : String(existing.room);
   let ipAddress = typeof req.body?.ipAddress === 'string' && req.body.ipAddress.trim() ? req.body.ipAddress.trim().slice(0, 45) : String(existing.ip_address);
+  const macAddress = typeof req.body?.macAddress === 'string' && req.body.macAddress.trim()
+    ? normalizeMac(req.body.macAddress.trim().slice(0, 24))
+    : String(existing.mac_address || '');
+  const wifiBand = typeof req.body?.wifiBand === 'string' && req.body.wifiBand.trim()
+    ? req.body.wifiBand.trim().slice(0, 16)
+    : String(existing.wifi_band || '2.4 GHz');
   let externalId = String(existing.external_id || '');
-  let model = String(existing.model || '');
+  let model = typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 60) : String(existing.model || '');
   const streamUrl = typeof req.body?.streamUrl === 'string' ? req.body.streamUrl.trim().slice(0, 250) : String(existing.stream_url || '');
   const snapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : String(existing.snapshot_url || '');
   const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : String(existing.auth_user || '');
@@ -2176,7 +2265,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   const hasColor = Boolean(colorPatch);
   const hasPrivacyChange = typeof req.body?.privacyMode === 'boolean';
 
-  const isCameraDevice = existing.brand === 'camera';
+  const isCameraDevice = brand === 'camera';
   const cameraPowerToggle = isCameraDevice && !hasPrivacyChange && typeof req.body?.isOn === 'boolean';
   const effectiveHasPrivacyChange = hasPrivacyChange || cameraPowerToggle;
   const effectivePrivacyValue = hasPrivacyChange
@@ -2204,14 +2293,14 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   const ptzTilt = typeof req.body?.ptzTilt === 'number' ? Math.max(-45, Math.min(45, Math.round(req.body.ptzTilt))) : Number(existing.ptz_tilt);
   const qosPriority = ['normal', 'high', 'blocked'].includes(req.body?.qosPriority) ? req.body.qosPriority : String(existing.qos_priority);
   const status = qosPriority === 'blocked' ? 'standby' : (['online', 'offline', 'standby'].includes(req.body?.status) ? req.body.status : String(existing.status));
-  const groupsJson = Array.isArray(req.body?.groups)
-    ? JSON.stringify(Array.from(new Set((req.body.groups as unknown[]).filter((g): g is string => typeof g === 'string' && Boolean(g.trim())).map((g) => g.trim().slice(0, 60)))))
-    : String(existing.groups_json || '[]');
+  const groupsWereProvided = Array.isArray(req.body?.groups);
+  const nextGroups = groupsWereProvided ? sanitizeGroupNames(req.body.groups) : parseJsonStringArray(existing.groups_json);
+  const groupsJson = JSON.stringify(nextGroups);
 
   let powerWatts = Number(existing.power_watts);
-  if ((typeof req.body?.isOn === 'boolean' || hasBrightness || hasColor || hasColorTemp) && existing.category === 'bulb') {
+  if ((typeof req.body?.isOn === 'boolean' || hasBrightness || hasColor || hasColorTemp) && category === 'bulb') {
     powerWatts = isOn ? Number(((brightness / 100) * 9.5).toFixed(1)) : 0.3;
-  } else if (typeof req.body?.isOn === 'boolean' && existing.category === 'plug') {
+  } else if (typeof req.body?.isOn === 'boolean' && category === 'plug') {
     powerWatts = isOn ? (powerWatts > 1 ? powerWatts : 45.0) : 0.4;
   }
 
@@ -2225,7 +2314,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     try {
       const privRes = await controlCameraPrivacyMode({
         ipAddress,
-        macAddress: String(existing.mac_address || ''),
+        macAddress,
         externalId,
         deviceName: String(existing.name || ''),
         model,
@@ -2249,7 +2338,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
 
   if (
     (typeof req.body?.isOn === 'boolean' || hasBrightness || hasColorTemp || hasColor) &&
-    (existing.brand === 'tapo' || existing.brand === 'tplink' || existing.brand === 'alexa')
+    (brand === 'tapo' || brand === 'tplink' || brand === 'alexa')
   ) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
       tapo_email: string;
@@ -2258,10 +2347,10 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     try {
       const result = await controlPhysicalDevice({
         source: (existing.source as DeviceSource) || 'manual',
-        brand: existing.brand as DeviceBrand,
-        category: existing.category as DeviceCategory,
+        brand,
+        category,
         ipAddress,
-        macAddress: String(existing.mac_address || ''),
+        macAddress,
         externalId,
         deviceName: String(existing.name || ''),
         model,
@@ -2291,10 +2380,52 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     }
   }
 
+  // Best-effort cloud rename sync with Tapo Cloud and Amazon Alexa
+  const syncNotes: string[] = [];
+  if (isRenamed) {
+    const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+      tapo_email: string;
+      tapo_password: string;
+    } | undefined;
+
+    if ((brand === 'tapo' || brand === 'tplink' || brand === 'camera') && cfg?.tapo_email && cfg?.tapo_password) {
+      try {
+        const tapoRename = await renameTapoCloudDevice({
+          email: cfg.tapo_email,
+          password: cfg.tapo_password,
+          category,
+          externalId,
+          macAddress,
+          ipAddress,
+          deviceName: previousName,
+          model,
+          newName: name,
+        });
+        syncNotes.push(tapoRename.detail);
+      } catch (err) {
+        syncNotes.push(`Tapo Cloud : ${err instanceof Error ? err.message : 'renommage non synchronisé'}`);
+      }
+    }
+
+    if ((brand === 'alexa' || brand === 'tapo' || brand === 'tplink') && isAlexaConfigured()) {
+      try {
+        const alexaRename = await renameAlexaDevice(externalId, previousName, name);
+        if (alexaRename.synced || brand === 'alexa') {
+          syncNotes.push(alexaRename.detail);
+        }
+      } catch (err) {
+        if (brand === 'alexa') {
+          syncNotes.push(`Alexa : ${err instanceof Error ? err.message : 'renommage non synchronisé'}`);
+        }
+      }
+    }
+  }
+
   db.prepare(`
     UPDATE devices
     SET name = ?, name_override = CASE WHEN ? THEN ? ELSE name_override END,
-        room = ?, ip_address = ?, external_id = ?, model = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+        brand = ?, category = ?, room = ?, ip_address = ?, mac_address = ?, wifi_band = ?,
+        external_id = ?, model = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
         is_on = ?, brightness = ?, color_temp = ?, color_hex = ?, hue = ?, saturation = ?,
         motion_enabled = ?, privacy_mode = ?, night_mode = ?,
         ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, groups_json = ?, updated_at = datetime('now')
@@ -2303,8 +2434,12 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     name,
     nameWasProvided ? 1 : 0,
     name,
+    brand,
+    category,
     room,
     ipAddress,
+    macAddress,
+    wifiBand,
     externalId,
     model,
     streamUrl,
@@ -2329,6 +2464,11 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     id
   );
 
+  if (groupsWereProvided) {
+    syncDeviceMembershipAcrossGroups(id, nextGroups);
+    broadcastEvent('groups:updated', buildDeviceGroupsSummary());
+  }
+
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
   if (effectiveHasPrivacyChange && updated.privacyMode) {
     abortCameraStreams(id);
@@ -2343,7 +2483,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
       ? `Caméra ${updated.name} : mode privé ${updated.privacyMode ? 'activé (OFF)' : 'désactivé (ON)'}.`
       : `Mise à jour de ${updated.name} (${updated.isOn ? 'Actif' : 'Arrêt'}${updated.colorHex ? ` · ${updated.colorHex}` : ''}).`
   );
-  res.json(updated);
+  res.json(syncNotes.length > 0 ? { ...updated, syncDetail: syncNotes.join(' · '), syncNotes } : updated);
 });
 
 interface ActiveMjpegEntry {
@@ -3659,6 +3799,346 @@ app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRe
 // ==================== SYNCHRONIZED DEVICE GROUPS & ROOMS ====================
 app.get('/api/device-groups', requireAuth, (_req, res) => {
   res.json(buildDeviceGroupsSummary());
+});
+
+app.post('/api/device-groups', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
+  if (!name) {
+    res.status(400).json({ error: 'Le nom du groupe est requis.' });
+    return;
+  }
+
+  const allDevs = getAllDevices();
+  const validDeviceIds = new Set(allDevs.map((d) => d.id));
+  const rawMemberIds = Array.isArray(req.body?.memberIds) ? req.body.memberIds : [];
+  const memberIds = Array.from(
+    new Set(
+      rawMemberIds
+        .map((n: unknown) => Number(n))
+        .filter((n: number) => Number.isInteger(n) && validDeviceIds.has(n))
+    )
+  ) as number[];
+
+  const memberDevices = allDevs.filter((d) => memberIds.includes(d.id));
+  const alexaEntityIds = memberDevices
+    .filter((d) => d.brand === 'alexa' && d.externalId)
+    .map((d) => d.externalId);
+  const tapoDeviceIds = memberDevices
+    .filter((d) => (d.brand === 'tapo' || d.brand === 'tplink') && d.externalId)
+    .map((d) => d.externalId);
+
+  const syncWithCloud = req.body?.syncEcosystems !== false;
+  const syncResults: Array<{ ecosystem: 'alexa' | 'tapo'; synced: boolean; detail: string }> = [];
+  let ecosystem: DeviceGroupSummary['ecosystem'] = 'local';
+  let externalId = '';
+
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  if (syncWithCloud && isAlexaConfigured()) {
+    const alexaRes = await createAlexaSmarthomeGroup(name, alexaEntityIds);
+    syncResults.push({ ecosystem: 'alexa', synced: alexaRes.synced, detail: alexaRes.detail });
+    if (alexaRes.synced && alexaRes.groupId) {
+      ecosystem = 'alexa';
+      externalId = alexaRes.groupId;
+    }
+  }
+
+  if (syncWithCloud && cfg?.tapo_email && cfg?.tapo_password && (tapoDeviceIds.length > 0 || ecosystem === 'local')) {
+    const tapoRes = await trySyncTapoCloudGroup({
+      email: cfg.tapo_email,
+      password: cfg.tapo_password,
+      action: 'create',
+      name,
+      deviceIds: tapoDeviceIds,
+    });
+    syncResults.push({ ecosystem: 'tapo', synced: tapoRes.synced, detail: tapoRes.detail });
+    if (tapoRes.synced && tapoRes.externalId && ecosystem === 'local') {
+      ecosystem = 'tapo';
+      externalId = tapoRes.externalId;
+    }
+  }
+
+  const groupId =
+    ecosystem !== 'local' && externalId
+      ? `${ecosystem}:${externalId}`
+      : `local:${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+
+  db.prepare(`
+    INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      member_ids_json = excluded.member_ids_json,
+      alexa_entity_ids_json = excluded.alexa_entity_ids_json,
+      updated_at = datetime('now')
+  `).run(
+    groupId,
+    externalId,
+    name,
+    ecosystem,
+    JSON.stringify(memberIds),
+    JSON.stringify(alexaEntityIds)
+  );
+
+  // Reflect new group label on member devices
+  for (const dev of memberDevices) {
+    if (!dev.groups.some((g) => g.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      const nextGroups = Array.from(new Set([...dev.groups, name]));
+      db.prepare("UPDATE devices SET groups_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+        JSON.stringify(nextGroups),
+        dev.id
+      );
+      const updatedDev = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(dev.id) as Record<string, unknown>);
+      broadcastEvent('device:updated', updatedDev);
+    }
+  }
+
+  const groups = buildDeviceGroupsSummary();
+  const createdGroup = groups.find((g) => g.id === groupId) || null;
+  broadcastEvent('groups:updated', groups);
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Groupe « ${name} » créé (${memberIds.length} appareil(s), ${ecosystem}).`
+  );
+  res.status(201).json({ group: createdGroup, groups, syncResults });
+});
+
+app.patch('/api/device-groups/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const rawId = decodeURIComponent(String(req.params.id || '')).trim();
+  if (!rawId) {
+    res.status(400).json({ error: 'Identifiant de groupe invalide.' });
+    return;
+  }
+
+  const allDevs = getAllDevices();
+  const validDeviceIds = new Set(allDevs.map((d) => d.id));
+  const storedRow = db.prepare('SELECT * FROM device_groups WHERE id = ?').get(rawId) as Record<string, unknown> | undefined;
+
+  let groupId = rawId;
+  let currentName = '';
+  let ecosystem: DeviceGroupSummary['ecosystem'] = 'local';
+  let externalId = '';
+  let currentMemberIds: number[] = [];
+  let currentAlexaEntityIds: string[] = [];
+
+  if (storedRow) {
+    currentName = String(storedRow.name || '').trim();
+    ecosystem = (storedRow.ecosystem as DeviceGroupSummary['ecosystem']) || 'local';
+    externalId = String(storedRow.external_id || '');
+    currentMemberIds = parseJsonNumberArray(storedRow.member_ids_json);
+    currentAlexaEntityIds = parseJsonStringArray(storedRow.alexa_entity_ids_json);
+  } else if (rawId.startsWith('room:')) {
+    const key = rawId.slice(5).toLocaleLowerCase();
+    const members = allDevs.filter(
+      (d) => d.room.toLocaleLowerCase() === key || d.groups.some((g) => g.toLocaleLowerCase() === key)
+    );
+    if (members.length === 0) {
+      res.status(404).json({ error: 'Groupe introuvable.' });
+      return;
+    }
+    currentName =
+      members.find((m) => m.room.toLocaleLowerCase() === key)?.room ||
+      members.flatMap((m) => m.groups).find((g) => g.toLocaleLowerCase() === key) ||
+      key;
+    currentMemberIds = members.map((m) => m.id);
+    currentAlexaEntityIds = members.filter((m) => m.brand === 'alexa' && m.externalId).map((m) => m.externalId);
+    groupId = `local:${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  } else {
+    res.status(404).json({ error: 'Groupe introuvable.' });
+    return;
+  }
+
+  const nextName =
+    typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 60)
+      : currentName;
+
+  let nextMemberIds = [...currentMemberIds];
+  if (Array.isArray(req.body?.memberIds)) {
+    nextMemberIds = Array.from(
+      new Set(
+        req.body.memberIds
+          .map((n: unknown) => Number(n))
+          .filter((n: number) => Number.isInteger(n) && validDeviceIds.has(n))
+      )
+    ) as number[];
+  } else {
+    if (Array.isArray(req.body?.addMemberIds)) {
+      for (const raw of req.body.addMemberIds) {
+        const idNum = Number(raw);
+        if (Number.isInteger(idNum) && validDeviceIds.has(idNum) && !nextMemberIds.includes(idNum)) {
+          nextMemberIds.push(idNum);
+        }
+      }
+    }
+    if (Array.isArray(req.body?.removeMemberIds)) {
+      const toRemove = new Set(
+        req.body.removeMemberIds.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n))
+      );
+      nextMemberIds = nextMemberIds.filter((idNum) => !toRemove.has(idNum));
+    }
+  }
+
+  const nextMemberDevices = allDevs.filter((d) => nextMemberIds.includes(d.id));
+  const nextAlexaEntityIds = Array.from(
+    new Set([
+      ...currentAlexaEntityIds.filter((eid) =>
+        nextMemberDevices.some((d) => d.externalId === eid)
+      ),
+      ...nextMemberDevices.filter((d) => d.brand === 'alexa' && d.externalId).map((d) => d.externalId),
+    ])
+  );
+  const nextTapoDeviceIds = nextMemberDevices
+    .filter((d) => (d.brand === 'tapo' || d.brand === 'tplink') && d.externalId)
+    .map((d) => d.externalId);
+
+  const syncResults: Array<{ ecosystem: 'alexa' | 'tapo'; synced: boolean; detail: string }> = [];
+  if (ecosystem === 'alexa' && externalId && isAlexaConfigured()) {
+    const alexaRes = await updateAlexaSmarthomeGroup(externalId, nextName, nextAlexaEntityIds);
+    syncResults.push({ ecosystem: 'alexa', synced: alexaRes.synced, detail: alexaRes.detail });
+  }
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+  if (ecosystem === 'tapo' && externalId && cfg?.tapo_email && cfg?.tapo_password) {
+    const tapoRes = await trySyncTapoCloudGroup({
+      email: cfg.tapo_email,
+      password: cfg.tapo_password,
+      action: 'update',
+      groupId: externalId,
+      name: nextName,
+      deviceIds: nextTapoDeviceIds,
+    });
+    syncResults.push({ ecosystem: 'tapo', synced: tapoRes.synced, detail: tapoRes.detail });
+  }
+
+  if (storedRow) {
+    db.prepare(`
+      UPDATE device_groups
+      SET name = ?, member_ids_json = ?, alexa_entity_ids_json = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(nextName, JSON.stringify(nextMemberIds), JSON.stringify(nextAlexaEntityIds), groupId);
+  } else {
+    db.prepare(`
+      INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, updated_at)
+      VALUES (?, ?, ?, 'local', ?, ?, datetime('now'))
+    `).run(groupId, '', nextName, JSON.stringify(nextMemberIds), JSON.stringify(nextAlexaEntityIds));
+  }
+
+  // Update member devices' groups_json & room (if renamed from a virtual room group)
+  const oldLower = currentName.toLocaleLowerCase();
+  const newLower = nextName.toLocaleLowerCase();
+  const touchedIds = new Set([...currentMemberIds, ...nextMemberIds]);
+  for (const devId of touchedIds) {
+    const dev = allDevs.find((d) => d.id === devId);
+    if (!dev) continue;
+    const isNowMember = nextMemberIds.includes(devId);
+    let nextGroups = dev.groups.filter((g) => g.toLocaleLowerCase() !== oldLower);
+    if (isNowMember && !nextGroups.some((g) => g.toLocaleLowerCase() === newLower)) {
+      nextGroups = [...nextGroups, nextName];
+    }
+    const nextRoom = !storedRow && isNowMember && dev.room.toLocaleLowerCase() === oldLower && oldLower !== newLower
+      ? nextName
+      : dev.room;
+
+    if (
+      nextRoom !== dev.room ||
+      JSON.stringify(nextGroups) !== JSON.stringify(dev.groups)
+    ) {
+      db.prepare("UPDATE devices SET room = ?, groups_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+        nextRoom,
+        JSON.stringify(nextGroups),
+        devId
+      );
+      const updatedDev = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(devId) as Record<string, unknown>);
+      broadcastEvent('device:updated', updatedDev);
+    }
+  }
+
+  const groups = buildDeviceGroupsSummary();
+  const updatedGroup = groups.find((g) => g.id === groupId) || null;
+  broadcastEvent('groups:updated', groups);
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Groupe « ${nextName} » mis à jour (${nextMemberIds.length} appareil(s)).`
+  );
+  res.json({ group: updatedGroup, groups, syncResults });
+});
+
+app.delete('/api/device-groups/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const rawId = decodeURIComponent(String(req.params.id || '')).trim();
+  if (!rawId) {
+    res.status(400).json({ error: 'Identifiant de groupe invalide.' });
+    return;
+  }
+
+  const storedRow = db.prepare('SELECT * FROM device_groups WHERE id = ?').get(rawId) as Record<string, unknown> | undefined;
+  const syncResults: Array<{ ecosystem: 'alexa' | 'tapo'; synced: boolean; detail: string }> = [];
+  let deletedName = '';
+
+  if (storedRow) {
+    deletedName = String(storedRow.name || '').trim();
+    const ecosystem = String(storedRow.ecosystem || 'local');
+    const externalId = String(storedRow.external_id || '');
+    if (ecosystem === 'alexa' && externalId && isAlexaConfigured()) {
+      const alexaRes = await deleteAlexaSmarthomeGroup(externalId);
+      syncResults.push({ ecosystem: 'alexa', synced: alexaRes.synced, detail: alexaRes.detail });
+    }
+    const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+      tapo_email: string;
+      tapo_password: string;
+    } | undefined;
+    if (ecosystem === 'tapo' && externalId && cfg?.tapo_email && cfg?.tapo_password) {
+      const tapoRes = await trySyncTapoCloudGroup({
+        email: cfg.tapo_email,
+        password: cfg.tapo_password,
+        action: 'delete',
+        groupId: externalId,
+        name: deletedName,
+        deviceIds: [],
+      });
+      syncResults.push({ ecosystem: 'tapo', synced: tapoRes.synced, detail: tapoRes.detail });
+    }
+    db.prepare('DELETE FROM device_groups WHERE id = ?').run(rawId);
+  } else if (rawId.startsWith('room:')) {
+    deletedName = rawId.slice(5).trim();
+  } else {
+    res.status(404).json({ error: 'Groupe introuvable.' });
+    return;
+  }
+
+  if (deletedName) {
+    const targetLower = deletedName.toLocaleLowerCase();
+    for (const dev of getAllDevices()) {
+      if (dev.groups.some((g) => g.toLocaleLowerCase() === targetLower)) {
+        const nextGroups = dev.groups.filter((g) => g.toLocaleLowerCase() !== targetLower);
+        db.prepare("UPDATE devices SET groups_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+          JSON.stringify(nextGroups),
+          dev.id
+        );
+        const updatedDev = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(dev.id) as Record<string, unknown>);
+        broadcastEvent('device:updated', updatedDev);
+      }
+    }
+  }
+
+  const groups = buildDeviceGroupsSummary();
+  broadcastEvent('groups:updated', groups);
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Groupe « ${deletedName || rawId} » supprimé.`
+  );
+  res.json({ ok: true, groups, syncResults });
 });
 
 app.post('/api/device-groups/sync', requireAuth, async (req: AuthenticatedRequest, res) => {

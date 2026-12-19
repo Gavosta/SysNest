@@ -16,6 +16,9 @@ import {
   RefreshCw,
   Palette,
   Layers,
+  Pencil,
+  FolderPlus,
+  Camera,
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import { PasswordInput } from './PasswordInput';
@@ -29,6 +32,7 @@ import type {
   DeviceCategory,
   DeviceGroupSummary,
   DeviceSource,
+  GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
   NetworkScanSummary,
@@ -40,7 +44,7 @@ interface DomoticsViewProps {
   deviceGroups: DeviceGroupSummary[];
   routines: AlexaRoutine[];
   integrations: IntegrationsStatus | null;
-  onUpdateDevice: (id: number, patch: Partial<HomeDevice & { authPass?: string }>) => Promise<void>;
+  onUpdateDevice: (id: number, patch: Partial<HomeDevice & { authPass?: string }>) => Promise<HomeDevice | undefined>;
   onCreateDevice: (payload: {
     name: string;
     brand: DeviceBrand;
@@ -50,6 +54,11 @@ interface DomoticsViewProps {
     macAddress: string;
     wifiBand: string;
     model?: string;
+    streamUrl?: string;
+    snapshotUrl?: string;
+    authUser?: string;
+    authPass?: string;
+    groups?: string[];
   }) => Promise<HomeDevice>;
   onDeleteDevice: (id: number) => Promise<void>;
   onBulkDeleteDevices: (ids: number[]) => Promise<void>;
@@ -121,6 +130,33 @@ interface DomoticsViewProps {
     errors: string[];
     groups: DeviceGroupSummary[];
   }>;
+  onCreateDeviceGroup: (payload: {
+    name: string;
+    memberIds: number[];
+    syncEcosystems?: boolean;
+  }) => Promise<{
+    group: DeviceGroupSummary | null;
+    groups: DeviceGroupSummary[];
+    syncResults: GroupSyncResult[];
+  }>;
+  onUpdateDeviceGroup: (
+    groupId: string,
+    payload: {
+      name?: string;
+      memberIds?: number[];
+      addMemberIds?: number[];
+      removeMemberIds?: number[];
+    }
+  ) => Promise<{
+    group: DeviceGroupSummary | null;
+    groups: DeviceGroupSummary[];
+    syncResults: GroupSyncResult[];
+  }>;
+  onDeleteDeviceGroup: (groupId: string) => Promise<{
+    ok: boolean;
+    groups: DeviceGroupSummary[];
+    syncResults: GroupSyncResult[];
+  }>;
   onSyncRoutines: () => Promise<{ syncedCount: number; routines: AlexaRoutine[] }>;
   onRunRoutine: (id: number) => Promise<void>;
   onDisconnectAlexa: () => Promise<void>;
@@ -189,6 +225,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onControlAlexaSmarthome,
   onSyncDeviceGroups,
   onControlDeviceGroup,
+  onCreateDeviceGroup,
+  onUpdateDeviceGroup,
+  onDeleteDeviceGroup,
   onSyncRoutines,
   onRunRoutine,
   onDisconnectAlexa,
@@ -210,6 +249,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [syncMessage, setSyncMessage] = useState<{ type: 'ok' | 'warning' | 'error'; text: string } | null>(null);
   const [syncingGroups, setSyncingGroups] = useState(false);
   const [controllingGroupId, setControllingGroupId] = useState<string | null>(null);
+  const [groupBrightnessDrafts, setGroupBrightnessDrafts] = useState<Record<string, number>>({});
   const [syncingRoutines, setSyncingRoutines] = useState(false);
   const [tapoEmail, setTapoEmail] = useState(integrations?.tapoEmail || '');
   const [tapoPassword, setTapoPassword] = useState('');
@@ -254,8 +294,45 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [newMac, setNewMac] = useState('');
   const [newModel, setNewModel] = useState('');
   const [newBand, setNewBand] = useState('2.4 GHz');
+  const [newStreamUrl, setNewStreamUrl] = useState('');
+  const [newSnapshotUrl, setNewSnapshotUrl] = useState('');
+  const [newAuthUser, setNewAuthUser] = useState('');
+  const [newAuthPass, setNewAuthPass] = useState('');
+  const [newGroups, setNewGroups] = useState<string[]>([]);
   const [addingDevice, setAddingDevice] = useState(false);
   const [addDeviceError, setAddDeviceError] = useState('');
+
+  // Edit Device Modal state
+  const [editModalDevice, setEditModalDevice] = useState<HomeDevice | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editBrand, setEditBrand] = useState<DeviceBrand>('tapo');
+  const [editCategory, setEditCategory] = useState<DeviceCategory>('bulb');
+  const [editRoom, setEditRoom] = useState('');
+  const [editModel, setEditModel] = useState('');
+  const [editIp, setEditIp] = useState('');
+  const [editMac, setEditMac] = useState('');
+  const [editBand, setEditBand] = useState('2.4 GHz');
+  const [editStreamUrl, setEditStreamUrl] = useState('');
+  const [editSnapshotUrl, setEditSnapshotUrl] = useState('');
+  const [editAuthUser, setEditAuthUser] = useState('');
+  const [editAuthPass, setEditAuthPass] = useState('');
+  const [editGroups, setEditGroups] = useState<string[]>([]);
+  const [savingEditDevice, setSavingEditDevice] = useState(false);
+  const [editDeviceError, setEditDeviceError] = useState('');
+
+  // Group CRUD Modal state
+  const [groupModalMode, setGroupModalMode] = useState<'create' | 'edit' | null>(null);
+  const [editingGroup, setEditingGroup] = useState<DeviceGroupSummary | null>(null);
+  const [groupNameInput, setGroupNameInput] = useState('');
+  const [groupMemberIds, setGroupMemberIds] = useState<number[]>([]);
+  const [groupDeviceSearch, setGroupDeviceSearch] = useState('');
+  const [groupSyncCloud, setGroupSyncCloud] = useState(true);
+  const [savingGroup, setSavingGroup] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [groupModalError, setGroupModalError] = useState('');
+  const [assignGroupId, setAssignGroupId] = useState('');
+  const [assigningSelection, setAssigningSelection] = useState(false);
 
   useEffect(() => {
     const valid = new Set(devices.map((d) => d.id));
@@ -784,6 +861,191 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     }
   }
 
+  function openCreateGroupModal(initialMemberIds: number[] = []) {
+    setGroupModalMode('create');
+    setEditingGroup(null);
+    setGroupNameInput('');
+    setGroupMemberIds(initialMemberIds);
+    setGroupDeviceSearch('');
+    setGroupSyncCloud(true);
+    setConfirmDeleteGroup(false);
+    setGroupModalError('');
+  }
+
+  function openEditGroupModal(group: DeviceGroupSummary) {
+    setGroupModalMode('edit');
+    setEditingGroup(group);
+    setGroupNameInput(group.name);
+    setGroupMemberIds([...group.deviceIds]);
+    setGroupDeviceSearch('');
+    setGroupSyncCloud(true);
+    setConfirmDeleteGroup(false);
+    setGroupModalError('');
+  }
+
+  function closeGroupModal() {
+    setGroupModalMode(null);
+    setEditingGroup(null);
+    setConfirmDeleteGroup(false);
+    setGroupModalError('');
+  }
+
+  async function handleSaveGroupSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = groupNameInput.trim();
+    if (!cleanName || savingGroup) {
+      setGroupModalError('Veuillez saisir un nom de groupe.');
+      return;
+    }
+    setSavingGroup(true);
+    setGroupModalError('');
+    setSyncMessage(null);
+    try {
+      if (groupModalMode === 'edit' && editingGroup) {
+        const res = await onUpdateDeviceGroup(editingGroup.id, {
+          name: cleanName,
+          memberIds: groupMemberIds,
+        });
+        const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
+        const hasUnsynced = res.syncResults.some((r) => !r.synced);
+        setSyncMessage({
+          type: hasUnsynced ? 'warning' : 'ok',
+          text: `Groupe « ${cleanName} » mis à jour (${groupMemberIds.length} appareil(s))${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
+        });
+      } else {
+        const res = await onCreateDeviceGroup({
+          name: cleanName,
+          memberIds: groupMemberIds,
+          syncEcosystems: groupSyncCloud,
+        });
+        const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
+        const hasUnsynced = res.syncResults.some((r) => !r.synced);
+        setSyncMessage({
+          type: hasUnsynced ? 'warning' : 'ok',
+          text: `Groupe « ${cleanName} » créé (${groupMemberIds.length} appareil(s))${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
+        });
+      }
+      closeGroupModal();
+    } catch (err) {
+      setGroupModalError(err instanceof Error ? err.message : 'Impossible d’enregistrer ce groupe.');
+    } finally {
+      setSavingGroup(false);
+    }
+  }
+
+  async function handleDeleteGroupConfirm() {
+    if (!editingGroup || deletingGroup) return;
+    setDeletingGroup(true);
+    setGroupModalError('');
+    setSyncMessage(null);
+    try {
+      const targetId = editingGroup.id;
+      const targetName = editingGroup.name;
+      const res = await onDeleteDeviceGroup(targetId);
+      if (selectedGroupId === targetId) setSelectedGroupId(null);
+      const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
+      const hasUnsynced = res.syncResults.some((r) => !r.synced);
+      setSyncMessage({
+        type: hasUnsynced ? 'warning' : 'ok',
+        text: `Groupe « ${targetName} » supprimé${notes.length > 0 ? ` — ${notes.join(' · ')}` : '.'}`,
+      });
+      closeGroupModal();
+    } catch (err) {
+      setGroupModalError(err instanceof Error ? err.message : 'Impossible de supprimer ce groupe.');
+    } finally {
+      setDeletingGroup(false);
+    }
+  }
+
+  async function handleAssignSelectionToGroup(targetGroupId: string) {
+    if (!targetGroupId || selectedDeviceIds.length === 0 || assigningSelection) return;
+    const grp = deviceGroups.find((g) => g.id === targetGroupId);
+    if (!grp) return;
+    setAssigningSelection(true);
+    setSyncMessage(null);
+    try {
+      const res = await onUpdateDeviceGroup(grp.id, {
+        addMemberIds: [...selectedDeviceIds],
+      });
+      const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
+      setSyncMessage({
+        type: res.syncResults.some((r) => !r.synced) ? 'warning' : 'ok',
+        text: `${selectedDeviceIds.length} appareil(s) ajouté(s) au groupe « ${grp.name} »${notes.length > 0 ? ` — ${notes.join(' · ')}` : '.'}`,
+      });
+      setAssignGroupId('');
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible d’ajouter la sélection au groupe.',
+      });
+    } finally {
+      setAssigningSelection(false);
+    }
+  }
+
+  function openEditDeviceModal(device: HomeDevice) {
+    setEditModalDevice(device);
+    setEditName(device.name);
+    setEditBrand(device.brand);
+    setEditCategory(device.category);
+    setEditRoom(device.room);
+    setEditModel(device.model);
+    setEditIp(device.ipAddress);
+    setEditMac(device.macAddress);
+    setEditBand(device.wifiBand || '2.4 GHz');
+    setEditStreamUrl(device.streamUrl || '');
+    setEditSnapshotUrl(device.snapshotUrl || '');
+    setEditAuthUser(device.authUser || '');
+    setEditAuthPass('');
+    const memberGroupNames = deviceGroups
+      .filter((g) => g.deviceIds.includes(device.id))
+      .map((g) => g.name);
+    setEditGroups(Array.from(new Set([...device.groups, ...memberGroupNames])));
+    setEditDeviceError('');
+  }
+
+  async function handleEditDeviceSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editModalDevice || savingEditDevice) return;
+    const cleanName = editName.trim();
+    if (!cleanName) {
+      setEditDeviceError('Le nom de l’appareil ne peut pas être vide.');
+      return;
+    }
+    setSavingEditDevice(true);
+    setEditDeviceError('');
+    setSyncMessage(null);
+    try {
+      const updated = await onUpdateDevice(editModalDevice.id, {
+        name: cleanName,
+        brand: editBrand,
+        category: editCategory,
+        room: editRoom.trim() || 'Salon',
+        model: editModel.trim(),
+        ipAddress: editIp.trim(),
+        macAddress: editMac.trim(),
+        wifiBand: editBand,
+        streamUrl: editStreamUrl.trim(),
+        snapshotUrl: editSnapshotUrl.trim(),
+        authUser: editAuthUser.trim(),
+        ...(editAuthPass ? { authPass: editAuthPass } : {}),
+        groups: editGroups,
+      });
+      const detail = updated?.syncDetail;
+      setSyncMessage({
+        type: 'ok',
+        text: detail
+          ? `Appareil « ${cleanName} » enregistré — ${detail}`
+          : `Appareil « ${cleanName} » mis à jour.`,
+      });
+      setEditModalDevice(null);
+    } catch (err) {
+      setEditDeviceError(err instanceof Error ? err.message : 'Impossible de mettre à jour cet appareil.');
+    } finally {
+      setSavingEditDevice(false);
+    }
+  }
+
   async function handleAddSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!newName.trim() || addingDevice) return;
@@ -800,6 +1062,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         macAddress: newMac.trim(),
         wifiBand: newBand,
         model: newModel.trim(),
+        streamUrl: newStreamUrl.trim() || undefined,
+        snapshotUrl: newSnapshotUrl.trim() || undefined,
+        authUser: newAuthUser.trim() || undefined,
+        authPass: newAuthPass || undefined,
+        groups: newGroups.length > 0 ? newGroups : undefined,
       });
       setSyncMessage({
         type: 'ok',
@@ -812,6 +1079,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       setNewIp('');
       setNewMac('');
       setNewModel('');
+      setNewStreamUrl('');
+      setNewSnapshotUrl('');
+      setNewAuthUser('');
+      setNewAuthPass('');
+      setNewGroups([]);
       setShowAddModal(false);
     } catch (err) {
       setAddDeviceError(err instanceof Error ? err.message : 'Impossible d’ajouter cet appareil.');
@@ -827,10 +1099,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       return;
     }
     try {
-      await onUpdateDevice(id, { name });
+      const updated = await onUpdateDevice(id, { name });
       setEditingDeviceId(null);
       setEditingDeviceName('');
       setRenameError('');
+      if (updated?.syncDetail) {
+        setSyncMessage({ type: 'ok', text: `« ${name} » : ${updated.syncDetail}` });
+      }
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : 'Impossible de renommer cet appareil.');
     }
@@ -1010,6 +1285,40 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
           setSelectedDeviceIds(allSelected ? [] : visibleSelectableIds);
         }}
         onClearSelection={() => setSelectedDeviceIds([])}
+        extraActions={
+          <div className="flex flex-wrap items-center gap-2">
+            {deviceGroups.length > 0 && (
+              <div className="inline-flex items-center gap-1.5">
+                <select
+                  value={assignGroupId}
+                  disabled={assigningSelection}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAssignGroupId(val);
+                    if (val) void handleAssignSelectionToGroup(val);
+                  }}
+                  aria-label="Ajouter la sélection à un groupe"
+                  className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded-md text-xs font-medium cursor-pointer"
+                >
+                  <option value="">Ajouter au groupe…</option>
+                  {deviceGroups.map((grp) => (
+                    <option key={grp.id} value={grp.id}>
+                      {grp.name} ({grp.deviceCount})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => openCreateGroupModal([...selectedDeviceIds])}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-sky-300 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-950/50 text-sky-800 dark:text-sky-200 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>Nouveau groupe</span>
+            </button>
+          </div>
+        }
         onDeleteSelected={async () => {
           const idsToDelete = [...selectedDeviceIds];
           if (idsToDelete.length === 0) return;
@@ -1029,177 +1338,256 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         }}
       />
 
-      {/* Synchronized Groups & Rooms Panel (Tapo · Alexa · Home Assistant · Wi-Fi) */}
-      {(filter === 'all' || filter === 'tapo' || filter === 'alexa') && deviceGroups.length > 0 && (
+      {/* Synchronized Groups & Rooms Panel (Tapo · Alexa · Home Assistant · Local) */}
+      {(filter === 'all' || filter === 'tapo' || filter === 'alexa' || filter === 'network') && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-sky-600 dark:text-cyan-400" />
+              <Layers className="w-4 h-4 text-sky-600 dark:text-cyan-400 shrink-0" />
               <div>
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Groupes &amp; Pièces synchronisés ({deviceGroups.length})
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Synchronisés avec vos comptes TP-Link Tapo, Amazon Alexa et pièces locales. Cliquez un groupe pour filtrer ou commander l’ensemble.
+                  Créez, renommez, ajustez et synchronisez vos groupes avec Amazon Alexa et TP-Link Tapo. Cliquez un groupe pour filtrer ses appareils.
                 </p>
               </div>
             </div>
-            {selectedGroupId && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {selectedGroupId && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedGroupId(null)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Tout afficher
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setSelectedGroupId(null)}
-                className="inline-flex items-center gap-1 self-start rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                onClick={() => openCreateGroupModal()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
               >
-                <X className="w-3.5 h-3.5" />
-                Tout afficher
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>Nouveau groupe</span>
               </button>
-            )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-            {deviceGroups.map((group) => {
-              const isSelected = selectedGroupId === group.id;
-              const isGroupBusy = controllingGroupId === group.id;
-              const ecosystemLabel =
-                group.ecosystem === 'alexa'
-                  ? 'Alexa'
-                  : group.ecosystem === 'tapo'
-                    ? 'Tapo'
-                    : group.ecosystem === 'home_assistant'
-                      ? 'Home Assistant'
-                      : 'Local';
-              const memberDevices = devices.filter(
-                (dev) =>
-                  group.deviceIds.includes(dev.id) ||
-                  dev.room.toLocaleLowerCase() === group.name.toLocaleLowerCase() ||
-                  dev.groups.some((g) => g.toLocaleLowerCase() === group.name.toLocaleLowerCase())
-              );
-              const lightMembers = memberDevices.filter((dev) => dev.category === 'bulb' || dev.category === 'plug');
-              const displayMembers = lightMembers.length > 0 ? lightMembers : memberDevices;
-              const hasBulbs = memberDevices.some((dev) => dev.category === 'bulb');
-              return (
-                <div
-                  key={group.id}
-                  className={`rounded-xl border p-4 space-y-3 transition-colors ${
-                    isSelected
-                      ? 'border-sky-600 dark:border-cyan-400 bg-sky-50/40 dark:bg-sky-950/20'
-                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedGroupId(isSelected ? null : group.id)}
-                      className="text-left min-w-0 cursor-pointer group"
-                    >
-                      <div className="flex items-center gap-2">
-                        {hasBulbs && (
-                          <Lightbulb
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              group.activeCount > 0 ? 'text-amber-500' : 'text-slate-400'
-                            }`}
-                          />
-                        )}
-                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-sky-700 dark:group-hover:text-cyan-300 truncate">
-                          {group.name}
-                        </span>
-                        <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-300">
-                          {ecosystemLabel}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        {group.activeCount} / {group.deviceCount} actif(s) · {group.onlineCount} en ligne
-                      </p>
-                    </button>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
+          {deviceGroups.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-200 dark:border-slate-800 px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              Aucun groupe configuré. Cliquez sur « Nouveau groupe » ou synchronisez vos comptes Tapo et Alexa pour regrouper vos appareils.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              {deviceGroups.map((group) => {
+                const isSelected = selectedGroupId === group.id;
+                const isGroupBusy = controllingGroupId === group.id;
+                const ecosystemLabel =
+                  group.ecosystem === 'alexa'
+                    ? 'Alexa'
+                    : group.ecosystem === 'tapo'
+                      ? 'Tapo'
+                      : group.ecosystem === 'home_assistant'
+                        ? 'Home Assistant'
+                        : 'Local';
+                const memberDevices = devices.filter((dev) =>
+                  group.ecosystem === 'local' && !group.id.startsWith('room:')
+                    ? group.deviceIds.includes(dev.id)
+                    : group.deviceIds.includes(dev.id) ||
+                      dev.room.toLocaleLowerCase() === group.name.toLocaleLowerCase() ||
+                      dev.groups.some((g) => g.toLocaleLowerCase() === group.name.toLocaleLowerCase())
+                );
+                const lightMembers = memberDevices.filter((dev) => dev.category === 'bulb' || dev.category === 'plug');
+                const displayMembers = lightMembers.length > 0 ? lightMembers : memberDevices;
+                const bulbMembers = memberDevices.filter((dev) => dev.category === 'bulb');
+                const hasBulbs = bulbMembers.length > 0;
+                const avgBrightness = hasBulbs
+                  ? Math.round(bulbMembers.reduce((sum, b) => sum + (b.brightness || 100), 0) / bulbMembers.length)
+                  : 100;
+                const displayGroupBrightness = groupBrightnessDrafts[group.id] ?? avgBrightness;
+                return (
+                  <div
+                    key={group.id}
+                    className={`rounded-xl border p-4 space-y-3 transition-colors ${
+                      isSelected
+                        ? 'border-sky-600 dark:border-cyan-400 bg-sky-50/40 dark:bg-sky-950/20'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        disabled={isGroupBusy || group.controllableCount === 0}
-                        onClick={() => void handleGroupControlClick(group, { isOn: true })}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer"
+                        onClick={() => setSelectedGroupId(isSelected ? null : group.id)}
+                        className="text-left min-w-0 cursor-pointer group flex-1"
                       >
-                        <Power className="w-3 h-3" />
-                        <span>{isGroupBusy ? '…' : 'Allumer'}</span>
+                        <div className="flex items-center gap-2">
+                          {hasBulbs && (
+                            <Lightbulb
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                group.activeCount > 0 ? 'text-amber-500' : 'text-slate-400'
+                              }`}
+                            />
+                          )}
+                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-sky-700 dark:group-hover:text-cyan-300 truncate">
+                            {group.name}
+                          </span>
+                          <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-300 shrink-0">
+                            {ecosystemLabel}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {group.activeCount} / {group.deviceCount} actif(s) · {group.onlineCount} en ligne
+                        </p>
                       </button>
-                      <button
-                        type="button"
-                        disabled={isGroupBusy || group.controllableCount === 0}
-                        onClick={() => void handleGroupControlClick(group, { isOn: false })}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer"
-                      >
-                        <Power className="w-3 h-3" />
-                        <span>Éteindre</span>
-                      </button>
-                    </div>
-                  </div>
 
-                  {displayMembers.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {displayMembers.slice(0, 6).map((member) => (
-                        <span
-                          key={member.id}
-                          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] ${
-                            member.status === 'offline'
-                              ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-slate-400'
-                              : member.isOn
-                                ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
-                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
-                          }`}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditGroupModal(group)}
+                          title={`Modifier ou renommer ${group.name}`}
+                          aria-label={`Modifier le groupe ${group.name}`}
+                          className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                              member.status === 'offline'
-                                ? 'bg-slate-400'
-                                : member.isOn
-                                  ? 'bg-amber-500'
-                                  : 'bg-slate-300 dark:bg-slate-600'
-                            }`}
-                          />
-                          <span className="truncate max-w-[140px]">{member.name}</span>
-                        </span>
-                      ))}
-                      {displayMembers.length > 6 && (
-                        <span className="rounded-md bg-slate-200/70 dark:bg-slate-800 px-2 py-0.5 text-[10px] text-slate-500 dark:text-slate-400">
-                          +{displayMembers.length - 6}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {group.controllableCount > 0 && (
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {COLOR_SWATCHES.slice(0, 6).map((swatch) => (
-                          <button
-                            key={swatch.hex}
-                            type="button"
-                            disabled={isGroupBusy}
-                            title={`Appliquer ${swatch.label} au groupe ${group.name}`}
-                            aria-label={`Couleur ${swatch.label} pour ${group.name}`}
-                            onClick={() => void handleGroupControlClick(group, { colorHex: swatch.hex, isOn: true })}
-                            className="h-4 w-4 rounded-full border border-white/60 shadow-sm hover:scale-110 transition-transform disabled:opacity-40 cursor-pointer"
-                            style={{ backgroundColor: swatch.hex }}
-                          />
-                        ))}
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGroupBusy || group.controllableCount === 0}
+                          onClick={() => void handleGroupControlClick(group, { isOn: true })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer"
+                        >
+                          <Power className="w-3 h-3" />
+                          <span>{isGroupBusy ? '…' : 'On'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGroupBusy || group.controllableCount === 0}
+                          onClick={() => void handleGroupControlClick(group, { isOn: false })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer"
+                        >
+                          <Power className="w-3 h-3" />
+                          <span>Off</span>
+                        </button>
                       </div>
-                      <label className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer">
-                        <Palette className="w-3.5 h-3.5" />
-                        <input
-                          type="color"
-                          defaultValue="#3b82f6"
-                          disabled={isGroupBusy}
-                          aria-label={`Couleur personnalisée pour ${group.name}`}
-                          onChange={(e) => void handleGroupControlClick(group, { colorHex: e.target.value, isOn: true })}
-                          className="h-5 w-6 rounded border-0 bg-transparent p-0 cursor-pointer"
-                        />
-                      </label>
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+
+                    {displayMembers.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {displayMembers.slice(0, 6).map((member) => (
+                          <span
+                            key={member.id}
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] ${
+                              member.status === 'offline'
+                                ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-slate-400'
+                                : member.isOn
+                                  ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                member.status === 'offline'
+                                  ? 'bg-slate-400'
+                                  : member.isOn
+                                    ? 'bg-amber-500'
+                                    : 'bg-slate-300 dark:bg-slate-600'
+                              }`}
+                            />
+                            <span className="truncate max-w-[140px]">{member.name}</span>
+                          </span>
+                        ))}
+                        {displayMembers.length > 6 && (
+                          <span className="rounded-md bg-slate-200/70 dark:bg-slate-800 px-2 py-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            +{displayMembers.length - 6}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {group.controllableCount > 0 && (
+                      <div className="space-y-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                        {hasBulbs && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-500 dark:text-slate-400">Luminosité groupe</span>
+                              <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                {displayGroupBrightness}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={5}
+                              max={100}
+                              value={displayGroupBrightness}
+                              disabled={isGroupBusy}
+                              aria-label={`Luminosité du groupe ${group.name}`}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setGroupBrightnessDrafts((prev) => ({ ...prev, [group.id]: val }));
+                              }}
+                              onPointerUp={(e) => {
+                                const val = Number(e.currentTarget.value);
+                                setGroupBrightnessDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[group.id];
+                                  return next;
+                                });
+                                void handleGroupControlClick(group, { brightness: val, isOn: true });
+                              }}
+                              className="w-full accent-sky-700 cursor-pointer disabled:opacity-40"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1">
+                            {WHITE_TEMP_PRESETS.map((preset) => (
+                              <button
+                                key={preset.temp}
+                                type="button"
+                                disabled={isGroupBusy}
+                                onClick={() => void handleGroupControlClick(group, { colorTemp: preset.temp, isOn: true })}
+                                className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-40"
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {COLOR_SWATCHES.slice(0, 5).map((swatch) => (
+                              <button
+                                key={swatch.hex}
+                                type="button"
+                                disabled={isGroupBusy}
+                                title={`Appliquer ${swatch.label} au groupe ${group.name}`}
+                                aria-label={`Couleur ${swatch.label} pour ${group.name}`}
+                                onClick={() => void handleGroupControlClick(group, { colorHex: swatch.hex, isOn: true })}
+                                className="h-4 w-4 rounded-full border border-white/60 shadow-sm hover:scale-110 transition-transform disabled:opacity-40 cursor-pointer"
+                                style={{ backgroundColor: swatch.hex }}
+                              />
+                            ))}
+                            <label className="inline-flex items-center text-slate-500 dark:text-slate-400 cursor-pointer" title="Couleur personnalisée">
+                              <Palette className="w-3.5 h-3.5" />
+                              <input
+                                type="color"
+                                defaultValue="#3b82f6"
+                                disabled={isGroupBusy}
+                                aria-label={`Couleur personnalisée pour ${group.name}`}
+                                onChange={(e) => void handleGroupControlClick(group, { colorHex: e.target.value, isOn: true })}
+                                className="h-5 w-6 rounded border-0 bg-transparent p-0 cursor-pointer"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -1454,15 +1842,26 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                     <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400">
                       {d.isOn ? `${d.powerWatts} W` : '0.3 W veille'} · {d.signalDbm} dBm
                     </span>
-                    <button
-                      type="button"
-                      disabled={Boolean(deletingDeviceIds[d.id])}
-                      onClick={() => void handleDeleteSingleDevice(d)}
-                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 p-1 cursor-pointer"
-                      aria-label={`Supprimer ${d.name}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openEditDeviceModal(d)}
+                        className="text-slate-400 hover:text-sky-600 dark:hover:text-cyan-400 p-1 cursor-pointer"
+                        title={`Modifier ${d.name}`}
+                        aria-label={`Modifier ${d.name}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingDeviceIds[d.id])}
+                        onClick={() => void handleDeleteSingleDevice(d)}
+                        className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 p-1 cursor-pointer"
+                        aria-label={`Supprimer ${d.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
                 );
@@ -2179,6 +2578,15 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                               )}
                             <button
                               type="button"
+                              onClick={() => openEditDeviceModal(dev)}
+                              className="p-1 text-slate-400 hover:text-sky-600 dark:hover:text-cyan-400 cursor-pointer"
+                              title={`Modifier ${dev.name}`}
+                              aria-label={`Modifier ${dev.name}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               disabled={Boolean(deletingDeviceIds[dev.id])}
                               onClick={() => void handleDeleteSingleDevice(dev)}
                               className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer"
@@ -2327,10 +2735,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       {/* Modal Add & Sync Device */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Ajouter &amp; synchroniser un appareil
+                Ajouter &amp; synchroniser un appareil Wi-Fi
               </h3>
               <button
                 type="button"
@@ -2342,7 +2750,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              À l’ajout, SysNest synchronise automatiquement l’appareil avec TP-Link Tapo, Kasa LAN ou Amazon Alexa Smart Home pour récupérer son état réel.
+              L’appareil sera sondé sur votre Wi-Fi local puis lié automatiquement à TP-Link Tapo, Kasa LAN ou Amazon Alexa Smart Home s’il est déjà associé à votre compte (l’appairage initial Bluetooth d’un appareil neuf se fait dans l’app Tapo/Alexa).
             </p>
             {addDeviceError && (
               <p role="alert" className="text-xs text-red-700 dark:text-red-300">{addDeviceError}</p>
@@ -2354,7 +2762,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   required
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="ex. Lumière Salon ou Tapo P110"
+                  placeholder="ex. Lumière Salon, Tapo P110 ou Caméra Entrée"
                   className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                 />
               </div>
@@ -2363,12 +2771,18 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Application / Écosystème</label>
                   <select
                     value={newBrand}
-                    onChange={(e) => setNewBrand(e.target.value as DeviceBrand)}
+                    onChange={(e) => {
+                      const next = e.target.value as DeviceBrand;
+                      setNewBrand(next);
+                      if (next === 'camera') setNewCategory('camera');
+                      else if (newCategory === 'camera') setNewCategory('bulb');
+                    }}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   >
                     <option value="tapo">TP-Link Tapo</option>
                     <option value="tplink">TP-Link Kasa / Réseau</option>
                     <option value="alexa">Amazon Alexa Smart Home</option>
+                    <option value="camera">Caméra Wi-Fi (RTSP / ONVIF)</option>
                     <option value="wifi_client">Client Wi-Fi</option>
                   </select>
                 </div>
@@ -2376,11 +2790,16 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Catégorie</label>
                   <select
                     value={newCategory}
-                    onChange={(e) => setNewCategory(e.target.value as DeviceCategory)}
+                    onChange={(e) => {
+                      const next = e.target.value as DeviceCategory;
+                      setNewCategory(next);
+                      if (next === 'camera') setNewBrand('camera');
+                    }}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   >
                     <option value="bulb">Ampoule / Lumière</option>
                     <option value="plug">Prise / Interrupteur</option>
+                    <option value="camera">Caméra Wi-Fi</option>
                     <option value="sensor">Capteur T100</option>
                     <option value="echo">Enceinte Echo</option>
                     <option value="router">Routeur / Répéteur</option>
@@ -2402,7 +2821,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <input
                     value={newModel}
                     onChange={(e) => setNewModel(e.target.value)}
-                    placeholder="L530, P110, KL130..."
+                    placeholder="L530, P110, C200..."
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   />
                 </div>
@@ -2427,6 +2846,54 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   />
                 </div>
               </div>
+
+              {(newBrand === 'camera' || newCategory === 'camera') && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-3">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    <Camera className="w-3.5 h-3.5 text-sky-600 dark:text-cyan-400" />
+                    <span>Paramètres flux caméra</span>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">URL Flux RTSP</label>
+                    <input
+                      value={newStreamUrl}
+                      onChange={(e) => setNewStreamUrl(e.target.value)}
+                      placeholder="rtsp://192.168.2.x:554/stream1"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">URL Snapshot (optionnel)</label>
+                    <input
+                      value={newSnapshotUrl}
+                      onChange={(e) => setNewSnapshotUrl(e.target.value)}
+                      placeholder="http://192.168.2.x/snapshot.jpg"
+                      className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Utilisateur caméra</label>
+                      <input
+                        value={newAuthUser}
+                        onChange={(e) => setNewAuthUser(e.target.value)}
+                        placeholder="Compte caméra Tapo"
+                        className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Mot de passe caméra</label>
+                      <PasswordInput
+                        value={newAuthPass}
+                        onChange={(e) => setNewAuthPass(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bande Wi-Fi</label>
                 <select
@@ -2440,6 +2907,42 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <option value="Cloud Alexa">Cloud Alexa</option>
                 </select>
               </div>
+
+              {deviceGroups.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Assigner à des groupes (optionnel)</label>
+                  <div className="flex flex-wrap gap-2">
+                    {deviceGroups.map((grp) => {
+                      const checked = newGroups.includes(grp.name);
+                      return (
+                        <label
+                          key={grp.id}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
+                            checked
+                              ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-200'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setNewGroups((prev) =>
+                                prev.includes(grp.name)
+                                  ? prev.filter((g) => g !== grp.name)
+                                  : [...prev, grp.name]
+                              )
+                            }
+                            className="accent-sky-700"
+                          />
+                          <span>{grp.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -2455,6 +2958,397 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                 >
                   {addingDevice ? 'Synchronisation…' : 'Ajouter et synchroniser'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Edit & Adjust Device */}
+      {editModalDevice && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Modifier &amp; ajuster l’appareil
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditModalDevice(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Si vous renommez l’appareil, SysNest tente de synchroniser le nouveau nom avec votre compte TP-Link Tapo Cloud et Amazon Alexa lorsqu’ils sont liés.
+            </p>
+            {editDeviceError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{editDeviceError}</p>
+            )}
+            <form onSubmit={handleEditDeviceSubmit} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nom</label>
+                <input
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Écosystème</label>
+                  <select
+                    value={editBrand}
+                    onChange={(e) => setEditBrand(e.target.value as DeviceBrand)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="tapo">TP-Link Tapo</option>
+                    <option value="tplink">TP-Link Kasa / Réseau</option>
+                    <option value="alexa">Amazon Alexa Smart Home</option>
+                    <option value="camera">Caméra Wi-Fi (RTSP / ONVIF)</option>
+                    <option value="wifi_client">Client Wi-Fi</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Catégorie</label>
+                  <select
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value as DeviceCategory)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="bulb">Ampoule / Lumière</option>
+                    <option value="plug">Prise / Interrupteur</option>
+                    <option value="camera">Caméra Wi-Fi</option>
+                    <option value="sensor">Capteur T100</option>
+                    <option value="echo">Enceinte Echo</option>
+                    <option value="router">Routeur / Répéteur</option>
+                    <option value="client">PC / Mobile / TV</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pièce</label>
+                  <input
+                    value={editRoom}
+                    onChange={(e) => setEditRoom(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Modèle</label>
+                  <input
+                    value={editModel}
+                    onChange={(e) => setEditModel(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">IP Locale</label>
+                  <input
+                    value={editIp}
+                    onChange={(e) => setEditIp(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Adresse MAC</label>
+                  <input
+                    value={editMac}
+                    onChange={(e) => setEditMac(e.target.value)}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Bande Wi-Fi</label>
+                <select
+                  value={editBand}
+                  onChange={(e) => setEditBand(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  <option value="2.4 GHz">2.4 GHz</option>
+                  <option value="5 GHz">5 GHz</option>
+                  <option value="Ethernet">Ethernet</option>
+                  <option value="Cloud Alexa">Cloud Alexa</option>
+                </select>
+              </div>
+
+              {(editBrand === 'camera' || editCategory === 'camera') && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">URL Flux RTSP</label>
+                    <input
+                      value={editStreamUrl}
+                      onChange={(e) => setEditStreamUrl(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">URL Snapshot</label>
+                    <input
+                      value={editSnapshotUrl}
+                      onChange={(e) => setEditSnapshotUrl(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Utilisateur caméra</label>
+                      <input
+                        value={editAuthUser}
+                        onChange={(e) => setEditAuthUser(e.target.value)}
+                        className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nouveau mot de passe</label>
+                      <PasswordInput
+                        value={editAuthPass}
+                        onChange={(e) => setEditAuthPass(e.target.value)}
+                        placeholder={editModalDevice.hasAuthPass ? 'Laisser vide pour conserver' : '••••••••'}
+                        className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {deviceGroups.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Groupes assignés</label>
+                  <div className="flex flex-wrap gap-2">
+                    {deviceGroups.map((grp) => {
+                      const checked = editGroups.includes(grp.name);
+                      return (
+                        <label
+                          key={grp.id}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
+                            checked
+                              ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-200'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setEditGroups((prev) =>
+                                prev.includes(grp.name)
+                                  ? prev.filter((g) => g !== grp.name)
+                                  : [...prev, grp.name]
+                              )
+                            }
+                            className="accent-sky-700"
+                          />
+                          <span>{grp.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditModalDevice(null)}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditDevice}
+                  className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                >
+                  {savingEditDevice ? 'Enregistrement…' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Create / Edit Group */}
+      {groupModalMode && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {groupModalMode === 'edit' ? 'Modifier le groupe' : 'Créer un groupe'}
+              </h3>
+              <button
+                type="button"
+                onClick={closeGroupModal}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Regroupez vos ampoules, prises, caméras et enceintes pour les piloter en un clic. Les changements sont aussi envoyés à Amazon Alexa et TP-Link Tapo lorsque leurs comptes sont connectés et le prennent en charge.
+            </p>
+            {groupModalError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-300">{groupModalError}</p>
+            )}
+            <form onSubmit={handleSaveGroupSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Nom du groupe</label>
+                <input
+                  required
+                  maxLength={60}
+                  value={groupNameInput}
+                  onChange={(e) => setGroupNameInput(e.target.value)}
+                  placeholder="ex. Salon, Chambre, Extérieur…"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {groupModalMode === 'create' && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={groupSyncCloud}
+                    onChange={(e) => setGroupSyncCloud(e.target.checked)}
+                    className="accent-sky-700"
+                  />
+                  <span>Synchroniser automatiquement avec les comptes Alexa &amp; Tapo liés</span>
+                </label>
+              )}
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Appareils du groupe ({groupMemberIds.length})
+                  </label>
+                  <input
+                    type="search"
+                    value={groupDeviceSearch}
+                    onChange={(e) => setGroupDeviceSearch(e.target.value)}
+                    placeholder="Filtrer les appareils…"
+                    className="w-44 px-2.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                  {devices
+                    .filter((d) => {
+                      const q = groupDeviceSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        d.name.toLowerCase().includes(q) ||
+                        d.room.toLowerCase().includes(q) ||
+                        d.brand.toLowerCase().includes(q) ||
+                        d.category.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((dev) => {
+                      const checked = groupMemberIds.includes(dev.id);
+                      return (
+                        <label
+                          key={dev.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setGroupMemberIds((prev) =>
+                                  prev.includes(dev.id)
+                                    ? prev.filter((id) => id !== dev.id)
+                                    : [...prev, dev.id]
+                                )
+                              }
+                              className="accent-sky-700 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {dev.name}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                                {dev.brand.toUpperCase()} · {dev.category} · {dev.room}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[10px] font-medium shrink-0 ${
+                              dev.status === 'online'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {dev.status === 'online' ? 'En ligne' : 'Hors ligne'}
+                          </span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  {groupModalMode === 'edit' && editingGroup && (
+                    confirmDeleteGroup ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-red-700 dark:text-red-300">
+                          Supprimer ?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={deletingGroup}
+                          onClick={() => void handleDeleteGroupConfirm()}
+                          className="px-2.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                        >
+                          {deletingGroup ? 'Suppression…' : 'Confirmer'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingGroup}
+                          onClick={() => setConfirmDeleteGroup(false)}
+                          className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
+                        >
+                          Non
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteGroup(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Supprimer le groupe</span>
+                      </button>
+                    )
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={closeGroupModal}
+                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingGroup}
+                    className="px-4 py-2 text-xs font-medium bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {savingGroup
+                      ? 'Enregistrement…'
+                      : groupModalMode === 'edit'
+                        ? 'Enregistrer le groupe'
+                        : 'Créer le groupe'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

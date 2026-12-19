@@ -60,6 +60,7 @@ export interface HomeDevice {
   hasAuthPass: boolean;
   updatedAt: string;
   syncDetail?: string;
+  syncNotes?: string[];
 }
 
 export interface TelevisionDevice {
@@ -250,6 +251,12 @@ export interface DeviceGroupSummary {
   deviceIds: number[];
   alexaEntityIds: string[];
   updatedAt: string;
+}
+
+export interface GroupSyncResult {
+  ecosystem: 'alexa' | 'tapo';
+  synced: boolean;
+  detail: string;
 }
 
 export interface AlexaRemoteStatus {
