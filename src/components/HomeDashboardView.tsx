@@ -17,14 +17,18 @@ import {
   Clock3,
   CopyPlus,
   Cpu,
+  EyeOff,
   Film,
   GripVertical,
   HardDrive,
   Home,
+  Layers,
   LayoutDashboard,
+  Lightbulb,
   type LucideIcon,
   MapPin,
   Plus,
+  Power,
   Search,
   RefreshCw,
   Settings2,
@@ -81,6 +85,16 @@ interface HomeDashboardViewProps {
   phoneRelayConnected: boolean;
   onPhoneRelayStatus: (connected: boolean) => void;
   onUpdateDevice: (id: number, patch: Partial<HomeDevice>) => Promise<void>;
+  onControlDeviceGroup?: (
+    groupId: string,
+    patch: { isOn?: boolean; brightness?: number; colorTemp?: number; colorHex?: string }
+  ) => Promise<{
+    ok: boolean;
+    controlledCount: number;
+    failedCount: number;
+    errors: string[];
+    groups: DeviceGroupSummary[];
+  }>;
   onNavigate: (tab: DestinationTab) => void;
 }
 
@@ -591,6 +605,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   phoneRelayConnected,
   onPhoneRelayStatus,
   onUpdateDevice,
+  onControlDeviceGroup,
   onNavigate,
 }) => {
   const storageKey = `sysnest.home.widgets.v2.${userId}`;
@@ -602,6 +617,8 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [selectedRoom, setSelectedRoom] = useState('Tout');
   const [deviceControlError, setDeviceControlError] = useState('');
   const [controllingDeviceId, setControllingDeviceId] = useState<number | null>(null);
+  const [controllingGroupId, setControllingGroupId] = useState<string | null>(null);
+  const [groupControlFeedback, setGroupControlFeedback] = useState<{ type: 'ok' | 'warning' | 'error'; text: string } | null>(null);
   const [storageError, setStorageError] = useState('');
   const [playOn, setPlayOn] = useState<PlayOnMonitoring | null>(null);
   const [playOnError, setPlayOnError] = useState('');
@@ -814,6 +831,40 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     }
   }
 
+  async function controlGroup(group: DeviceGroupSummary, isOn: boolean) {
+    if (!onControlDeviceGroup) return;
+    setControllingGroupId(group.id);
+    setGroupControlFeedback(null);
+    setDeviceControlError('');
+    try {
+      const res = await onControlDeviceGroup(group.id, { isOn });
+      const errCount = res.failedCount || res.errors.length;
+      if (res.errors.length === 0) {
+        setGroupControlFeedback({
+          type: 'ok',
+          text: `Groupe « ${group.name} » ${isOn ? 'allumé' : 'éteint'} (${res.controlledCount}).`,
+        });
+      } else if (res.controlledCount > 0) {
+        setGroupControlFeedback({
+          type: 'warning',
+          text: `Groupe « ${group.name} » : ${res.controlledCount} mis à jour, ${errCount} en échec (${res.errors[0]}).`,
+        });
+      } else {
+        setGroupControlFeedback({
+          type: 'error',
+          text: `Groupe « ${group.name} » : échec (${res.errors[0] || 'aucune réponse'}).`,
+        });
+      }
+    } catch (cause) {
+      setGroupControlFeedback({
+        type: 'error',
+        text: cause instanceof Error ? cause.message : `Impossible de commander le groupe « ${group.name} ».`,
+      });
+    } finally {
+      setControllingGroupId(null);
+    }
+  }
+
   async function toggleAlexaSmarthomeDevice(device: AlexaSmarthomeDevice) {
     const nextPower = !(device.isOn ?? false);
     setControllingSmarthomeId(device.entityId);
@@ -890,6 +941,17 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
       device.brand === 'tplink' ||
       (device.brand === 'alexa' && (device.category === 'plug' || device.category === 'bulb'))
   );
+  const lightGroups = deviceGroups.filter((group) => {
+    if (group.controllableCount <= 0) return false;
+    if (selectedRoom !== 'Tout' && selectedRoom !== 'Serveur' && group.name !== selectedRoom) return false;
+    const query = searchQuery.trim().toLocaleLowerCase('fr');
+    if (!query) return true;
+    const memberNames = devices
+      .filter((dev) => group.deviceIds.includes(dev.id))
+      .map((dev) => dev.name)
+      .join(' ');
+    return `${group.name} ${memberNames}`.toLocaleLowerCase('fr').includes(query);
+  });
   const sortedWifiClients = [...(wifiTraffic?.devices ?? [])].sort((a, b) =>
     ((b.downloadMbps ?? 0) + (b.uploadMbps ?? 0)) - ((a.downloadMbps ?? 0) + (a.uploadMbps ?? 0))
   );
@@ -1094,6 +1156,85 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                   <div className="space-y-3">
                     <div className="flex items-center gap-2 text-xs text-slate-500"><CheckCircle2 className="h-4 w-4" /> {smartDevices.filter((device) => device.status === 'online').length} en ligne · {smartDevices.length} appareil(s)</div>
                     {deviceControlError && <WidgetError message={deviceControlError} />}
+                    {groupControlFeedback && (
+                      <p
+                        role="status"
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                          groupControlFeedback.type === 'ok'
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            : groupControlFeedback.type === 'warning'
+                              ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300'
+                              : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300'
+                        }`}
+                      >
+                        {groupControlFeedback.text}
+                      </p>
+                    )}
+                    {onControlDeviceGroup && lightGroups.length > 0 && (
+                      <div className="space-y-2 rounded-xl border border-slate-200/70 bg-slate-50/60 p-2.5 dark:border-white/10 dark:bg-white/[0.03]">
+                        <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          <Layers className="h-3 w-3 text-sky-600 dark:text-cyan-400" />
+                          <span>Groupes de lumières ({lightGroups.length})</span>
+                        </div>
+                        {lightGroups.slice(0, 6).map((group) => {
+                          const groupBusy = controllingGroupId === group.id;
+                          const groupMembers = devices.filter(
+                            (dev) =>
+                              (dev.category === 'bulb' || dev.category === 'plug') &&
+                              (group.deviceIds.includes(dev.id) ||
+                                dev.room.toLocaleLowerCase() === group.name.toLocaleLowerCase() ||
+                                dev.groups.some((g) => g.toLocaleLowerCase() === group.name.toLocaleLowerCase()))
+                          );
+                          return (
+                            <div
+                              key={group.id}
+                              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/60 pt-2 first:border-t-0 first:pt-0 dark:border-white/5"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <Lightbulb
+                                    className={`h-3.5 w-3.5 shrink-0 ${
+                                      group.activeCount > 0 ? 'text-amber-500' : 'text-slate-400'
+                                    }`}
+                                  />
+                                  <span className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
+                                    {group.name}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                    {group.activeCount}/{group.deviceCount}
+                                  </span>
+                                </div>
+                                {groupMembers.length > 0 && (
+                                  <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                                    {groupMembers.map((m) => m.name).join(' · ')}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={controllingGroupId !== null}
+                                  onClick={() => void controlGroup(group, true)}
+                                  className="inline-flex items-center gap-1 rounded-full bg-emerald-700 px-2.5 py-1 text-[10px] font-medium text-white transition hover:bg-emerald-800 disabled:opacity-45 cursor-pointer"
+                                >
+                                  <Power className="h-2.5 w-2.5" />
+                                  {groupBusy ? '…' : 'Allumer'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={controllingGroupId !== null}
+                                  onClick={() => void controlGroup(group, false)}
+                                  className="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-white px-2.5 py-1 text-[10px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-45 dark:border-white/15 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10 cursor-pointer"
+                                >
+                                  <Power className="h-2.5 w-2.5" />
+                                  Éteindre
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     {smartDevices.length ? smartDevices.slice(0, 5).map((device) => (
                       <div key={device.id} className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2 text-xs dark:border-white/5">
                         <span className="min-w-0 truncate text-slate-700 dark:text-slate-300">{device.name}<span className="ml-1 text-slate-400">{device.room}</span></span>
@@ -1128,7 +1269,23 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                     {cameras.length ? (
                       <div className="grid grid-cols-2 gap-2">
                         {cameras.slice(0, 4).map((camera) => {
-                          const useSnapshotFallback = Boolean(cameraSnapshotFallback[camera.id]);
+                          const activeStreamIndex = cameras
+                            .slice(0, 4)
+                            .filter((c) => !c.privacyMode)
+                            .findIndex((c) => c.id === camera.id);
+                          const useSnapshotFallback =
+                            Boolean(cameraSnapshotFallback[camera.id]) || activeStreamIndex >= 2;
+                          if (camera.privacyMode) {
+                            return (
+                              <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
+                                <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-950/95 px-2 text-center">
+                                  <EyeOff className="h-5 w-5 text-amber-400" />
+                                  <span className="text-[10px] font-medium text-amber-200">Mode privé · OFF</span>
+                                </div>
+                                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 p-2 text-[11px] font-medium text-white">{camera.name}</span>
+                              </button>
+                            );
+                          }
                           return (
                             <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
                               <img

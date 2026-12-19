@@ -207,7 +207,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   // Discovery & Tapo sync state
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<NetworkScanSummary | null>(null);
-  const [syncMessage, setSyncMessage] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [syncMessage, setSyncMessage] = useState<{ type: 'ok' | 'warning' | 'error'; text: string } | null>(null);
   const [syncingGroups, setSyncingGroups] = useState(false);
   const [controllingGroupId, setControllingGroupId] = useState<string | null>(null);
   const [syncingRoutines, setSyncingRoutines] = useState(false);
@@ -666,13 +666,23 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setSyncMessage(null);
     try {
       const res = await onControlDeviceGroup(group.id, patch);
-      setSyncMessage({
-        type: res.errors.length > 0 && res.controlledCount === 0 ? 'error' : 'ok',
-        text:
-          res.errors.length > 0
-            ? `Groupe « ${group.name} » : ${res.controlledCount} mis à jour, remarque(s) : ${res.errors[0]}`
-            : `Groupe « ${group.name} » mis à jour (${res.controlledCount} appareil(s)).`,
-      });
+      const errCount = res.failedCount || res.errors.length;
+      if (res.errors.length === 0) {
+        setSyncMessage({
+          type: 'ok',
+          text: `Groupe « ${group.name} » mis à jour (${res.controlledCount} appareil(s)).`,
+        });
+      } else if (res.controlledCount > 0) {
+        setSyncMessage({
+          type: 'warning',
+          text: `Groupe « ${group.name} » : ${res.controlledCount} mis à jour, ${errCount} en échec — ${res.errors.join(' · ')}`,
+        });
+      } else {
+        setSyncMessage({
+          type: 'error',
+          text: `Groupe « ${group.name} » : échec (${errCount}) — ${res.errors.join(' · ')}`,
+        });
+      }
     } catch (err) {
       setSyncMessage({
         type: 'error',
@@ -904,7 +914,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             className={`flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border text-xs ${
               syncMessage.type === 'ok'
                 ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
-                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
+                : syncMessage.type === 'warning'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300'
+                  : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300'
             }`}
           >
             {syncMessage.type === 'ok' ? (
@@ -999,8 +1011,21 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         }}
         onClearSelection={() => setSelectedDeviceIds([])}
         onDeleteSelected={async () => {
-          await onBulkDeleteDevices(selectedDeviceIds);
-          setSelectedDeviceIds([]);
+          const idsToDelete = [...selectedDeviceIds];
+          if (idsToDelete.length === 0) return;
+          setSyncMessage(null);
+          try {
+            await onBulkDeleteDevices(idsToDelete);
+            setSelectedDeviceIds([]);
+            setSyncMessage({
+              type: 'ok',
+              text: `${idsToDelete.length} appareil(s) supprimé(s).`,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Échec de la suppression de la sélection.';
+            setSyncMessage({ type: 'error', text: msg });
+            throw err;
+          }
         }}
       />
 
@@ -1043,6 +1068,15 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                     : group.ecosystem === 'home_assistant'
                       ? 'Home Assistant'
                       : 'Local';
+              const memberDevices = devices.filter(
+                (dev) =>
+                  group.deviceIds.includes(dev.id) ||
+                  dev.room.toLocaleLowerCase() === group.name.toLocaleLowerCase() ||
+                  dev.groups.some((g) => g.toLocaleLowerCase() === group.name.toLocaleLowerCase())
+              );
+              const lightMembers = memberDevices.filter((dev) => dev.category === 'bulb' || dev.category === 'plug');
+              const displayMembers = lightMembers.length > 0 ? lightMembers : memberDevices;
+              const hasBulbs = memberDevices.some((dev) => dev.category === 'bulb');
               return (
                 <div
                   key={group.id}
@@ -1059,6 +1093,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                       className="text-left min-w-0 cursor-pointer group"
                     >
                       <div className="flex items-center gap-2">
+                        {hasBulbs && (
+                          <Lightbulb
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              group.activeCount > 0 ? 'text-amber-500' : 'text-slate-400'
+                            }`}
+                          />
+                        )}
                         <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-sky-700 dark:group-hover:text-cyan-300 truncate">
                           {group.name}
                         </span>
@@ -1076,20 +1117,55 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         type="button"
                         disabled={isGroupBusy || group.controllableCount === 0}
                         onClick={() => void handleGroupControlClick(group, { isOn: true })}
-                        className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer"
                       >
-                        Allumer
+                        <Power className="w-3 h-3" />
+                        <span>{isGroupBusy ? '…' : 'Allumer'}</span>
                       </button>
                       <button
                         type="button"
                         disabled={isGroupBusy || group.controllableCount === 0}
                         onClick={() => void handleGroupControlClick(group, { isOn: false })}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer"
                       >
-                        Éteindre
+                        <Power className="w-3 h-3" />
+                        <span>Éteindre</span>
                       </button>
                     </div>
                   </div>
+
+                  {displayMembers.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {displayMembers.slice(0, 6).map((member) => (
+                        <span
+                          key={member.id}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] ${
+                            member.status === 'offline'
+                              ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900 text-slate-400'
+                              : member.isOn
+                                ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                              member.status === 'offline'
+                                ? 'bg-slate-400'
+                                : member.isOn
+                                  ? 'bg-amber-500'
+                                  : 'bg-slate-300 dark:bg-slate-600'
+                            }`}
+                          />
+                          <span className="truncate max-w-[140px]">{member.name}</span>
+                        </span>
+                      ))}
+                      {displayMembers.length > 6 && (
+                        <span className="rounded-md bg-slate-200/70 dark:bg-slate-800 px-2 py-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          +{displayMembers.length - 6}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {group.controllableCount > 0 && (
                     <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">

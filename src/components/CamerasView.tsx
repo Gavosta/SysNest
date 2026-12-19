@@ -125,6 +125,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [recordingBusy, setRecordingBusy] = useState(false);
   const [playingRecordingId, setPlayingRecordingId] = useState<number | null>(null);
   const previousRecordingStatuses = useRef(new Map<number, CameraRecording['status']>());
+  const recordingPollInFlightRef = useRef(false);
 
   // Add camera modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -152,33 +153,41 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [defPass, setDefPass] = useState('');
   const [syncing, setSyncing] = useState(false);
 
-  const loadRecordingState = useCallback(async () => {
-    const updated = await apiFetch<CameraRecordingState>('/api/cameras/recordings', token);
-    const previous = previousRecordingStatuses.current;
-    const finished = updated.recordings.filter(
-      (recording) =>
-        recording.status === 'complete' &&
-        previous.get(recording.id) === 'recording'
-    );
-    const failed = updated.recordings.filter(
-      (recording) =>
-        (recording.status === 'error' || recording.status === 'interrupted') &&
-        previous.get(recording.id) === 'recording'
-    );
-    if (finished.length > 0) {
-      setRecordingMessage(
-        `Enregistrement terminé : ${finished.map((recording) => recording.cameraName).join(', ')}.`
+  const loadRecordingState = useCallback(async (force = false) => {
+    if (recordingPollInFlightRef.current && !force) return;
+    recordingPollInFlightRef.current = true;
+    try {
+      const updated = await apiFetch<CameraRecordingState>('/api/cameras/recordings', token, {
+        timeoutMs: 15_000,
+      });
+      const previous = previousRecordingStatuses.current;
+      const finished = updated.recordings.filter(
+        (recording) =>
+          recording.status === 'complete' &&
+          previous.get(recording.id) === 'recording'
       );
-    }
-    previousRecordingStatuses.current = new Map(
-      updated.recordings.map((recording) => [recording.id, recording.status])
-    );
-    setRecordingState(updated);
-    setStorageMount(updated.storageMount);
-    if (failed.length > 0) {
-      setRecordingError(
-        failed.map((recording) => `${recording.cameraName} : ${recording.error || 'enregistrement interrompu'}`).join(' · ')
+      const failed = updated.recordings.filter(
+        (recording) =>
+          (recording.status === 'error' || recording.status === 'interrupted') &&
+          previous.get(recording.id) === 'recording'
       );
+      if (finished.length > 0) {
+        setRecordingMessage(
+          `Enregistrement terminé : ${finished.map((recording) => recording.cameraName).join(', ')}.`
+        );
+      }
+      previousRecordingStatuses.current = new Map(
+        updated.recordings.map((recording) => [recording.id, recording.status])
+      );
+      setRecordingState(updated);
+      setStorageMount(updated.storageMount);
+      if (failed.length > 0) {
+        setRecordingError(
+          failed.map((recording) => `${recording.cameraName} : ${recording.error || 'enregistrement interrompu'}`).join(' · ')
+        );
+      }
+    } finally {
+      recordingPollInFlightRef.current = false;
     }
   }, [token]);
 
@@ -309,12 +318,28 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     };
   }, [loadingCameraIds]);
 
+  const mjpegLiveCameraIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const cam of cameras) {
+      if (ids.size >= 2) break;
+      if (
+        visibleCameraIds.has(cam.id) &&
+        !cam.privacyMode &&
+        !livePausedIds[cam.id] &&
+        !liveFallbackIds[cam.id]
+      ) {
+        ids.add(cam.id);
+      }
+    }
+    return ids;
+  }, [cameras, visibleCameraIds, livePausedIds, liveFallbackIds]);
+
   const hasLiveSnapshotPolling = cameras.some(
     (cam) =>
       visibleCameraIds.has(cam.id) &&
       !cam.privacyMode &&
       !livePausedIds[cam.id] &&
-      Boolean(liveFallbackIds[cam.id]) &&
+      !mjpegLiveCameraIds.has(cam.id) &&
       !liveErrorIds[cam.id]
   );
 
@@ -322,7 +347,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     if (!hasLiveSnapshotPolling) return;
     const timer = window.setInterval(() => {
       setLiveSnapTick(Date.now());
-    }, 2000);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [hasLiveSnapshotPolling]);
 
@@ -589,6 +614,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       const updated = await apiFetch<CameraRecordingState>('/api/cameras/recordings/storage', token, {
         method: 'PUT',
         body: JSON.stringify({ mount: storageMount }),
+        timeoutMs: 15_000,
       });
       setRecordingState(updated);
       setStorageMount(updated.storageMount);
@@ -610,17 +636,22 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     setRecordingMessage('');
     try {
       const results = await Promise.all(selectedCamIds.map(async (cameraId) => {
+        const cam = cameras.find((camera) => camera.id === cameraId);
+        const cameraName = cam?.name || `Caméra ${cameraId}`;
+        if (cam?.privacyMode) {
+          return `${cameraName} : caméra en mode privé (OFF). Désactivez le mode privé avant d’enregistrer.`;
+        }
         try {
           await apiFetch<CameraRecording>(`/api/cameras/${cameraId}/recording`, token, {
             method: 'POST',
+            timeoutMs: 25_000,
           });
           return null;
         } catch (error) {
-          const cameraName = cameras.find((camera) => camera.id === cameraId)?.name || `Caméra ${cameraId}`;
           return `${cameraName} : ${error instanceof Error ? error.message : 'démarrage impossible'}`;
         }
       }));
-      await loadRecordingState();
+      await loadRecordingState(true).catch(() => {});
       const failures = results.filter((result): result is string => result !== null);
       if (failures.length > 0) {
         setRecordingError(failures.join(' · '));
@@ -640,8 +671,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     try {
       const stopped = await apiFetch<CameraRecording>(`/api/cameras/${cameraId}/recording`, token, {
         method: 'DELETE',
+        timeoutMs: 15_000,
       });
-      await loadRecordingState();
+      await loadRecordingState(true).catch(() => {});
       setRecordingMessage(
         stopped.status === 'complete'
           ? `Vidéo enregistrée : ${stopped.fileName} (${formatBytes(stopped.sizeBytes)}).`
@@ -658,10 +690,13 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     setRecordingBusy(true);
     setRecordingError('');
     try {
-      await apiFetch(`/api/camera-recordings/${recording.id}`, token, { method: 'DELETE' });
+      await apiFetch(`/api/camera-recordings/${recording.id}`, token, {
+        method: 'DELETE',
+        timeoutMs: 15_000,
+      });
       if (playingRecordingId === recording.id) setPlayingRecordingId(null);
       setConfirmingDeleteRecordingId(null);
-      await loadRecordingState();
+      await loadRecordingState(true).catch(() => {});
       setRecordingMessage(`${recording.fileName} supprimé.`);
     } catch (error) {
       setRecordingError(error instanceof Error ? error.message : 'Impossible de supprimer cette vidéo.');
@@ -983,8 +1018,28 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         }}
         onClearSelection={() => setSelectedCamIds([])}
         onDeleteSelected={async () => {
-          await onBulkDeleteDevices(selectedCamIds);
-          setSelectedCamIds([]);
+          const idsToDelete = [...selectedCamIds];
+          if (idsToDelete.length === 0) return;
+          setLivePausedIds((prev) => {
+            const next = { ...prev };
+            idsToDelete.forEach((id) => {
+              next[id] = true;
+            });
+            return next;
+          });
+          setNotice(null);
+          try {
+            await onBulkDeleteDevices(idsToDelete);
+            setSelectedCamIds([]);
+            setNotice({
+              type: 'ok',
+              text: `${idsToDelete.length} caméra(s) supprimée(s).`,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Échec de la suppression des caméras sélectionnées.';
+            setNotice({ type: 'error', text: msg });
+            throw err;
+          }
         }}
       />
 
@@ -1002,7 +1057,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {cameras.map((cam) => {
             const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id] && !cam.privacyMode;
-            const usingSnapshotFallback = Boolean(liveFallbackIds[cam.id]);
+            const usingSnapshotFallback = Boolean(liveFallbackIds[cam.id]) || !mjpegLiveCameraIds.has(cam.id);
             const streamNonce = liveNonceIds[cam.id] || 0;
             const imgSrc = cam.privacyMode
               ? ''
@@ -1108,10 +1163,10 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       <EyeOff className="w-8 h-8 text-amber-400" />
                       <div className="space-y-1">
                         <p className="text-sm font-semibold text-amber-200">
-                          Mode privé actif
+                          Mode privé actif · OFF
                         </p>
                         <p className="text-[11px] text-slate-300 max-w-xs">
-                          L’objectif et le flux vidéo de cette caméra sont actuellement masqués.
+                          Caméra éteinte : l’objectif, le flux vidéo et les captures sont coupés.
                         </p>
                       </div>
                       <button
@@ -1154,7 +1209,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       </div>
                     </div>
                     <span className={`text-[11px] font-mono ${cam.privacyMode ? 'text-amber-300' : 'text-emerald-300'}`}>
-                      {cam.privacyMode ? 'Mode privé' : isLive && !liveErrorIds[cam.id] ? 'Vidéo en direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
+                      {cam.privacyMode ? 'Mode privé · OFF' : isLive && !liveErrorIds[cam.id] ? 'Vidéo en direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
                     </span>
                   </div>
                 </div>
@@ -1255,8 +1310,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
+                        disabled={cam.privacyMode}
                         onClick={() => takeSnapshot(cam)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-900 dark:text-slate-100 text-xs font-medium rounded-lg transition-colors cursor-pointer"
                       >
                         <Camera className="w-3.5 h-3.5" />
                         Capture

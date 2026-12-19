@@ -21,7 +21,9 @@ import {
 } from './server/db.ts';
 import { getGigaHubWifiTraffic } from './server/gigaHub.ts';
 import {
+  CameraPrivacyModeError,
   deleteCameraRecording,
+  forceStopCameraRecording,
   getCameraRecordingFilePath,
   getCameraRecordingState,
   initializeCameraRecordingService,
@@ -2174,18 +2176,29 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   const hasColor = Boolean(colorPatch);
   const hasPrivacyChange = typeof req.body?.privacyMode === 'boolean';
 
-  const isOn = typeof req.body?.isOn === 'boolean'
-    ? (req.body.isOn ? 1 : 0)
-    : (hasBrightness || hasColorTemp || hasColor)
-      ? 1
-      : Number(existing.is_on);
+  const isCameraDevice = existing.brand === 'camera';
+  const cameraPowerToggle = isCameraDevice && !hasPrivacyChange && typeof req.body?.isOn === 'boolean';
+  const effectiveHasPrivacyChange = hasPrivacyChange || cameraPowerToggle;
+  const effectivePrivacyValue = hasPrivacyChange
+    ? Boolean(req.body.privacyMode)
+    : cameraPowerToggle
+      ? !req.body.isOn
+      : Boolean(existing.privacy_mode);
+
+  const isOn = isCameraDevice && effectiveHasPrivacyChange
+    ? (effectivePrivacyValue ? 0 : 1)
+    : typeof req.body?.isOn === 'boolean'
+      ? (req.body.isOn ? 1 : 0)
+      : (hasBrightness || hasColorTemp || hasColor)
+        ? 1
+        : Number(existing.is_on);
   const brightness = hasBrightness ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : Number(existing.brightness);
   const colorTemp = hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : Number(existing.color_temp);
   const colorHex = colorPatch ? colorPatch.hex : hasColorTemp ? '' : String(existing.color_hex || '');
   const hue = colorPatch ? colorPatch.hue : hasColorTemp ? null : (existing.hue === null || existing.hue === undefined ? null : Number(existing.hue));
   const saturation = colorPatch ? colorPatch.saturation : hasColorTemp ? null : (existing.saturation === null || existing.saturation === undefined ? null : Number(existing.saturation));
   const motionEnabled = typeof req.body?.motionEnabled === 'boolean' ? (req.body.motionEnabled ? 1 : 0) : Number(existing.motion_enabled);
-  const privacyMode = hasPrivacyChange ? (req.body.privacyMode ? 1 : 0) : Number(existing.privacy_mode || 0);
+  const privacyMode = effectiveHasPrivacyChange ? (effectivePrivacyValue ? 1 : 0) : Number(existing.privacy_mode || 0);
   const nightMode = typeof req.body?.nightMode === 'boolean' ? (req.body.nightMode ? 1 : 0) : Number(existing.night_mode);
   const ptzPan = typeof req.body?.ptzPan === 'number' ? Math.max(-180, Math.min(180, Math.round(req.body.ptzPan))) : Number(existing.ptz_pan);
   const ptzTilt = typeof req.body?.ptzTilt === 'number' ? Math.max(-45, Math.min(45, Math.round(req.body.ptzTilt))) : Number(existing.ptz_tilt);
@@ -2202,7 +2215,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     powerWatts = isOn ? (powerWatts > 1 ? powerWatts : 45.0) : 0.4;
   }
 
-  if (hasPrivacyChange && existing.brand === 'camera') {
+  if (effectiveHasPrivacyChange && isCameraDevice) {
     const cfg = db.prepare('SELECT tapo_email, tapo_password, camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
       tapo_email: string;
       tapo_password: string;
@@ -2220,7 +2233,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
         authPass: authPass || cfg?.camera_default_pass || '',
         tapoEmail: cfg?.tapo_email || '',
         tapoPassword: cfg?.tapo_password || '',
-        privacyMode: Boolean(req.body.privacyMode),
+        privacyMode: effectivePrivacyValue,
       });
       if (!privRes.applied) {
         res.status(502).json({ error: privRes.detail || 'Impossible de modifier le mode privé de la caméra.' });
@@ -2317,16 +2330,17 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   );
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
-  if (hasPrivacyChange && updated.privacyMode) {
+  if (effectiveHasPrivacyChange && updated.privacyMode) {
     abortCameraStreams(id);
+    forceStopCameraRecording(id);
   }
   broadcastEvent('device:updated', updated);
   logActivity(
     req.user!.username,
     req.user!.clientPlatform,
     updated.brand === 'camera' ? 'Caméras' : 'Domotique',
-    hasPrivacyChange
-      ? `Caméra ${updated.name} : mode privé ${updated.privacyMode ? 'activé' : 'désactivé'}.`
+    effectiveHasPrivacyChange && isCameraDevice
+      ? `Caméra ${updated.name} : mode privé ${updated.privacyMode ? 'activé (OFF)' : 'désactivé (ON)'}.`
       : `Mise à jour de ${updated.name} (${updated.isOn ? 'Actif' : 'Arrêt'}${updated.colorHex ? ` · ${updated.colorHex}` : ''}).`
   );
   res.json(updated);
@@ -2374,6 +2388,7 @@ app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => 
     return;
   }
   abortCameraStreams(id);
+  forceStopCameraRecording(id);
   db.prepare('DELETE FROM devices WHERE id = ?').run(id);
   broadcastEvent('device:deleted', { id });
   logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `Appareil retiré : ${existing.name}.`);
@@ -2395,6 +2410,7 @@ app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, re
   }
   for (const targetId of targetIds) {
     abortCameraStreams(targetId);
+    forceStopCameraRecording(targetId);
   }
   const delPlaceholders = targetIds.map(() => '?').join(', ');
   db.prepare(`DELETE FROM devices WHERE id IN (${delPlaceholders})`).run(...targetIds);
@@ -2408,6 +2424,10 @@ app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, r
   const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
   if (!cam) {
     res.status(404).json({ error: 'Caméra introuvable.' });
+    return;
+  }
+  if (Number(cam.privacy_mode || 0) === 1) {
+    res.status(423).json({ error: 'Caméra en mode privé (OFF) — capture désactivée.' });
     return;
   }
   const mapped = mapDeviceRow(cam);
@@ -2442,8 +2462,13 @@ app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
       const realPrivacy = await readTapoLocalCameraPrivacy(ip, password).catch(() => null);
       if (realPrivacy === null) return;
       const nextVal = realPrivacy ? 1 : 0;
-      if (Number(cam.privacy_mode || 0) !== nextVal) {
-        db.prepare("UPDATE devices SET privacy_mode = ?, updated_at = datetime('now') WHERE id = ?").run(nextVal, id);
+      const nextIsOn = realPrivacy ? 0 : 1;
+      if (Number(cam.privacy_mode || 0) !== nextVal || Number(cam.is_on ?? 1) !== nextIsOn) {
+        db.prepare("UPDATE devices SET privacy_mode = ?, is_on = ?, updated_at = datetime('now') WHERE id = ?").run(nextVal, nextIsOn, id);
+        if (realPrivacy) {
+          abortCameraStreams(id);
+          forceStopCameraRecording(id);
+        }
         const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
         broadcastEvent('device:updated', updated);
         updatedIds.push(id);
@@ -2459,6 +2484,10 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
   const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
   if (!cam) {
     res.status(404).json({ error: 'Caméra introuvable.' });
+    return;
+  }
+  if (Number(cam.privacy_mode || 0) === 1) {
+    res.status(423).json({ error: 'Caméra en mode privé (OFF) — flux vidéo coupé.' });
     return;
   }
   const cfg = db.prepare('SELECT camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
@@ -2493,6 +2522,10 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
     res.status(404).json({ error: 'Caméra introuvable.' });
     return;
   }
+  if (Number(cam.privacy_mode || 0) === 1) {
+    res.status(423).json({ error: 'Caméra en mode privé (OFF) — flux vidéo coupé.' });
+    return;
+  }
 
   const ipAddress = String(cam.ip_address || '');
   const configuredStreamUrl = String(cam.stream_url || '');
@@ -2521,7 +2554,17 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
       pollingTimer = null;
     }
     if (activeChild && !activeChild.killed) {
-      activeChild.kill('SIGTERM');
+      const childToKill = activeChild;
+      childToKill.kill('SIGTERM');
+      setTimeout(() => {
+        if (childToKill.exitCode === null && childToKill.signalCode === null) {
+          try {
+            childToKill.kill('SIGKILL');
+          } catch {
+            // Best-effort hard kill
+          }
+        }
+      }, 2_000).unref();
     }
     if (!res.writableEnded) {
       res.end();
@@ -2787,7 +2830,8 @@ app.post('/api/cameras/:id/recording', requireAuth, requireAdmin, async (req, re
   try {
     res.status(201).json(await startCameraRecording(cameraId));
   } catch (error) {
-    res.status(409).json({
+    const status = error instanceof CameraPrivacyModeError ? 423 : 409;
+    res.status(status).json({
       error: error instanceof Error ? error.message : 'Impossible de démarrer cet enregistrement.',
     });
   }
@@ -3883,6 +3927,7 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
             model: String(row.model || ''),
             tapoEmail: cfg?.tapo_email || '',
             tapoPassword: cfg?.tapo_password || '',
+            skipAlexaFallback: alexaGroupHandled,
             patch: devPatch,
           });
           ok = ctrl.applied;

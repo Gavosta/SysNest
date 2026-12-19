@@ -11,7 +11,16 @@ const RECORDINGS_DIRECTORY = path.join('SysNest', 'Camera recordings');
 const MAX_RECORDING_MS = 10 * 60 * 1000;
 const STARTUP_TIMEOUT_MS = 15 * 1000;
 const STOP_TIMEOUT_MS = 5 * 1000;
+const KILL_TIMEOUT_MS = 3 * 1000;
+const DISK_CACHE_TTL_MS = 10 * 1000;
 const MIN_FREE_BYTES = 100 * 1024 * 1024;
+
+export class CameraPrivacyModeError extends Error {
+  constructor(message = 'Cette caméra est en mode privé (OFF). Désactivez le mode privé avant d’enregistrer.') {
+    super(message);
+    this.name = 'CameraPrivacyModeError';
+  }
+}
 
 interface RecordingRow {
   id: number;
@@ -35,12 +44,15 @@ interface ActiveRecording {
   finalized: boolean;
   autoStopTimer: NodeJS.Timeout | null;
   forceStopTimer: NodeJS.Timeout | null;
+  killTimer: NodeJS.Timeout | null;
   done: Promise<void>;
   resolveDone: () => void;
 }
 
 const activeRecordings = new Map<number, ActiveRecording>();
 let recordingNotifier: ((recording: ReturnType<typeof toRecordingPayload>) => void) | null = null;
+let cachedDisks: Array<DiskUsage & { writable: boolean }> | null = null;
+let cachedDisksAt = 0;
 
 process.once('exit', () => {
   for (const session of activeRecordings.values()) {
@@ -115,6 +127,7 @@ function finalizeRecording(id: number, session: ActiveRecording, exitCode: numbe
   session.finalized = true;
   if (session.autoStopTimer) clearTimeout(session.autoStopTimer);
   if (session.forceStopTimer) clearTimeout(session.forceStopTimer);
+  if (session.killTimer) clearTimeout(session.killTimer);
   activeRecordings.delete(session.cameraId);
 
   const sizeBytes = fs.existsSync(session.filePath) ? fs.statSync(session.filePath).size : 0;
@@ -143,8 +156,29 @@ function requestStop(session: ActiveRecording): void {
     session.child.kill('SIGTERM');
   }
   session.forceStopTimer = setTimeout(() => {
-    if (!session.finalized) session.child.kill('SIGTERM');
+    if (!session.finalized) {
+      try {
+        session.child.kill('SIGTERM');
+      } catch {
+        // Best-effort termination
+      }
+      session.killTimer = setTimeout(() => {
+        if (!session.finalized) {
+          try {
+            session.child.kill('SIGKILL');
+          } catch {
+            // Best-effort hard kill
+          }
+        }
+      }, KILL_TIMEOUT_MS);
+    }
   }, STOP_TIMEOUT_MS);
+}
+
+export function forceStopCameraRecording(cameraId: number): void {
+  const session = activeRecordings.get(cameraId);
+  if (!session || session.finalized) return;
+  requestStop(session);
 }
 
 export function initializeCameraRecordingService(): void {
@@ -162,7 +196,27 @@ export function setCameraRecordingNotifier(
   recordingNotifier = notifier;
 }
 
-export function getCameraRecordingState() {
+function getCachedDisks(forceRefresh = false): Array<DiskUsage & { writable: boolean }> {
+  const now = Date.now();
+  if (!forceRefresh && cachedDisks && now - cachedDisksAt < DISK_CACHE_TTL_MS) {
+    return cachedDisks;
+  }
+  const next = readDiskUsage().map((disk) => {
+    let writable = false;
+    try {
+      fs.accessSync(disk.mount, fs.constants.W_OK);
+      writable = true;
+    } catch {
+      writable = false;
+    }
+    return { ...disk, writable };
+  });
+  cachedDisks = next;
+  cachedDisksAt = now;
+  return next;
+}
+
+export function getCameraRecordingState(forceDiskRefresh = false) {
   const config = db.prepare('SELECT storage_mount FROM camera_recording_config WHERE id = 1').get() as
     | { storage_mount: string }
     | undefined;
@@ -172,16 +226,7 @@ export function getCameraRecordingState() {
     LIMIT 100
   `).all() as RecordingRow[];
   return {
-    disks: readDiskUsage().map((disk) => {
-      let writable = false;
-      try {
-        fs.accessSync(disk.mount, fs.constants.W_OK);
-        writable = true;
-      } catch {
-        writable = false;
-      }
-      return { ...disk, writable };
-    }),
+    disks: getCachedDisks(forceDiskRefresh),
     storageMount: config?.storage_mount || '',
     recordings: recordings.map(toRecordingPayload),
   };
@@ -191,6 +236,7 @@ export function setCameraRecordingStorage(mount: string): void {
   if (typeof mount !== 'string' || !mount.trim()) {
     throw new Error('Choisissez un disque de destination.');
   }
+  cachedDisks = null;
   findStorageDisk(mount);
   db.prepare(`
     INSERT INTO camera_recording_config (id, storage_mount, updated_at)
@@ -216,7 +262,7 @@ export async function startCameraRecording(cameraId: number) {
   }
 
   const camera = db.prepare(`
-    SELECT d.id, d.name, d.ip_address, d.stream_url, d.auth_user, d.auth_pass,
+    SELECT d.id, d.name, d.ip_address, d.stream_url, d.auth_user, d.auth_pass, d.privacy_mode,
            i.camera_default_user, i.camera_default_pass
     FROM devices d
     LEFT JOIN integrations_config i ON i.id = 1
@@ -228,10 +274,14 @@ export async function startCameraRecording(cameraId: number) {
     stream_url: string;
     auth_user: string;
     auth_pass: string;
+    privacy_mode: number;
     camera_default_user: string | null;
     camera_default_pass: string | null;
   } | undefined;
   if (!camera) throw new Error('Caméra introuvable.');
+  if (Number(camera.privacy_mode || 0) === 1) {
+    throw new CameraPrivacyModeError();
+  }
   if (!camera.stream_url.startsWith('rtsp://')) {
     throw new Error('Cette caméra n’a pas de flux vidéo RTSP configuré.');
   }
@@ -296,6 +346,7 @@ export async function startCameraRecording(cameraId: number) {
     finalized: false,
     autoStopTimer: null,
     forceStopTimer: null,
+    killTimer: null,
     done,
     resolveDone,
   };
@@ -303,21 +354,21 @@ export async function startCameraRecording(cameraId: number) {
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let startupTimer: NodeJS.Timeout | null = null;
+    let startupTimer: NodeJS.Timeout | null = setTimeout(() => {
+      rejectStartup('Aucune image vidéo reçue. Vérifiez le Compte caméra/RTSP et la connexion locale.');
+      requestStop(session);
+    }, STARTUP_TIMEOUT_MS);
     let progressBuffer = '';
     const rejectStartup = (message: string) => {
       if (settled) return;
       settled = true;
       if (startupTimer) clearTimeout(startupTimer);
+      startupTimer = null;
       reject(new Error(message));
     };
 
     child.once('spawn', () => {
       session.autoStopTimer = setTimeout(() => requestStop(session), MAX_RECORDING_MS);
-      startupTimer = setTimeout(() => {
-        rejectStartup('Aucune image vidéo reçue. Vérifiez le Compte caméra/RTSP et la connexion locale.');
-        requestStop(session);
-      }, STARTUP_TIMEOUT_MS);
     });
     child.stdout.on('data', (chunk: Buffer) => {
       progressBuffer = `${progressBuffer}${chunk.toString('utf8')}`.slice(-512);

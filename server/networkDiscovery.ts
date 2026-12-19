@@ -52,6 +52,55 @@ function md5Buf(data: string | Buffer): Buffer {
   return crypto.createHash('md5').update(data).digest();
 }
 
+function klapHttpPost(
+  deviceIp: string,
+  reqPath: string,
+  body: Buffer,
+  options: { contentType?: string; cookie?: string; timeoutMs?: number } = {}
+): Promise<{ status: number; body: Buffer; setCookie: string }> {
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string | number> = {
+      Host: deviceIp,
+      'Content-Length': body.length,
+      Connection: 'close',
+    };
+    if (options.contentType) {
+      headers['Content-Type'] = options.contentType;
+    }
+    if (options.cookie) {
+      headers.Cookie = options.cookie;
+    }
+    const req = http.request(
+      {
+        hostname: deviceIp,
+        port: 80,
+        path: reqPath,
+        method: 'POST',
+        headers,
+        timeout: options.timeoutMs ?? 2_500,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const rawCookie = res.headers['set-cookie']?.[0] || '';
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks),
+            setCookie: rawCookie ? rawCookie.split(';')[0] : '',
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('Délai local Tapo expiré'));
+    });
+    req.write(body);
+    req.end();
+  });
+}
+
 function createKlapClient(
   deviceIp: string,
   localSeed: Buffer,
@@ -75,19 +124,15 @@ function createKlapClient(
     const signature = sha256Buf(Buffer.concat([sig, seqBuf, ciphertext]));
     const payload = Buffer.concat([signature, ciphertext]);
 
-    const res = await fetch(`http://${deviceIp}/app/request?seq=${seq}`, {
-      method: 'POST',
-      headers: {
-        Cookie: sessionCookie,
-        'Content-Type': 'application/octet-stream',
-      },
-      body: new Uint8Array(payload),
-      signal: AbortSignal.timeout(2_500),
+    const res = await klapHttpPost(deviceIp, `/app/request?seq=${seq}`, payload, {
+      contentType: 'application/octet-stream',
+      cookie: sessionCookie,
+      timeoutMs: 2_500,
     });
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(`KLAP request HTTP ${res.status}`);
     }
-    const respBytes = Buffer.from(await res.arrayBuffer());
+    const respBytes = res.body;
     const decipher = crypto.createDecipheriv('aes-128-cbc', key, reqIv);
     const decryptedText = Buffer.concat([decipher.update(respBytes.subarray(32)), decipher.final()]).toString('utf8');
     const parsed = JSON.parse(decryptedText) as { error_code?: number; result?: Record<string, unknown> };
@@ -115,10 +160,10 @@ function createKlapClient(
     setHSL: async (hue: number, sat: number, lum: number) => {
       const normHue = ((Math.round(hue) % 360) + 360) % 360;
       const normSat = Math.max(0, Math.min(100, Math.round(sat)));
-      const normLum = Math.max(0, Math.min(100, Math.round(lum)));
+      const normLum = Math.max(1, Math.min(100, Math.round(lum)));
       await send({
         method: 'set_device_info',
-        params: { hue: normHue, saturation: normSat, brightness: Math.max(1, normLum), color_temp: 0 },
+        params: { hue: normHue, saturation: normSat, brightness: normLum, color_temp: 0 },
       });
     },
     getDeviceInfo: async () => send({ method: 'get_device_info' }),
@@ -128,23 +173,28 @@ function createKlapClient(
 
 async function loginTapoKlapUnified(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
   const localSeed = crypto.randomBytes(16);
-  const res1 = await fetch(`http://${deviceIp}/app/handshake1`, {
-    method: 'POST',
-    body: new Uint8Array(localSeed),
-    signal: AbortSignal.timeout(2_500),
+  let res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
+    contentType: 'application/octet-stream',
+    timeoutMs: 2_500,
   });
+  // Some Tapo L535/Matter firmwares reject unexpected Content-Type headers on handshake1 with HTTP 400
+  if (res1.status === 400) {
+    res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
+      timeoutMs: 2_500,
+    });
+  }
   if (res1.status === 404) {
     throw new Error('Klap protocol not supported');
   }
-  if (!res1.ok) {
-    throw new Error(`handshake1 failed: HTTP ${res1.status}`);
+  if (res1.status < 200 || res1.status >= 300) {
+    const snippet = res1.body.toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 80);
+    throw new Error(`handshake1 failed: HTTP ${res1.status}${snippet ? ` (${snippet})` : ''}`);
   }
-  const respBytes = Buffer.from(await res1.arrayBuffer());
+  const respBytes = res1.body;
   if (respBytes.length < 48) {
     throw new Error('handshake1 invalid response length');
   }
-  const rawSetCookie = res1.headers.get('set-cookie') || '';
-  const sessionCookie = rawSetCookie ? rawSetCookie.split(';')[0] : '';
+  const sessionCookie = res1.setCookie;
   const remoteSeed = respBytes.subarray(0, 16);
   const serverHash = respBytes.subarray(16, 48);
 
@@ -172,13 +222,12 @@ async function loginTapoKlapUnified(email: string, password: string, deviceIp: s
     throw new Error('email or password incorrect');
   }
 
-  const res2 = await fetch(`http://${deviceIp}/app/handshake2`, {
-    method: 'POST',
-    headers: sessionCookie ? { Cookie: sessionCookie } : undefined,
-    body: new Uint8Array(matched.reply),
-    signal: AbortSignal.timeout(2_500),
+  const res2 = await klapHttpPost(deviceIp, '/app/handshake2', matched.reply, {
+    contentType: 'application/octet-stream',
+    cookie: sessionCookie,
+    timeoutMs: 2_500,
   });
-  if (!res2.ok) {
+  if (res2.status < 200 || res2.status >= 300) {
     throw new Error(`handshake2 failed: HTTP ${res2.status}`);
   }
 
@@ -299,6 +348,9 @@ function decodeTapoAlias(alias: string): string {
 function humanizeTapoLocalError(error: string): string {
   if (/legacy login not supported/i.test(error)) {
     return 'protocole local KLAP requis (activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
+  }
+  if (/handshake1 failed:\s*http\s*400/i.test(error)) {
+    return 'requête locale KLAP rejetée (HTTP 400) — vérifiez « Compatibilité tierce » dans l’app Tapo (Moi → Services tiers) et l’IP locale de l’ampoule';
   }
   if (/403|forbidden/i.test(error)) {
     return 'accès local KLAP refusé par l’appareil (activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
@@ -1557,7 +1609,12 @@ export async function readTapoLocalCameraPrivacy(
       lens_mask: { name: ['lens_mask_info'] },
     });
     if (Number(resp.error_code ?? 0) !== 0) return null;
-    const lensMask = isRecord(resp.lens_mask) ? resp.lens_mask : {};
+    const resultObj = isRecord(resp.result) ? resp.result : {};
+    const lensMask = isRecord(resp.lens_mask)
+      ? resp.lens_mask
+      : isRecord(resultObj.lens_mask)
+        ? resultObj.lens_mask
+        : {};
     const info = isRecord(lensMask.lens_mask_info) ? lensMask.lens_mask_info : {};
     if (typeof info.enabled === 'string') {
       return info.enabled.toLowerCase() === 'on';
@@ -1797,6 +1854,7 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
       const localPrivacy = await readTapoLocalCameraPrivacy(localIp, password);
       if (typeof localPrivacy === 'boolean') {
         privacyMode = localPrivacy;
+        if (localPrivacy) isOn = false;
       }
     }
 
@@ -1848,6 +1906,7 @@ export async function controlPhysicalDevice(opts: {
   model: string;
   tapoEmail: string;
   tapoPassword: string;
+  skipAlexaFallback?: boolean;
   patch: {
     isOn?: boolean;
     brightness?: number;
@@ -1874,6 +1933,7 @@ export async function controlPhysicalDevice(opts: {
     model,
     tapoEmail,
     tapoPassword,
+    skipAlexaFallback = false,
     patch,
   } = opts;
   const startedAt = Date.now();
@@ -2085,7 +2145,7 @@ export async function controlPhysicalDevice(opts: {
 
     // Automatic cloud fallback through linked Amazon Alexa Smart Home if Tapo Cloud/LAN couldn't reach it
     let alexaError = '';
-    if (isAlexaConfigured() && Date.now() - startedAt < 12_000) {
+    if (!skipAlexaFallback && isAlexaConfigured() && Date.now() - startedAt < 12_000) {
       const alexaFallback = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
       if (alexaFallback.matched && alexaFallback.applied) {
         return {

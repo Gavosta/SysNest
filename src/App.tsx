@@ -556,17 +556,19 @@ export default function App() {
 
   const handleDeleteDevice = async (id: number) => {
     if (!token) return;
-    await apiFetch(`/api/devices/${id}`, token, { method: 'DELETE' });
+    await apiFetch(`/api/devices/${id}`, token, { method: 'DELETE', timeoutMs: 20_000 });
     setDevices((prev) => prev.filter((d) => d.id !== id));
   };
 
   const handleBulkDeleteDevices = async (ids: number[]) => {
     if (!token || ids.length === 0) return;
+    const targetIds = Array.from(new Set(ids));
     await apiFetch('/api/devices/bulk-delete', token, {
       method: 'POST',
-      body: JSON.stringify({ ids }),
+      body: JSON.stringify({ ids: targetIds }),
+      timeoutMs: 20_000,
     });
-    const removed = new Set(ids);
+    const removed = new Set(targetIds);
     setDevices((prev) => prev.filter((d) => !removed.has(d.id)));
     loadOverview(token).catch(() => {});
   };
@@ -1074,6 +1076,7 @@ export default function App() {
               phoneRelayConnected={phoneRelayConnected}
               onPhoneRelayStatus={setPhoneRelayConnected}
               onUpdateDevice={handleUpdateDevice}
+              onControlDeviceGroup={handleControlDeviceGroup}
               onNavigate={setActiveTab}
             />
           )}

@@ -27,8 +27,10 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
   const [deleteError, setDeleteError] = useState('');
 
   useEffect(() => {
-    setConfirming(false);
-    setDeleteError('');
+    if (selectedCount === 0) {
+      setConfirming(false);
+      setDeleteError('');
+    }
   }, [selectedCount]);
 
   if (totalVisibleCount === 0 && selectedCount === 0) {
@@ -36,6 +38,7 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
   }
 
   async function handleConfirm() {
+    if (deleting || disabled) return;
     setDeleting(true);
     setDeleteError('');
     try {
@@ -93,7 +96,10 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {extraActions}
           {confirming ? (
-            <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-red-700 dark:text-red-300">
+                Suppression définitive :
+              </span>
               <button
                 type="button"
                 disabled={disabled || deleting}
@@ -101,7 +107,7 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>{deleting ? 'Suppression...' : `Confirmer (${selectedCount})`}</span>
+                <span>{deleting ? 'Suppression…' : `Confirmer (${selectedCount})`}</span>
               </button>
               <button
                 type="button"
@@ -119,11 +125,14 @@ export const SelectionBar: React.FC<SelectionBarProps> = ({
             <button
               type="button"
               disabled={disabled || deleting}
-              onClick={() => setConfirming(true)}
+              onClick={() => {
+                setDeleteError('');
+                setConfirming(true);
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Effacer la sélection ({selectedCount})</span>
+              <span>Supprimer la sélection ({selectedCount})</span>
             </button>
           )}
         </div>

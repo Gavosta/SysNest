@@ -970,7 +970,7 @@ async function runPhoenixAction(
         else resolve(res || {});
       });
     }),
-    6_500,
+    10_000,
     'Délai dépassé lors de l’envoi de la commande Alexa.'
   );
 
