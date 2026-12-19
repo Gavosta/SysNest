@@ -17,11 +17,14 @@ import {
   X,
   PanelLeftClose,
   PanelLeftOpen,
+  Sparkles,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { AnalyticsView } from './components/AnalyticsView';
 import { HomeDashboardView } from './components/HomeDashboardView';
 import { DomoticsView } from './components/DomoticsView';
+import { SmartActionsView, type SmartActionDraftPayload } from './components/SmartActionsView';
+import type { DiscoveryScanResult } from './components/WifiDiscoveryPanel';
 import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
 import { ContainerView } from './components/ContainerView';
@@ -46,6 +49,7 @@ import type {
   DeviceBrand,
   DeviceCategory,
   DeviceGroupSummary,
+  DiscoveryState,
   GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
@@ -56,6 +60,8 @@ import type {
   PhoneAppLaunchResult,
   PhoneNotification,
   PhoneSmsMessage,
+  SmartAction,
+  SmartActionLog,
   TailscaleConfig,
   TailscaleConnectionInfo,
   WifiTrafficSummary,
@@ -122,6 +128,7 @@ type TabId =
   | 'home'
   | 'analytics'
   | 'domotics'
+  | 'smart'
   | 'cameras'
   | 'streaming'
   | 'containers'
@@ -138,6 +145,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'home', label: 'Tableau de bord', shortLabel: 'Accueil', section: 'Espace maison', icon: House },
   { id: 'domotics', label: 'Maison & Wi-Fi', shortLabel: 'Maison', section: 'Espace maison', icon: Cpu },
+  { id: 'smart', label: 'Intelligent', shortLabel: 'Intelligent', section: 'Espace maison', icon: Sparkles },
   { id: 'cameras', label: 'Caméras', shortLabel: 'Caméras', section: 'Espace maison', icon: Camera },
   { id: 'phone', label: 'Téléphone', shortLabel: 'Téléphone', section: 'Espace maison', icon: Smartphone },
   { id: 'analytics', label: 'État du système', shortLabel: 'Système', section: 'Serveur', icon: LayoutDashboard },
@@ -177,6 +185,9 @@ export default function App() {
   const [devices, setDevices] = useState<HomeDevice[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroupSummary[]>([]);
   const [routines, setRoutines] = useState<AlexaRoutine[]>([]);
+  const [smartActions, setSmartActions] = useState<SmartAction[]>([]);
+  const [smartActionLogs, setSmartActionLogs] = useState<SmartActionLog[]>([]);
+  const [discovery, setDiscovery] = useState<DiscoveryState | null>(null);
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
   const [playback, setPlayback] = useState<PlaybackSyncState | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
@@ -241,7 +252,7 @@ export default function App() {
     async (authToken: string) => {
       setRefreshing(true);
       try {
-        const [ov, devs, groups, rts, meds, pb, integ, conts, ts] = await Promise.all([
+        const [ov, devs, groups, rts, sas, disc, meds, pb, integ, conts, ts] = await Promise.all([
           apiFetch<{
             analytics: DashboardAnalytics;
             logs: ActivityLog[];
@@ -250,6 +261,8 @@ export default function App() {
           apiFetch<HomeDevice[]>('/api/devices', authToken),
           apiFetch<DeviceGroupSummary[]>('/api/device-groups', authToken).catch(() => [] as DeviceGroupSummary[]),
           apiFetch<AlexaRoutine[]>('/api/routines', authToken),
+          apiFetch<SmartAction[]>('/api/smart-actions', authToken).catch(() => [] as SmartAction[]),
+          apiFetch<DiscoveryState>('/api/discovery/pending', authToken).catch(() => null),
           apiFetch<MediaItem[]>('/api/media', authToken),
           apiFetch<PlaybackSyncState>('/api/playback', authToken),
           apiFetch<IntegrationsStatus>('/api/integrations', authToken),
@@ -262,6 +275,8 @@ export default function App() {
         setDevices(devs);
         setDeviceGroups(groups);
         setRoutines(rts);
+        setSmartActions(sas);
+        if (disc) setDiscovery(disc);
         setMediaItems(meds);
         setPlayback(pb);
         setIntegrations(integ);
@@ -428,6 +443,14 @@ export default function App() {
         case 'routine:executed': {
           const rt = evt.payload as AlexaRoutine;
           setRoutines((prev) => prev.map((r) => (r.id === rt.id ? rt : r)));
+          break;
+        }
+        case 'smart-actions:updated': {
+          setSmartActions(evt.payload as SmartAction[]);
+          break;
+        }
+        case 'discovery:updated': {
+          setDiscovery(evt.payload as DiscoveryState);
           break;
         }
         case 'playback:sync':
@@ -749,6 +772,89 @@ export default function App() {
     return res;
   }, [token, loadOverview]);
 
+  const handleDiscoveryRefresh = useCallback(async (includeIgnored: boolean) => {
+    if (!token) throw new Error('Non authentifié');
+    const state = await apiFetch<DiscoveryState>(
+      `/api/discovery/pending${includeIgnored ? '?includeIgnored=1' : ''}`,
+      token
+    );
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
+  const handleDiscoveryScan = useCallback(async (includeIgnored?: boolean) => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<DiscoveryScanResult>('/api/discovery/scan', token, {
+      method: 'POST',
+    });
+    if (includeIgnored) {
+      const full = await apiFetch<DiscoveryState>('/api/discovery/pending?includeIgnored=1', token);
+      setDiscovery(full);
+      return { ...res, candidates: full.candidates };
+    }
+    setDiscovery(res);
+    return res;
+  }, [token]);
+
+  const handleAddDiscovered = useCallback(async (
+    id: number,
+    payload: {
+      name?: string;
+      brand?: DeviceBrand;
+      category?: DeviceCategory;
+      room?: string;
+      model?: string;
+    }
+  ) => {
+    if (!token) throw new Error('Non authentifié');
+    const created = await apiFetch<HomeDevice>(`/api/discovery/${id}/add`, token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setDevices((prev) => (prev.some((d) => d.id === created.id) ? prev.map((d) => (d.id === created.id ? created : d)) : [created, ...prev]));
+    loadOverview(token).catch(() => {});
+    return created;
+  }, [token, loadOverview]);
+
+  const handleDismissDiscovered = useCallback(async (id: number, includeIgnored: boolean) => {
+    if (!token) throw new Error('Non authentifié');
+    const state = await apiFetch<DiscoveryState>(
+      `/api/discovery/${id}/dismiss${includeIgnored ? '?includeIgnored=1' : ''}`,
+      token,
+      { method: 'POST' }
+    );
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
+  const handleRestoreDiscovered = useCallback(async (id: number) => {
+    if (!token) throw new Error('Non authentifié');
+    const state = await apiFetch<DiscoveryState>(`/api/discovery/${id}/restore`, token, {
+      method: 'POST',
+    });
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
+  const handleClearDiscovered = useCallback(async (scope: 'ignored' | 'pending') => {
+    if (!token) throw new Error('Non authentifié');
+    const state = await apiFetch<DiscoveryState>(`/api/discovery/clear?scope=${scope}`, token, {
+      method: 'DELETE',
+    });
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
+  const handleToggleAutoScan = useCallback(async (enabled: boolean) => {
+    if (!token) throw new Error('Non authentifié');
+    const state = await apiFetch<DiscoveryState>('/api/discovery/settings', token, {
+      method: 'PATCH',
+      body: JSON.stringify({ autoScanEnabled: enabled }),
+    });
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
   const handleControlDeviceGroup = useCallback(async (
     groupId: string,
     patch: {
@@ -852,6 +958,72 @@ export default function App() {
     setDevices(devs);
     loadOverview(token).catch(() => {});
   }, [token, loadOverview]);
+
+  const handleLoadSmartActionLogs = useCallback(async () => {
+    if (!token) return;
+    const list = await apiFetch<SmartActionLog[]>('/api/smart-actions/logs', token);
+    setSmartActionLogs(list);
+  }, [token]);
+
+  const handleCreateSmartAction = useCallback(async (payload: SmartActionDraftPayload) => {
+    if (!token) throw new Error('Non authentifié');
+    const created = await apiFetch<SmartAction>('/api/smart-actions', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    });
+    setSmartActions((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
+    return created;
+  }, [token]);
+
+  const handleUpdateSmartAction = useCallback(async (id: number, payload: Partial<SmartActionDraftPayload> & { enabled?: boolean }) => {
+    if (!token) throw new Error('Non authentifié');
+    const updated = await apiFetch<SmartAction>(`/api/smart-actions/${id}`, token, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    });
+    setSmartActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+    return updated;
+  }, [token]);
+
+  const handleDeleteSmartAction = useCallback(async (id: number) => {
+    if (!token) throw new Error('Non authentifié');
+    await apiFetch(`/api/smart-actions/${id}`, token, { method: 'DELETE', timeoutMs: 25_000 });
+    setSmartActions((prev) => prev.filter((a) => a.id !== id));
+  }, [token]);
+
+  const handleRunSmartAction = useCallback(async (id: number) => {
+    if (!token) throw new Error('Non authentifié');
+    const updated = await apiFetch<SmartAction>(`/api/smart-actions/${id}/run`, token, {
+      method: 'POST',
+      timeoutMs: 45_000,
+    });
+    setSmartActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
+    return updated;
+  }, [token]);
+
+  const handleSyncSmartAction = useCallback(async (id: number) => {
+    if (!token) throw new Error('Non authentifié');
+    const updated = await apiFetch<SmartAction>(`/api/smart-actions/${id}/sync`, token, {
+      method: 'POST',
+      timeoutMs: 30_000,
+    });
+    setSmartActions((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+    return updated;
+  }, [token]);
+
+  const handleSyncAllSmartActions = useCallback(async () => {
+    if (!token) throw new Error('Non authentifié');
+    const res = await apiFetch<{ smartActions: SmartAction[]; notes: string[] }>('/api/smart-actions/sync-all', token, {
+      method: 'POST',
+      timeoutMs: 45_000,
+    });
+    setSmartActions(res.smartActions);
+    apiFetch<AlexaRoutine[]>('/api/routines', token).then(setRoutines).catch(() => {});
+    return res;
+  }, [token]);
 
   const handleDisconnectAlexa = async () => {
     if (!token) throw new Error('Non authentifié');
@@ -1184,6 +1356,32 @@ export default function App() {
               onRunRoutine={handleRunRoutine}
               onDisconnectAlexa={handleDisconnectAlexa}
               onLoadGigaHubWifiTraffic={handleLoadGigaHubWifiTraffic}
+              onOpenSmartActions={() => setActiveTab('smart')}
+              discovery={discovery}
+              onDiscoveryScan={handleDiscoveryScan}
+              onDiscoveryRefresh={handleDiscoveryRefresh}
+              onAddDiscovered={handleAddDiscovered}
+              onDismissDiscovered={handleDismissDiscovered}
+              onRestoreDiscovered={handleRestoreDiscovered}
+              onClearDiscovered={handleClearDiscovered}
+              onToggleAutoScan={handleToggleAutoScan}
+            />
+          )}
+          {activeTab === 'smart' && (
+            <SmartActionsView
+              smartActions={smartActions}
+              logs={smartActionLogs}
+              devices={devices}
+              deviceGroups={deviceGroups}
+              routines={routines}
+              integrations={integrations}
+              onCreate={handleCreateSmartAction}
+              onUpdate={handleUpdateSmartAction}
+              onDelete={handleDeleteSmartAction}
+              onRun={handleRunSmartAction}
+              onSyncOne={handleSyncSmartAction}
+              onSyncAll={handleSyncAllSmartActions}
+              onLoadLogs={handleLoadSmartActionLogs}
             />
           )}
           {activeTab === 'cameras' && (

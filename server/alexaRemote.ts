@@ -1925,3 +1925,266 @@ export async function triggerAlexaDiscoveryQuiet(): Promise<boolean> {
   }
 }
 
+export interface AlexaRoutineSyncInput {
+  automationId?: string;
+  name: string;
+  enabled: boolean;
+  triggerPhrase?: string;
+  timeTrigger?: { time: string; days: number[] };
+  speakMessage?: string;
+  textCommands?: string[];
+  echoName?: string;
+}
+
+export interface AlexaRoutineSyncOutcome {
+  synced: boolean;
+  status: 'synced' | 'error' | 'not_connected' | 'unsupported';
+  automationId?: string;
+  detail: string;
+}
+
+function buildAlexaDaysOfWeek(days: number[]): string[] {
+  const map: Record<number, string> = {
+    1: 'MONDAY',
+    2: 'TUESDAY',
+    3: 'WEDNESDAY',
+    4: 'THURSDAY',
+    5: 'FRIDAY',
+    6: 'SATURDAY',
+    7: 'SUNDAY',
+  };
+  const unique = Array.from(new Set(days.filter((d) => d >= 1 && d <= 7)));
+  if (unique.length === 0 || unique.length === 7) return ['EVERYDAY'];
+  return unique.map((d) => map[d]).filter(Boolean);
+}
+
+function pickEchoDeviceForRoutine(
+  remote: AlexaRemoteClient,
+  preferredName?: string
+): AlexaDeviceRecord | null {
+  const all = Object.values(remote.serialNumbers || {});
+  if (all.length === 0) return null;
+  if (preferredName && preferredName.trim()) {
+    const norm = normalizeSmarthomeName(preferredName);
+    const exact = all.find(
+      (d) =>
+        d.serialNumber === preferredName.trim() ||
+        normalizeSmarthomeName(d.accountName || '') === norm
+    );
+    if (exact) return exact;
+  }
+  const echo = all.find((d) => {
+    const family = (d.deviceFamily || '').toLowerCase();
+    return (family.includes('echo') || d.hasMusicPlayer) && d.online !== false;
+  });
+  return echo || all[0] || null;
+}
+
+function buildAlexaRoutinePayload(
+  remote: AlexaRemoteClient,
+  input: AlexaRoutineSyncInput
+): Record<string, unknown> {
+  const cleanName = input.name.trim().slice(0, 80);
+  const echo = pickEchoDeviceForRoutine(remote, input.echoName);
+  const deviceType = echo?.deviceType || 'A3S5BH2HU6VAYF';
+  const deviceSerialNumber = echo?.serialNumber || '';
+  const customerId = echo?.deviceOwnerCustomerId || 'ALEXA_CURRENT_CUSTOMER_ID';
+  const locale = (getStoredAlexaConfig()?.amazon_page === 'amazon.fr') ? 'fr-FR' : 'fr-CA';
+
+  const triggers: Array<Record<string, unknown>> = [];
+  const rawUtterance = (input.triggerPhrase || cleanName)
+    .replace(/^alexa[,!\s]+/i, '')
+    .trim()
+    .slice(0, 100);
+
+  if (input.timeTrigger && /^\d{2}:\d{2}$/.test(input.timeTrigger.time)) {
+    const [hh, mm] = input.timeTrigger.time.split(':');
+    const timeOfDay = `${hh}:${mm}:00.000`;
+    const recur = buildAlexaDaysOfWeek(input.timeTrigger.days);
+    triggers.push({
+      payload: {
+        customerId,
+        timeOfDay,
+        schedule: {
+          '@type': 'com.amazon.alexa.behaviors.model.Schedule',
+          startTime: timeOfDay,
+          recurrence: recur.includes('EVERYDAY')
+            ? ['EVERYDAY']
+            : recur,
+        },
+      },
+      id: `amzn1.alexa.automation.trigger.${crypto.randomUUID()}`,
+      type: 'ScheduledAbsoluteTime',
+      timeLapse: null,
+      skillId: 'amzn1.ask.1p.routines.time',
+    });
+  } else {
+    triggers.push({
+      payload: {
+        customerId,
+        utterance: rawUtterance || cleanName,
+        locale,
+        marketplaceId: 'ALEXA_CURRENT_MARKETPLACE_ID',
+      },
+      id: `amzn1.alexa.automation.trigger.${crypto.randomUUID()}`,
+      type: 'CustomUtterance',
+      timeLapse: null,
+      skillId: 'amzn1.ask.1p.customutterance',
+    });
+  }
+
+  const nodesToRun: Array<Record<string, unknown>> = [];
+  for (const cmd of (input.textCommands || []).slice(0, 6)) {
+    const cleanCmd = cmd.trim().slice(0, 140);
+    if (!cleanCmd) continue;
+    nodesToRun.push({
+      '@type': 'com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode',
+      type: 'Alexa.TextCommand',
+      skillId: 'amzn1.ask.1p.tellalexa',
+      operationPayload: {
+        deviceType,
+        deviceSerialNumber,
+        locale,
+        customerId,
+        text: cleanCmd,
+      },
+    });
+  }
+
+  if (input.speakMessage && input.speakMessage.trim()) {
+    nodesToRun.push({
+      '@type': 'com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode',
+      type: 'Alexa.Speak',
+      skillId: 'amzn1.ask.1p.saysomething',
+      operationPayload: {
+        deviceType,
+        deviceSerialNumber,
+        locale,
+        customerId,
+        textToSpeak: input.speakMessage.trim().slice(0, 240),
+      },
+    });
+  }
+
+  if (nodesToRun.length === 0) {
+    nodesToRun.push({
+      '@type': 'com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode',
+      type: 'Alexa.Speak',
+      skillId: 'amzn1.ask.1p.saysomething',
+      operationPayload: {
+        deviceType,
+        deviceSerialNumber,
+        locale,
+        customerId,
+        textToSpeak: `${cleanName} exécuté.`,
+      },
+    });
+  }
+
+  const sequence = {
+    '@type': 'com.amazon.alexa.behaviors.model.Sequence',
+    startNode: {
+      '@type': 'com.amazon.alexa.behaviors.model.SerialNode',
+      nodesToExecute: nodesToRun,
+    },
+  };
+
+  return {
+    '@type': 'com.amazon.alexa.behaviors.model.Automation',
+    name: cleanName,
+    triggers,
+    sequence,
+    status: input.enabled ? 'ENABLED' : 'DISABLED',
+    ...(input.automationId ? { automationId: input.automationId } : {}),
+  };
+}
+
+export async function createOrUpdateAlexaRoutine(
+  input: AlexaRoutineSyncInput
+): Promise<AlexaRoutineSyncOutcome> {
+  if (!isAlexaConfigured()) {
+    return {
+      synced: false,
+      status: 'not_connected',
+      detail: 'Compte Amazon Alexa non connecté.',
+    };
+  }
+  try {
+    const remote = await initializeRemote();
+    const payload = buildAlexaRoutinePayload(remote, input);
+    const isUpdate = Boolean(input.automationId && input.automationId.trim());
+    const endpoint = isUpdate
+      ? `/api/behaviors/automations/${encodeURIComponent(input.automationId!.trim())}`
+      : '/api/behaviors/automations';
+    const res = await alexaHttpsJson(
+      remote,
+      isUpdate ? 'PUT' : 'POST',
+      endpoint,
+      payload,
+      10_000
+    ) as Record<string, unknown> | null;
+
+    const returnedId =
+      (res && typeof res.automationId === 'string' && res.automationId.trim()) ||
+      input.automationId?.trim() ||
+      '';
+
+    if (returnedId) {
+      return {
+        synced: true,
+        status: 'synced',
+        automationId: returnedId,
+        detail: isUpdate
+          ? 'Routine mise à jour dans Amazon Alexa.'
+          : 'Routine créée et synchronisée dans Amazon Alexa.',
+      };
+    }
+    return {
+      synced: false,
+      status: 'unsupported',
+      detail: 'Amazon Alexa n’a pas confirmé la création distante (action conservée dans SysNest).',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erreur inconnue';
+    const unsupported = /403|404|405|not allowed|forbidden/i.test(msg);
+    return {
+      synced: false,
+      status: unsupported ? 'unsupported' : 'error',
+      detail: `Alexa : ${msg}`,
+    };
+  }
+}
+
+export async function deleteAlexaRoutine(automationId: string): Promise<AlexaRoutineSyncOutcome> {
+  const cleanId = automationId.trim();
+  if (!cleanId) {
+    return { synced: false, status: 'unsupported', detail: 'Aucune routine Alexa associée.' };
+  }
+  if (!isAlexaConfigured()) {
+    return { synced: false, status: 'not_connected', detail: 'Compte Amazon Alexa non connecté.' };
+  }
+  try {
+    const remote = await initializeRemote();
+    await alexaHttpsJson(
+      remote,
+      'DELETE',
+      `/api/behaviors/automations/${encodeURIComponent(cleanId)}`,
+      undefined,
+      8_000
+    );
+    return {
+      synced: true,
+      status: 'synced',
+      automationId: cleanId,
+      detail: 'Routine supprimée dans Amazon Alexa.',
+    };
+  } catch (err) {
+    return {
+      synced: false,
+      status: 'error',
+      detail: `Alexa : ${err instanceof Error ? err.message : 'suppression refusée'}.`,
+    };
+  }
+}
+
+

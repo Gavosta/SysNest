@@ -964,3 +964,202 @@ export async function trySyncTapoCloudGroup(options: {
   }
 }
 
+export interface TapoSmartActionSyncOutcome {
+  synced: boolean;
+  status: 'synced' | 'unsupported' | 'error' | 'not_connected';
+  externalId?: string;
+  detail: string;
+}
+
+export interface TapoCloudSmartActionRecord {
+  externalId: string;
+  name: string;
+  kind: 'shortcut' | 'automation';
+  enabled: boolean;
+}
+
+export async function listTapoCloudSmartActions(
+  email: string,
+  password: string
+): Promise<{ supported: boolean; items: TapoCloudSmartActionRecord[]; detail: string }> {
+  if (!email.trim() || !password) {
+    return { supported: false, items: [], detail: 'Compte Tapo / TP-Link non configuré.' };
+  }
+  try {
+    const { token, cloudUrl, devices } = await loginAndFetchCloudSession(email, password);
+    const candidateUrls = [cloudUrl, ...devices.map((d) => d.appServerUrl)]
+      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+    const methods = [
+      { method: 'getSmartActionList', params: {} },
+      { method: 'getRuleList', params: {} },
+      { method: 'getAutomationList', params: {} },
+    ];
+    let lastErr = '';
+    for (const endpoint of candidateUrls.slice(0, 2)) {
+      for (const reqBody of methods) {
+        try {
+          const res = await postCloudRequest(endpoint, reqBody, token);
+          const list =
+            (Array.isArray(res.result?.smartActionList) ? res.result.smartActionList : null) ||
+            (Array.isArray(res.result?.ruleList) ? res.result.ruleList : null) ||
+            (Array.isArray(res.result?.automationList) ? res.result.automationList : null) ||
+            [];
+          const items: TapoCloudSmartActionRecord[] = [];
+          for (const entry of list) {
+            if (!isRecord(entry)) continue;
+            const externalId = String(entry.id || entry.ruleId || entry.actionId || '').trim();
+            const rawName = String(entry.name || entry.alias || '').trim();
+            if (!externalId || !rawName) continue;
+            const kind = String(entry.type || '').toLowerCase().includes('short') ? 'shortcut' : 'automation';
+            items.push({
+              externalId,
+              name: decodeAlias(rawName),
+              kind,
+              enabled: entry.enable !== false && entry.enabled !== false,
+            });
+          }
+          return {
+            supported: true,
+            items,
+            detail: `${items.length} action(s) intelligente(s) lue(s) depuis Tapo Cloud.`,
+          };
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+    return {
+      supported: false,
+      items: [],
+      detail: lastErr
+        ? `TP-Link Cloud n’expose pas la liste des raccourcis/automatisations (${lastErr}).`
+        : 'TP-Link Cloud n’expose pas la liste des raccourcis/automatisations.',
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      items: [],
+      detail: `Tapo Cloud : ${err instanceof Error ? err.message : 'synchronisation indisponible'}.`,
+    };
+  }
+}
+
+export async function trySyncTapoCloudSmartAction(options: {
+  email: string;
+  password: string;
+  action: 'create' | 'update' | 'delete' | 'toggle';
+  externalId?: string;
+  name: string;
+  kind: 'shortcut' | 'automation';
+  enabled: boolean;
+  triggers?: unknown[];
+  actions?: unknown[];
+}): Promise<TapoSmartActionSyncOutcome> {
+  if (!options.email.trim() || !options.password) {
+    return {
+      synced: false,
+      status: 'not_connected',
+      detail: 'Compte Tapo / TP-Link non connecté.',
+    };
+  }
+  const cleanName = options.name.trim().slice(0, 64);
+  try {
+    const { token, cloudUrl, devices } = await loginAndFetchCloudSession(options.email, options.password);
+    const candidateUrls = [cloudUrl, ...devices.map((d) => d.appServerUrl)]
+      .filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+    const encodedName = Buffer.from(cleanName, 'utf8').toString('base64');
+    const ruleType = options.kind === 'shortcut' ? 'shortcut' : 'automation';
+
+    const methodCandidates: Array<{ method: string; params: Record<string, unknown> }> =
+      options.action === 'create'
+        ? [
+            {
+              method: 'addSmartAction',
+              params: {
+                name: encodedName,
+                type: ruleType,
+                enable: options.enabled,
+                triggers: options.triggers || [],
+                actions: options.actions || [],
+              },
+            },
+            {
+              method: 'createSmartAction',
+              params: {
+                name: cleanName,
+                type: ruleType,
+                enabled: options.enabled,
+              },
+            },
+          ]
+        : options.action === 'update' || options.action === 'toggle'
+          ? [
+              {
+                method: 'modifySmartAction',
+                params: {
+                  id: options.externalId || '',
+                  name: encodedName,
+                  type: ruleType,
+                  enable: options.enabled,
+                },
+              },
+              {
+                method: 'enableSmartAction',
+                params: {
+                  id: options.externalId || '',
+                  enable: options.enabled,
+                },
+              },
+            ]
+          : [
+              {
+                method: 'deleteSmartAction',
+                params: { id: options.externalId || '' },
+              },
+            ];
+
+    let lastErr = '';
+    for (const endpoint of candidateUrls.slice(0, 2)) {
+      for (const candidate of methodCandidates) {
+        if (options.action !== 'create' && !options.externalId) continue;
+        try {
+          const res = await postCloudRequest(endpoint, candidate, token);
+          const returnedId =
+            typeof res.result?.id === 'string' && res.result.id.trim()
+              ? res.result.id.trim()
+              : typeof res.result?.actionId === 'string' && res.result.actionId.trim()
+                ? res.result.actionId.trim()
+                : options.externalId;
+          return {
+            synced: true,
+            status: 'synced',
+            externalId: returnedId,
+            detail:
+              options.action === 'delete'
+                ? 'Supprimé sur TP-Link Tapo Cloud.'
+                : 'Synchronisé avec TP-Link Tapo Cloud.',
+          };
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    return {
+      synced: false,
+      status: 'unsupported',
+      detail: lastErr
+        ? `Exécuté en direct sur vos appareils Tapo/TP-Link ; la création directe dans l’app Tapo n’est pas exposée par l’API TP-Link (${lastErr}).`
+        : 'Exécuté en direct sur vos appareils Tapo/TP-Link ; la création directe dans l’app Tapo n’est pas exposée par l’API TP-Link.',
+    };
+  } catch (err) {
+    return {
+      synced: false,
+      status: 'error',
+      detail: `Tapo Cloud : ${err instanceof Error ? err.message : 'synchronisation indisponible'}.`,
+    };
+  }
+}
+
+

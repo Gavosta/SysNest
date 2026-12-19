@@ -359,6 +359,60 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS smart_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('shortcut', 'automation')),
+    icon TEXT NOT NULL DEFAULT 'zap',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    effective_time_json TEXT NOT NULL DEFAULT '{"mode":"always"}',
+    triggers_json TEXT NOT NULL DEFAULT '[]',
+    conditions_json TEXT NOT NULL DEFAULT '[]',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    sync_targets_json TEXT NOT NULL DEFAULT '{"alexa":true,"tapo":true,"tplink":true}',
+    sync_status_json TEXT NOT NULL DEFAULT '{}',
+    external_alexa_id TEXT NOT NULL DEFAULT '',
+    external_tapo_id TEXT NOT NULL DEFAULT '',
+    last_run_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    run_count INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('local', 'alexa', 'tapo')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS smart_action_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    smart_action_id INTEGER,
+    action_name TEXT NOT NULL,
+    action_kind TEXT NOT NULL CHECK(action_kind IN ('shortcut', 'automation')),
+    trigger_source TEXT NOT NULL DEFAULT 'manual',
+    actor TEXT NOT NULL DEFAULT 'système',
+    status TEXT NOT NULL CHECK(status IN ('ok', 'partial', 'error')),
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS discovered_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mac_address TEXT NOT NULL,
+    ip_address TEXT NOT NULL,
+    name TEXT NOT NULL,
+    suggested_brand TEXT NOT NULL DEFAULT 'wifi_client',
+    suggested_category TEXT NOT NULL DEFAULT 'client',
+    model TEXT NOT NULL DEFAULT '',
+    vendor TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT 'low' CHECK(confidence IN ('high', 'medium', 'low')),
+    ports_json TEXT NOT NULL DEFAULT '[]',
+    external_id TEXT NOT NULL DEFAULT '',
+    stream_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'added', 'ignored')),
+    first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(mac_address, ip_address)
+  );
+
 `);
 
 // Safe schema migration for existing sysnest.db files

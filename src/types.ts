@@ -292,6 +292,7 @@ export interface NetworkScanSummary {
   discoveredCount: number;
   addedCount: number;
   updatedCount: number;
+  pendingNewCount?: number;
   tapoCount: number;
   tplinkCount: number;
   cameraCount: number;
@@ -299,6 +300,33 @@ export interface NetworkScanSummary {
   scannedSubnets: string[];
   isCloudSandbox: boolean;
   notes: string[];
+}
+
+export interface DiscoveredDeviceCandidate {
+  id: number;
+  macAddress: string;
+  ipAddress: string;
+  name: string;
+  suggestedBrand: DeviceBrand;
+  suggestedCategory: DeviceCategory;
+  model: string;
+  vendor: string;
+  protocol: string;
+  confidence: 'high' | 'medium' | 'low';
+  ports: number[];
+  externalId: string;
+  streamUrl: string;
+  status: 'pending' | 'added' | 'ignored';
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+export interface DiscoveryState {
+  candidates: DiscoveredDeviceCandidate[];
+  autoScanEnabled: boolean;
+  lastScanAt: string | null;
+  isCloudSandbox: boolean;
+  localSubnets: Array<{ name: string; address: string; cidr: string }>;
 }
 
 export interface AlexaRoutine {
@@ -312,6 +340,149 @@ export interface AlexaRoutine {
   source?: 'local' | 'alexa';
   externalId?: string;
 }
+
+export type SmartActionKind = 'shortcut' | 'automation';
+export type SmartActionEcosystem = 'alexa' | 'tapo' | 'tplink';
+export type SmartActionSyncState = 'synced' | 'unsupported' | 'error' | 'not_connected' | 'pending';
+
+export type SmartActionEffectiveTime = {
+  mode: 'always' | 'window';
+  start?: string; // HH:MM
+  end?: string;   // HH:MM
+  days?: number[]; // 1 (Mon) .. 7 (Sun)
+};
+
+export type SmartActionTrigger =
+  | {
+      type: 'time';
+      time: string; // HH:MM
+      days: number[]; // 1..7
+    }
+  | {
+      type: 'voice';
+      phrase: string;
+    }
+  | {
+      type: 'device_state';
+      deviceId: number;
+      deviceName?: string;
+      event: 'turned_on' | 'turned_off' | 'motion_detected';
+    }
+  | {
+      type: 'manual';
+    };
+
+export type SmartActionCondition =
+  | {
+      type: 'device_state';
+      deviceId: number;
+      deviceName?: string;
+      expect: 'on' | 'off' | 'privacy_on' | 'privacy_off';
+    }
+  | {
+      type: 'time_range';
+      start: string;
+      end: string;
+      days: number[];
+    };
+
+export type SmartActionStep =
+  | {
+      type: 'device';
+      deviceId: number;
+      deviceName?: string;
+      power?: 'on' | 'off' | 'toggle';
+      brightness?: number;
+      colorTemp?: number;
+      colorHex?: string;
+      privacyMode?: boolean;
+      motionEnabled?: boolean;
+      nightMode?: boolean;
+    }
+  | {
+      type: 'group';
+      groupId: string;
+      groupName?: string;
+      power?: 'on' | 'off';
+      brightness?: number;
+      colorHex?: string;
+    }
+  | {
+      type: 'delay';
+      seconds: number;
+    }
+  | {
+      type: 'alexa_speak';
+      echoDevice: string;
+      message: string;
+    }
+  | {
+      type: 'alexa_routine';
+      routineId?: number;
+      externalId?: string;
+      routineName?: string;
+    }
+  | {
+      type: 'shortcut';
+      shortcutId: number;
+      shortcutName?: string;
+    };
+
+export interface SmartActionSyncTargets {
+  alexa: boolean;
+  tapo: boolean;
+  tplink: boolean;
+}
+
+export interface SmartActionEcosystemStatus {
+  status: SmartActionSyncState;
+  detail: string;
+  externalId?: string;
+  syncedAt?: string;
+}
+
+export interface SmartActionSyncStatusMap {
+  alexa?: SmartActionEcosystemStatus;
+  tapo?: SmartActionEcosystemStatus;
+  tplink?: SmartActionEcosystemStatus;
+}
+
+export interface SmartAction {
+  id: number;
+  name: string;
+  kind: SmartActionKind;
+  icon: string;
+  enabled: boolean;
+  effectiveTime: SmartActionEffectiveTime;
+  triggers: SmartActionTrigger[];
+  conditions: SmartActionCondition[];
+  actions: SmartActionStep[];
+  syncTargets: SmartActionSyncTargets;
+  syncStatus: SmartActionSyncStatusMap;
+  externalAlexaId: string;
+  externalTapoId: string;
+  lastRunAt: string | null;
+  lastError: string;
+  runCount: number;
+  source: 'local' | 'alexa' | 'tapo';
+  invalidActions?: boolean;
+  invalidReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SmartActionLog {
+  id: number;
+  smartActionId: number | null;
+  actionName: string;
+  actionKind: SmartActionKind;
+  triggerSource: 'manual' | 'schedule' | 'voice' | 'device' | 'api';
+  actor: string;
+  status: 'ok' | 'partial' | 'error';
+  summary: string;
+  createdAt: string;
+}
+
 
 export interface MediaItem {
   id: number;

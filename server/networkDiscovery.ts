@@ -324,6 +324,10 @@ export interface DiscoveredHardware {
   source: DeviceSource;
   externalId: string;
   model: string;
+  vendor?: string;
+  protocol?: string;
+  confidence?: 'high' | 'medium' | 'low';
+  ports?: number[];
 }
 
 export interface LocalSubnetInfo {
@@ -359,6 +363,351 @@ const CAMERA_VENDOR_OUIS = new Map<string, string>([
   ['8C:E7:48', 'Ezviz'], ['28:57:BE', 'Ezviz'],
   ['2C:AA:8E', 'Wyze'], ['7C:78:B2', 'Wyze'],
 ]);
+
+const SMART_VENDOR_OUIS = new Map<string, { vendor: string; defaultCategory: DeviceCategory; defaultBrand: DeviceBrand; protocolHint: string }>([
+  // Philips Hue / Signify
+  ['00:17:88', { vendor: 'Philips Hue', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Hue Bridge / API' }],
+  ['EC:B5:FA', { vendor: 'Philips Hue', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Hue Bridge / API' }],
+  // WiZ Connected
+  ['44:4F:8E', { vendor: 'WiZ', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'WiZ UDP' }],
+  ['6C:29:90', { vendor: 'WiZ', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'WiZ UDP' }],
+  ['A8:BB:50', { vendor: 'WiZ', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'WiZ UDP' }],
+  ['CC:40:85', { vendor: 'WiZ', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'WiZ UDP' }],
+  // Shelly / Allterco
+  ['3C:61:05', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  ['84:CC:A8', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  ['E8:DB:84', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  ['C4:5B:BE', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  ['98:CD:AC', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  ['44:17:93', { vendor: 'Shelly', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Shelly HTTP' }],
+  // Tuya / Smart Life
+  ['50:8A:06', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['D8:1F:12', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['10:D5:61', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['70:89:76', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['A0:92:08', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['C4:DD:57', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['38:1F:8D', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  ['1C:90:FF', { vendor: 'Tuya / Smart Life', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Tuya TCP' }],
+  // Meross
+  ['48:E1:E9', { vendor: 'Meross', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Meross HTTP' }],
+  ['C4:E7:AE', { vendor: 'Meross', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Meross HTTP' }],
+  // LIFX
+  ['D0:73:D5', { vendor: 'LIFX', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'LIFX UDP' }],
+  // Govee
+  ['D4:AD:FC', { vendor: 'Govee', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Govee LAN' }],
+  ['60:74:F4', { vendor: 'Govee', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Govee LAN' }],
+  ['A4:C1:38', { vendor: 'Govee', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Govee LAN' }],
+  // Sonoff / eWeLink
+  ['60:01:94', { vendor: 'Sonoff / eWeLink', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Sonoff DIY' }],
+  ['DC:4F:22', { vendor: 'Sonoff / eWeLink', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Sonoff DIY' }],
+  ['D4:8A:FC', { vendor: 'Sonoff / eWeLink', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'Sonoff DIY' }],
+  // Xiaomi / Yeelight / Aqara
+  ['28:6C:07', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['34:CE:00', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['50:EC:50', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['64:09:80', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['78:11:DC', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['7C:49:EB', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['04:CF:8C', { vendor: 'Xiaomi / Yeelight', defaultCategory: 'bulb', defaultBrand: 'wifi_client', protocolHint: 'Yeelight LAN' }],
+  ['54:48:E6', { vendor: 'Aqara / Xiaomi', defaultCategory: 'sensor', defaultBrand: 'wifi_client', protocolHint: 'Xiaomi LAN' }],
+  // Espressif (Tasmota / ESPHome / prises & ampoules Wi-Fi)
+  ['24:0A:C4', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['30:AE:A4', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['7C:9E:BD', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['A4:CF:12', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['BC:DD:C2', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['CC:50:E3', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['D8:F1:5B', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['EC:FA:BC', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['10:52:1C', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+  ['48:3F:DA', { vendor: 'Espressif (IoT Wi-Fi)', defaultCategory: 'plug', defaultBrand: 'wifi_client', protocolHint: 'ESP / HTTP' }],
+]);
+
+export interface SmartWifiClassification {
+  brand: DeviceBrand;
+  category: DeviceCategory;
+  vendor: string;
+  protocol: string;
+  confidence: 'high' | 'medium' | 'low';
+  model: string;
+  suggestedName: string;
+  streamUrl?: string;
+}
+
+export function classifySmartWifiDevice(input: {
+  ip: string;
+  mac: string;
+  ports?: number[];
+  httpHint?: string;
+  ssdp?: { friendlyName?: string; manufacturer?: string; modelName?: string };
+  model?: string;
+  hasWizResponse?: boolean;
+}): SmartWifiClassification {
+  const ports = input.ports || [];
+  const oui = input.mac.includes(':') ? getOui(input.mac) : '';
+  const modelUpper = (input.model || input.ssdp?.modelName || '').toUpperCase().trim();
+  const lowerHint = `${input.httpHint || ''} ${input.ssdp?.friendlyName || ''} ${input.ssdp?.manufacturer || ''} ${input.ssdp?.modelName || ''} ${input.model || ''}`.toLowerCase();
+  const isRouterIp = input.ip.endsWith('.1') || input.ip.endsWith('.254');
+
+  // Tapo / TP-Link Kasa explicit model classification
+  const isTpLinkOui = TPLINK_OUIS.has(oui);
+  const isTpLinkBrand = isTpLinkOui || /\b(tapo|kasa|tp-link|tplink)\b/.test(lowerHint);
+  if (modelUpper) {
+    if (/^(L5|L6|L9|KL|LB)\d/.test(modelUpper) || (isTpLinkBrand && /\b(bulb|lamp|light|strip|ampoule|lumiere|lumière)\b/.test(lowerHint))) {
+      const brand: DeviceBrand = /^K|^LB/.test(modelUpper) ? 'tplink' : 'tapo';
+      return {
+        brand,
+        category: 'bulb',
+        vendor: brand === 'tapo' ? 'TP-Link Tapo' : 'TP-Link Kasa',
+        protocol: brand === 'tapo' ? 'Tapo LAN/Cloud' : 'Kasa UDP/TCP',
+        confidence: 'high',
+        model: input.model || input.ssdp?.modelName || modelUpper,
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Ampoule ${modelUpper}`),
+      };
+    }
+    if (/^(P1|P3|P4|HS|KP|EP|S2|S5)\d/.test(modelUpper)) {
+      const brand: DeviceBrand = /^(HS|KP|EP)/.test(modelUpper) ? 'tplink' : 'tapo';
+      return {
+        brand,
+        category: 'plug',
+        vendor: brand === 'tapo' ? 'TP-Link Tapo' : 'TP-Link Kasa',
+        protocol: brand === 'tapo' ? 'Tapo LAN/Cloud' : 'Kasa UDP/TCP',
+        confidence: 'high',
+        model: input.model || input.ssdp?.modelName || modelUpper,
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Prise ${modelUpper}`),
+      };
+    }
+    if (/^(T1|T3)\d/.test(modelUpper)) {
+      return {
+        brand: 'tapo',
+        category: 'sensor',
+        vendor: 'TP-Link Tapo',
+        protocol: 'Tapo Hub/Cloud',
+        confidence: 'high',
+        model: input.model || input.ssdp?.modelName || modelUpper,
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Capteur ${modelUpper}`),
+      };
+    }
+    if (/^C[1-5]\d/.test(modelUpper)) {
+      const rtspPort = ports.includes(8554) && !ports.includes(554) ? 8554 : 554;
+      return {
+        brand: 'camera',
+        category: 'camera',
+        vendor: 'TP-Link Tapo',
+        protocol: 'RTSP / ONVIF',
+        confidence: 'high',
+        model: input.model || input.ssdp?.modelName || modelUpper,
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Caméra ${modelUpper}`),
+        streamUrl: `rtsp://${input.ip}:${rtspPort}/stream1`,
+      };
+    }
+  }
+
+  // Camera detection (ports, OUI, hint)
+  const isCameraPort = ports.includes(554) || ports.includes(2020) || ports.includes(8554);
+  const cameraVendor = CAMERA_VENDOR_OUIS.get(oui);
+  if (isCameraPort || cameraVendor || /\b(camera|ipcam|nvr|dvr|onvif|rtsp)\b/.test(lowerHint)) {
+    const camModel = cameraVendor || input.ssdp?.modelName || (isTpLinkOui ? 'Caméra Tapo Wi-Fi' : 'Caméra IP Wi-Fi');
+    const rtspPort = ports.includes(8554) && !ports.includes(554) ? 8554 : 554;
+    return {
+      brand: 'camera',
+      category: 'camera',
+      vendor: cameraVendor || (isTpLinkOui ? 'TP-Link Tapo' : 'Caméra IP'),
+      protocol: isCameraPort ? 'RTSP / ONVIF' : 'LAN / OUI',
+      confidence: isCameraPort || cameraVendor ? 'high' : 'medium',
+      model: camModel,
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${camModel} (${input.ip})`),
+      streamUrl: `rtsp://${input.ip}:${rtspPort}/stream1`,
+    };
+  }
+
+  // WiZ smart lighting (UDP 38899 or hint)
+  if (input.hasWizResponse || lowerHint.includes('wiz')) {
+    return {
+      brand: 'wifi_client',
+      category: 'bulb',
+      vendor: 'WiZ',
+      protocol: 'WiZ UDP 38899',
+      confidence: 'high',
+      model: input.model || input.ssdp?.modelName || 'Ampoule WiZ',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Ampoule WiZ (${input.ip})`),
+    };
+  }
+
+  // Yeelight smart lighting (TCP 55443 or hint)
+  if (ports.includes(55443) || lowerHint.includes('yeelight')) {
+    return {
+      brand: 'wifi_client',
+      category: 'bulb',
+      vendor: 'Yeelight',
+      protocol: 'Yeelight TCP 55443',
+      confidence: 'high',
+      model: input.model || input.ssdp?.modelName || 'Ampoule Yeelight',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Ampoule Yeelight (${input.ip})`),
+    };
+  }
+
+  // Philips Hue / LIFX / Govee hints
+  if (/\b(philips hue|hue bridge|lifx|govee)\b/.test(lowerHint)) {
+    const vendor = lowerHint.includes('lifx') ? 'LIFX' : lowerHint.includes('govee') ? 'Govee' : 'Philips Hue';
+    return {
+      brand: 'wifi_client',
+      category: 'bulb',
+      vendor,
+      protocol: `${vendor} LAN`,
+      confidence: 'high',
+      model: input.model || input.ssdp?.modelName || vendor,
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Lumière ${vendor} (${input.ip})`),
+    };
+  }
+
+  // Shelly / Tasmota / ESPHome
+  if (/\b(shelly|tasmota|esphome)\b/.test(lowerHint)) {
+    const vendor = lowerHint.includes('shelly') ? 'Shelly' : lowerHint.includes('tasmota') ? 'Tasmota' : 'ESPHome';
+    const isLight = /\b(bulb|lamp|light|dimmer|rgb|led|ampoule|lumiere|lumière)\b/.test(lowerHint);
+    return {
+      brand: 'wifi_client',
+      category: isLight ? 'bulb' : 'plug',
+      vendor,
+      protocol: `${vendor} HTTP`,
+      confidence: 'high',
+      model: input.model || input.ssdp?.modelName || vendor,
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${isLight ? 'Lumière' : 'Prise'} ${vendor} (${input.ip})`),
+    };
+  }
+
+  // Tuya / Smart Life (port 6668 or hint)
+  if (ports.includes(6668) || /\b(tuya|smart life|smartlife)\b/.test(lowerHint)) {
+    const isLight = /\b(bulb|lamp|light|rgb|strip|led|ampoule|lumiere|lumière)\b/.test(lowerHint);
+    return {
+      brand: 'wifi_client',
+      category: isLight ? 'bulb' : 'plug',
+      vendor: 'Tuya / Smart Life',
+      protocol: ports.includes(6668) ? 'Tuya TCP 6668' : 'Tuya / OUI',
+      confidence: ports.includes(6668) ? 'high' : 'medium',
+      model: input.model || input.ssdp?.modelName || 'Appareil Tuya Wi-Fi',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${isLight ? 'Lumière' : 'Prise'} Tuya (${input.ip})`),
+    };
+  }
+
+  // Sonoff / eWeLink (port 8081 or hint)
+  if (ports.includes(8081) || /\b(sonoff|ewelink)\b/.test(lowerHint)) {
+    const isLight = /\b(bulb|lamp|light|led|ampoule|lumiere|lumière)\b/.test(lowerHint);
+    return {
+      brand: 'wifi_client',
+      category: isLight ? 'bulb' : 'plug',
+      vendor: 'Sonoff / eWeLink',
+      protocol: ports.includes(8081) ? 'Sonoff TCP 8081' : 'eWeLink / OUI',
+      confidence: ports.includes(8081) ? 'high' : 'medium',
+      model: input.model || input.ssdp?.modelName || 'Appareil Sonoff Wi-Fi',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${isLight ? 'Lumière' : 'Prise'} Sonoff (${input.ip})`),
+    };
+  }
+
+  // TP-Link router / Tapo generic / Kasa port 9999
+  if (ports.includes(9999)) {
+    const isLight = /\b(bulb|lamp|light|strip|ampoule|lumiere|lumière)\b/.test(lowerHint);
+    return {
+      brand: 'tplink',
+      category: isLight ? 'bulb' : 'plug',
+      vendor: 'TP-Link Kasa',
+      protocol: 'Kasa TCP 9999',
+      confidence: 'high',
+      model: input.model || input.ssdp?.modelName || 'TP-Link Kasa',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${isLight ? 'Ampoule' : 'Prise'} Kasa (${input.ip})`),
+    };
+  }
+
+  if (isTpLinkOui || /\b(tp-link|archer|deco|tapo)\b/.test(lowerHint)) {
+    const isRouter = isRouterIp || /\b(archer|deco|router|gateway|routeur)\b/.test(lowerHint);
+    if (isRouter) {
+      return {
+        brand: 'tplink',
+        category: 'router',
+        vendor: 'TP-Link',
+        protocol: 'HTTP / SSDP',
+        confidence: 'high',
+        model: input.ssdp?.modelName || 'Routeur TP-Link',
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || (input.httpHint && input.httpHint.length < 40 ? input.httpHint : ''), `Routeur TP-Link (${input.ip})`),
+      };
+    }
+    if (lowerHint.includes('tapo')) {
+      const isLight = /\b(bulb|lamp|light|strip|ampoule|lumiere|lumière)\b/.test(lowerHint);
+      return {
+        brand: 'tapo',
+        category: isLight ? 'bulb' : 'plug',
+        vendor: 'TP-Link Tapo',
+        protocol: 'Tapo LAN',
+        confidence: 'medium',
+        model: usableDeviceName(input.ssdp?.modelName || '', 'TP-Link Tapo'),
+        suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Appareil Tapo (${input.ip})`),
+      };
+    }
+    return {
+      brand: 'wifi_client',
+      category: 'client',
+      vendor: 'TP-Link',
+      protocol: 'OUI / LAN',
+      confidence: 'low',
+      model: usableDeviceName(input.ssdp?.modelName || '', 'Appareil TP-Link'),
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Appareil TP-Link (${input.ip})`),
+    };
+  }
+
+  // Amazon Echo / Alexa
+  if (AMAZON_OUIS.has(oui) || /\b(alexa|echo)\b/.test(lowerHint)) {
+    return {
+      brand: 'alexa',
+      category: 'echo',
+      vendor: 'Amazon',
+      protocol: 'Echo / LAN',
+      confidence: AMAZON_OUIS.has(oui) ? 'high' : 'medium',
+      model: input.ssdp?.modelName || 'Amazon Echo',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Amazon Echo (${input.ip})`),
+    };
+  }
+
+  // Generic IoT Vendor OUI lookup
+  const smartVendor = SMART_VENDOR_OUIS.get(oui);
+  if (smartVendor) {
+    const isLight = smartVendor.defaultCategory === 'bulb' || /\b(bulb|lamp|light|led|ampoule|lumiere|lumière)\b/.test(lowerHint);
+    const category: DeviceCategory = isLight ? 'bulb' : smartVendor.defaultCategory;
+    const catLabel = category === 'bulb' ? 'Lumière' : category === 'sensor' ? 'Capteur' : 'Prise';
+    return {
+      brand: smartVendor.defaultBrand,
+      category,
+      vendor: smartVendor.vendor,
+      protocol: smartVendor.protocolHint,
+      confidence: 'medium',
+      model: input.model || input.ssdp?.modelName || smartVendor.vendor,
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `${catLabel} ${smartVendor.vendor} (${input.ip})`),
+    };
+  }
+
+  // Fallback router or generic Wi-Fi client
+  if (isRouterIp || /\b(router|gateway|livebox|freebox|bbox|home hub|giga hub)\b/.test(lowerHint)) {
+    return {
+      brand: 'tplink',
+      category: 'router',
+      vendor: input.ssdp?.manufacturer || 'Passerelle Wi-Fi',
+      protocol: 'HTTP / SSDP',
+      confidence: isRouterIp ? 'medium' : 'low',
+      model: input.ssdp?.modelName || 'Routeur / Passerelle',
+      suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Passerelle / Routeur (${input.ip})`),
+    };
+  }
+
+  return {
+    brand: 'wifi_client',
+    category: 'client',
+    vendor: input.ssdp?.manufacturer || 'Client Wi-Fi',
+    protocol: ports.includes(443) ? 'HTTPS' : ports.includes(80) ? 'HTTP' : 'ARP / LAN',
+    confidence: 'low',
+    model: input.ssdp?.modelName || (ports.includes(443) ? 'Hôte HTTPS' : 'Client Wi-Fi'),
+    suggestedName: usableDeviceName(input.ssdp?.friendlyName || '', `Équipement Wi-Fi (${input.ip})`),
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -1071,8 +1420,78 @@ function probeTcpPort(ip: string, port: number, timeoutMs = 210): Promise<boolea
   });
 }
 
+async function discoverWizUdp(broadcastTargets: string[], timeoutMs = 1300): Promise<DiscoveredHardware[]> {
+  return new Promise((resolve) => {
+    const found = new Map<string, DiscoveredHardware>();
+    const socket = dgram.createSocket('udp4');
+    const payload = Buffer.from(JSON.stringify({ method: 'getPilot', params: {} }));
+
+    const done = () => {
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    socket.on('error', () => done());
+    socket.on('message', (msg, rinfo) => {
+      try {
+        const parsed = JSON.parse(msg.toString('utf8')) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object' || !isRecord(parsed.result)) return;
+        const result = parsed.result;
+        const mac = typeof result.mac === 'string' && result.mac ? normalizeMac(result.mac) : rinfo.address;
+        const stateOn = typeof result.state === 'boolean' ? result.state : true;
+        const dimming = typeof result.dimming === 'number' ? Math.max(1, Math.min(100, Math.round(result.dimming))) : 100;
+        const moduleName = typeof result.moduleName === 'string' ? result.moduleName : 'Ampoule WiZ';
+        const isPlug = /socket|plug/i.test(moduleName);
+        found.set(rinfo.address, {
+          key: mac,
+          name: `${isPlug ? 'Prise' : 'Ampoule'} WiZ (${rinfo.address})`,
+          brand: 'wifi_client',
+          category: isPlug ? 'plug' : 'bulb',
+          room: 'Wi-Fi Local',
+          ipAddress: rinfo.address,
+          macAddress: mac,
+          wifiBand: '2.4 GHz',
+          isOn: stateOn,
+          powerWatts: isPlug ? 0 : 8.5,
+          brightness: dimming,
+          signalDbm: typeof result.rssi === 'number' ? result.rssi : -50,
+          streamUrl: '',
+          snapshotUrl: '',
+          source: 'lan_scan',
+          externalId: `wiz-${mac}`,
+          model: moduleName,
+          vendor: 'WiZ',
+          protocol: 'WiZ UDP 38899',
+          confidence: 'high',
+          ports: [38899],
+        });
+      } catch {
+        // ignore malformed packets
+      }
+    });
+
+    socket.bind(0, () => {
+      try {
+        socket.setBroadcast(true);
+        for (const target of broadcastTargets) {
+          socket.send(payload, 0, payload.length, 38899, target, () => {
+            // ignore send errors
+          });
+        }
+      } catch {
+        // ignore
+      }
+      setTimeout(done, timeoutMs);
+    });
+  });
+}
+
 async function probeHostPorts(ip: string): Promise<number[]> {
-  const ports = [80, 443, 554, 2020, 9999, 8000, 8080, 8554];
+  const ports = [80, 443, 554, 2020, 6668, 8000, 8080, 8081, 8554, 9999, 55443];
   const results = await Promise.all(ports.map(async (p) => ((await probeTcpPort(ip, p)) ? p : null)));
   return results.filter((p): p is number => p !== null);
 }
@@ -1169,10 +1588,11 @@ export async function scanLocalNetwork(): Promise<{
     }
   })();
 
-  const [kasaDevices, tdpDevices, onvifCameras, ssdpMeta] = await Promise.all([
+  const [kasaDevices, tdpDevices, onvifCameras, wizDevices, ssdpMeta] = await Promise.all([
     isCloudSandbox ? Promise.resolve([]) : discoverKasaUdp(broadcastTargets),
     isCloudSandbox ? Promise.resolve([]) : discoverTapoTdpUdp(broadcastTargets),
     isCloudSandbox ? Promise.resolve([]) : discoverOnvifCameras(),
+    isCloudSandbox ? Promise.resolve([]) : discoverWizUdp(broadcastTargets),
     isCloudSandbox ? Promise.resolve(new Map()) : discoverSsdpDevices(),
     sweepPromise,
   ]);
@@ -1190,6 +1610,7 @@ export async function scanLocalNetwork(): Promise<{
     if (!prev) {
       byIp.set(dev.ipAddress, dev);
     } else {
+      const mergedPorts = Array.from(new Set([...(prev.ports || []), ...(dev.ports || [])]));
       byIp.set(dev.ipAddress, {
         ...prev,
         ...dev,
@@ -1198,13 +1619,42 @@ export async function scanLocalNetwork(): Promise<{
         streamUrl: dev.streamUrl || prev.streamUrl,
         snapshotUrl: dev.snapshotUrl || prev.snapshotUrl,
         model: dev.model || prev.model,
+        vendor: dev.vendor || prev.vendor,
+        protocol: dev.protocol || prev.protocol,
+        confidence: dev.confidence || prev.confidence,
+        ports: mergedPorts,
       });
     }
   };
 
-  for (const d of tdpDevices) mergeDevice(d);
-  for (const d of kasaDevices) mergeDevice(d);
-  for (const d of onvifCameras) mergeDevice(d);
+  for (const d of tdpDevices) {
+    mergeDevice({
+      ...d,
+      vendor: d.vendor || 'TP-Link Tapo',
+      protocol: d.protocol || 'Tapo TDP UDP',
+      confidence: d.confidence || 'high',
+      ports: d.ports || subnetPorts.get(d.ipAddress) || [],
+    });
+  }
+  for (const d of kasaDevices) {
+    mergeDevice({
+      ...d,
+      vendor: d.vendor || 'TP-Link Kasa',
+      protocol: d.protocol || 'Kasa UDP 9999',
+      confidence: d.confidence || 'high',
+      ports: d.ports || subnetPorts.get(d.ipAddress) || [9999],
+    });
+  }
+  for (const d of onvifCameras) {
+    mergeDevice({
+      ...d,
+      vendor: d.vendor || 'ONVIF',
+      protocol: d.protocol || 'ONVIF / RTSP',
+      confidence: d.confidence || 'high',
+      ports: d.ports || subnetPorts.get(d.ipAddress) || [],
+    });
+  }
+  for (const d of wizDevices) mergeDevice(d);
 
   // Inspect ARP + Open Port hosts not yet categorized by UDP
   const candidateIps = new Set<string>([...subnetPorts.keys(), ...arpMacs.keys()]);
@@ -1213,156 +1663,55 @@ export async function scanLocalNetwork(): Promise<{
       if (byIp.has(ip)) return;
       const ports = subnetPorts.get(ip) || [];
       const mac = arpMacs.get(ip) || ip;
-      const oui = mac.includes(':') ? getOui(mac) : '';
       const ssdp = ssdpMeta.get(ip);
 
       let httpHint = '';
       if (ports.includes(80) || ports.includes(443)) {
         httpHint = await probeHttpTitle(ip, ports.includes(80) ? 80 : 443);
+      } else if (ports.includes(8081)) {
+        httpHint = await probeHttpTitle(ip, 8081);
       }
 
-      const lowerHint = `${httpHint} ${ssdp?.friendlyName || ''} ${ssdp?.manufacturer || ''} ${ssdp?.modelName || ''}`.toLowerCase();
-      const isCameraPort = ports.includes(554) || ports.includes(2020) || ports.includes(8554);
-      const isTpLinkOui = TPLINK_OUIS.has(oui);
-      const isAmazonOui = AMAZON_OUIS.has(oui);
-      const cameraVendor = CAMERA_VENDOR_OUIS.get(oui);
-      const isRouterIp = ip.endsWith('.1') || ip.endsWith('.254');
-
-      if (isCameraPort || cameraVendor || lowerHint.includes('camera') || lowerHint.includes('ipcam') || lowerHint.includes('nvr')) {
-        const camModel = cameraVendor || ssdp?.modelName || (isTpLinkOui ? 'Caméra Tapo Wi-Fi' : 'Caméra IP Wi-Fi');
-        const rtspPort = ports.includes(8554) && !ports.includes(554) ? 8554 : 554;
-        mergeDevice({
-          key: mac,
-          name: ssdp?.friendlyName || `${camModel} (${ip})`,
-          brand: 'camera',
-          category: 'camera',
-          room: 'Wi-Fi Local',
-          ipAddress: ip,
-          macAddress: mac,
-          wifiBand: '2.4 GHz',
-          isOn: true,
-          powerWatts: 4.5,
-          brightness: 100,
-          signalDbm: -52,
-          streamUrl: `rtsp://${ip}:${rtspPort}/stream1`,
-          snapshotUrl: '',
-          source: 'lan_scan',
-          externalId: `cam-${mac}`,
-          model: camModel,
-        });
+      const cls = classifySmartWifiDevice({ ip, mac, ports, httpHint, ssdp });
+      if (ports.length === 0 && cls.confidence === 'low' && cls.category === 'client') {
         return;
       }
 
-      if (isTpLinkOui || lowerHint.includes('tp-link') || lowerHint.includes('archer') || lowerHint.includes('deco') || lowerHint.includes('tapo')) {
-        const isRouter = isRouterIp || lowerHint.includes('archer') || lowerHint.includes('deco') || lowerHint.includes('router') || lowerHint.includes('gateway');
-        if (isRouter) {
-          mergeDevice({
-            key: mac,
-            name: ssdp?.friendlyName || (httpHint && httpHint.length < 40 ? httpHint : `Routeur TP-Link (${ip})`),
-            brand: 'tplink',
-            category: 'router',
-            room: 'Réseau Principal',
-            ipAddress: ip,
-            macAddress: mac,
-            wifiBand: 'Ethernet',
-            isOn: true,
-            powerWatts: 14.0,
-            brightness: 100,
-            signalDbm: -32,
-            streamUrl: '',
-            snapshotUrl: '',
-            source: 'lan_scan',
-            externalId: `tplink-${mac}`,
-            model: ssdp?.modelName || 'Routeur TP-Link',
-          });
-        } else if (lowerHint.includes('tapo')) {
-          mergeDevice({
-            key: mac,
-            name: usableDeviceName(ssdp?.friendlyName || '', `Appareil Tapo (${ip})`),
-            brand: 'tapo',
-            category: 'plug',
-            room: 'Wi-Fi Local',
-            ipAddress: ip,
-            macAddress: mac,
-            wifiBand: '2.4 GHz',
-            isOn: true,
-            powerWatts: 10.0,
-            brightness: 100,
-            signalDbm: -50,
-            streamUrl: '',
-            snapshotUrl: '',
-            source: 'lan_scan',
-            externalId: `tapo-${mac}`,
-            model: usableDeviceName(ssdp?.modelName || '', 'TP-Link Tapo'),
-          });
-        } else {
-          mergeDevice({
-            key: mac,
-            name: usableDeviceName(ssdp?.friendlyName || '', `Appareil TP-Link (${ip})`),
-            brand: 'wifi_client',
-            category: 'client',
-            room: 'Wi-Fi Local',
-            ipAddress: ip,
-            macAddress: mac,
-            wifiBand: '2.4 GHz',
-            isOn: true,
-            powerWatts: 0,
-            brightness: 100,
-            signalDbm: -50,
-            streamUrl: '',
-            snapshotUrl: '',
-            source: 'lan_scan',
-            externalId: `lan-${mac}`,
-            model: usableDeviceName(ssdp?.modelName || '', 'Appareil TP-Link'),
-          });
-        }
-        return;
-      }
+      const isRouter = cls.category === 'router';
+      const externalPrefix =
+        cls.brand === 'camera'
+          ? 'cam'
+          : cls.brand === 'tplink'
+            ? 'tplink'
+            : cls.brand === 'tapo'
+              ? 'tapo'
+              : cls.brand === 'alexa'
+                ? 'alexa'
+                : 'lan';
 
-      if (isAmazonOui || lowerHint.includes('alexa') || lowerHint.includes('echo')) {
-        mergeDevice({
-          key: mac,
-          name: ssdp?.friendlyName || `Amazon Echo (${ip})`,
-          brand: 'alexa',
-          category: 'echo',
-          room: 'Wi-Fi Local',
-          ipAddress: ip,
-          macAddress: mac,
-          wifiBand: '5 GHz',
-          isOn: true,
-          powerWatts: 4.5,
-          brightness: 70,
-          signalDbm: -48,
-          streamUrl: '',
-          snapshotUrl: '',
-          source: 'lan_scan',
-          externalId: `alexa-${mac}`,
-          model: ssdp?.modelName || 'Amazon Echo',
-        });
-        return;
-      }
-
-      if (ports.length > 0) {
-        mergeDevice({
-          key: mac,
-          name: ssdp?.friendlyName || (isRouterIp ? `Passerelle / Routeur (${ip})` : `Équipement Wi-Fi (${ip})`),
-          brand: isRouterIp ? 'tplink' : 'wifi_client',
-          category: isRouterIp ? 'router' : 'client',
-          room: 'Wi-Fi Local',
-          ipAddress: ip,
-          macAddress: mac,
-          wifiBand: '5 GHz',
-          isOn: true,
-          powerWatts: isRouterIp ? 14.0 : 12.0,
-          brightness: 100,
-          signalDbm: -52,
-          streamUrl: '',
-          snapshotUrl: '',
-          source: 'lan_scan',
-          externalId: `lan-${mac}`,
-          model: ssdp?.modelName || (ports.includes(443) ? 'Hôte HTTPS' : 'Client Wi-Fi'),
-        });
-      }
+      mergeDevice({
+        key: mac,
+        name: cls.suggestedName,
+        brand: cls.brand,
+        category: cls.category,
+        room: isRouter ? 'Réseau Principal' : 'Wi-Fi Local',
+        ipAddress: ip,
+        macAddress: mac,
+        wifiBand: isRouter ? 'Ethernet' : cls.category === 'echo' ? '5 GHz' : '2.4 GHz',
+        isOn: true,
+        powerWatts: isRouter ? 14.0 : cls.category === 'bulb' ? 8.5 : cls.category === 'camera' || cls.category === 'echo' ? 4.5 : cls.category === 'plug' ? 10.0 : 0,
+        brightness: cls.category === 'echo' ? 70 : 100,
+        signalDbm: isRouter ? -32 : -50,
+        streamUrl: cls.streamUrl || '',
+        snapshotUrl: '',
+        source: 'lan_scan',
+        externalId: `${externalPrefix}-${mac}`,
+        model: cls.model,
+        vendor: cls.vendor,
+        protocol: cls.protocol,
+        confidence: cls.confidence,
+        ports,
+      });
     })
   );
 

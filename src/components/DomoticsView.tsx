@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import { PasswordInput } from './PasswordInput';
+import { WifiDiscoveryPanel, type DiscoveryScanResult } from './WifiDiscoveryPanel';
 import type {
   AlexaRemoteCommand,
   AlexaRemoteDevice,
@@ -32,6 +33,7 @@ import type {
   DeviceCategory,
   DeviceGroupSummary,
   DeviceSource,
+  DiscoveryState,
   GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
@@ -161,6 +163,24 @@ interface DomoticsViewProps {
   onRunRoutine: (id: number) => Promise<void>;
   onDisconnectAlexa: () => Promise<void>;
   onLoadGigaHubWifiTraffic: () => Promise<WifiTrafficSummary>;
+  onOpenSmartActions?: () => void;
+  discovery?: DiscoveryState | null;
+  onDiscoveryScan?: (includeIgnored?: boolean) => Promise<DiscoveryScanResult>;
+  onDiscoveryRefresh?: (includeIgnored: boolean) => Promise<DiscoveryState>;
+  onAddDiscovered?: (
+    id: number,
+    payload: {
+      name?: string;
+      brand?: DeviceBrand;
+      category?: DeviceCategory;
+      room?: string;
+      model?: string;
+    }
+  ) => Promise<HomeDevice>;
+  onDismissDiscovered?: (id: number, includeIgnored: boolean) => Promise<DiscoveryState>;
+  onRestoreDiscovered?: (id: number) => Promise<DiscoveryState>;
+  onClearDiscovered?: (scope: 'ignored' | 'pending') => Promise<DiscoveryState>;
+  onToggleAutoScan?: (enabled: boolean) => Promise<DiscoveryState>;
 }
 
 type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
@@ -232,6 +252,15 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onRunRoutine,
   onDisconnectAlexa,
   onLoadGigaHubWifiTraffic,
+  onOpenSmartActions,
+  discovery = null,
+  onDiscoveryScan,
+  onDiscoveryRefresh,
+  onAddDiscovered,
+  onDismissDiscovered,
+  onRestoreDiscovered,
+  onClearDiscovered,
+  onToggleAutoScan,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
@@ -1338,6 +1367,27 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         }}
       />
 
+      {/* Automatic Wi-Fi Device Detection Queue */}
+      {(filter === 'all' || filter === 'tapo' || filter === 'network') &&
+        onDiscoveryScan &&
+        onDiscoveryRefresh &&
+        onAddDiscovered &&
+        onDismissDiscovered &&
+        onRestoreDiscovered &&
+        onClearDiscovered &&
+        onToggleAutoScan && (
+          <WifiDiscoveryPanel
+            discovery={discovery}
+            onScan={onDiscoveryScan}
+            onRefresh={onDiscoveryRefresh}
+            onAdd={onAddDiscovered}
+            onDismiss={onDismissDiscovered}
+            onRestore={onRestoreDiscovered}
+            onClear={onClearDiscovered}
+            onToggleAutoScan={onToggleAutoScan}
+          />
+        )}
+
       {/* Synchronized Groups & Rooms Panel (Tapo · Alexa · Home Assistant · Local) */}
       {(filter === 'all' || filter === 'tapo' || filter === 'alexa' || filter === 'network') && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
@@ -2220,17 +2270,29 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   Déclenche les lampes et prises synchronisées ainsi que les routines de votre compte Alexa.
                 </p>
               </div>
-              {(alexaRemoteStatus?.configured || integrations?.hasAlexaAccount) && (
-                <button
-                  type="button"
-                  disabled={syncingRoutines}
-                  onClick={() => void handleSyncRoutinesClick()}
-                  className="inline-flex items-center gap-1.5 self-start px-3 py-1.5 text-xs font-medium bg-sky-700 hover:bg-sky-800 text-white rounded-lg disabled:opacity-50 cursor-pointer shrink-0"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingRoutines ? 'animate-spin' : ''}`} />
-                  {syncingRoutines ? 'Synchronisation…' : 'Synchroniser routines Alexa'}
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onOpenSmartActions && (
+                  <button
+                    type="button"
+                    onClick={onOpenSmartActions}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Raccourcis &amp; Auto
+                  </button>
+                )}
+                {(alexaRemoteStatus?.configured || integrations?.hasAlexaAccount) && (
+                  <button
+                    type="button"
+                    disabled={syncingRoutines}
+                    onClick={() => void handleSyncRoutinesClick()}
+                    className="inline-flex items-center gap-1.5 self-start px-3 py-1.5 text-xs font-medium bg-sky-700 hover:bg-sky-800 text-white rounded-lg disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingRoutines ? 'animate-spin' : ''}`} />
+                    {syncingRoutines ? 'Synchronisation…' : 'Synchroniser routines Alexa'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">

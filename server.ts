@@ -36,6 +36,8 @@ import {
   controlAlexaSmarthomeDevice,
   controlAlexaSmarthomeGroup,
   createAlexaSmarthomeGroup,
+  createOrUpdateAlexaRoutine,
+  deleteAlexaRoutine,
   deleteAlexaSmarthomeGroup,
   disconnectAlexa,
   discoverAlexaSmarthomeDevices,
@@ -74,6 +76,7 @@ import {
 import {
   buildCameraRtspCandidates,
   classifyCameraFfmpegError,
+  classifySmartWifiDevice,
   controlCameraPrivacyMode,
   controlPhysicalDevice,
   discoverOnvifStreamUri,
@@ -89,10 +92,21 @@ import {
   type DiscoveredHardware,
 } from './server/networkDiscovery.ts';
 import {
+  listTapoCloudSmartActions,
   renameTapoCloudDevice,
   resolveColorHsv,
   trySyncTapoCloudGroup,
+  trySyncTapoCloudSmartAction,
 } from './server/tapoCloud.ts';
+import {
+  buildAlexaTextCommandsForAction,
+  evaluateSmartActionConditions,
+  getMinuteBucketKey,
+  isEffectiveTimeActive,
+  isSmartActionScheduledNow,
+  mapSmartActionRow,
+  sanitizeSmartActionInput,
+} from './server/smartActions.ts';
 import {
   controlFireTv,
   pairSamsungTv,
@@ -121,8 +135,13 @@ import type {
   DeviceGroupSummary,
   DeviceSource,
   DeviceStatus,
+  DiscoveredDeviceCandidate,
+  DiscoveryState,
   HomeDevice,
   QosPriority,
+  SmartAction,
+  SmartActionStep,
+  SmartActionSyncStatusMap,
   UserRole,
 } from './src/types.ts';
 
@@ -2475,6 +2494,10 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     forceStopCameraRecording(id);
   }
   broadcastEvent('device:updated', updated);
+  const wasOn = Boolean(existing.is_on);
+  if (wasOn !== updated.isOn) {
+    void triggerSmartActionsForDeviceEvent(updated.id, updated.isOn ? 'turned_on' : 'turned_off', req.user!.username);
+  }
   logActivity(
     req.user!.username,
     req.user!.clientPlatform,
@@ -3706,9 +3729,510 @@ app.post('/api/integrations/home-assistant/players/:entityId/volume', requireAut
   }
 });
 
+const VALID_DEVICE_BRANDS: DeviceBrand[] = ['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'];
+const VALID_DEVICE_CATEGORIES: DeviceCategory[] = ['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'];
+const AUTO_WIFI_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+let wifiDiscoveryInFlight = false;
+let wifiAutoScanTimer: ReturnType<typeof setInterval> | null = null;
+
+function isAutoWifiScanEnabled(): boolean {
+  const row = db.prepare("SELECT value FROM app_meta WHERE key = 'auto_wifi_scan'").get() as { value: string } | undefined;
+  return row ? row.value === '1' : true;
+}
+
+function mapDiscoveredRow(r: Record<string, unknown>): DiscoveredDeviceCandidate {
+  let ports: number[] = [];
+  try {
+    const parsed = JSON.parse(String(r.ports_json || '[]'));
+    if (Array.isArray(parsed)) {
+      ports = parsed.filter((p): p is number => typeof p === 'number' && Number.isFinite(p));
+    }
+  } catch {
+    ports = [];
+  }
+  const brand = VALID_DEVICE_BRANDS.includes(r.suggested_brand as DeviceBrand)
+    ? (r.suggested_brand as DeviceBrand)
+    : 'wifi_client';
+  const category = VALID_DEVICE_CATEGORIES.includes(r.suggested_category as DeviceCategory)
+    ? (r.suggested_category as DeviceCategory)
+    : 'client';
+  const confidence = r.confidence === 'high' || r.confidence === 'medium' ? r.confidence : 'low';
+  const status = r.status === 'added' || r.status === 'ignored' ? r.status : 'pending';
+  return {
+    id: Number(r.id),
+    macAddress: String(r.mac_address || ''),
+    ipAddress: String(r.ip_address || ''),
+    name: String(r.name || ''),
+    suggestedBrand: brand,
+    suggestedCategory: category,
+    model: String(r.model || ''),
+    vendor: String(r.vendor || ''),
+    protocol: String(r.protocol || ''),
+    confidence,
+    ports,
+    externalId: String(r.external_id || ''),
+    streamUrl: String(r.stream_url || ''),
+    status,
+    firstSeenAt: String(r.first_seen_at || ''),
+    lastSeenAt: String(r.last_seen_at || ''),
+  };
+}
+
+function getDiscoveryState(includeIgnored = false): DiscoveryState {
+  const rows = includeIgnored
+    ? (db.prepare("SELECT * FROM discovered_devices WHERE status IN ('pending', 'ignored') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, last_seen_at DESC").all() as Array<Record<string, unknown>>)
+    : (db.prepare("SELECT * FROM discovered_devices WHERE status = 'pending' ORDER BY CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, last_seen_at DESC").all() as Array<Record<string, unknown>>);
+  const cfg = db.prepare('SELECT last_lan_scan_at FROM integrations_config WHERE id = 1').get() as { last_lan_scan_at: string | null } | undefined;
+  const netInfo = getLocalNetworkInfo();
+  return {
+    candidates: rows.map(mapDiscoveredRow),
+    autoScanEnabled: isAutoWifiScanEnabled(),
+    lastScanAt: cfg?.last_lan_scan_at || null,
+    isCloudSandbox: netInfo.isCloudSandbox,
+    localSubnets: netInfo.subnets.map((s) => ({ name: s.name, address: s.address, cidr: s.cidr })),
+  };
+}
+
+function isDeviceAlreadyRegistered(item: { macAddress: string; ipAddress: string; externalId: string }): boolean {
+  if (item.externalId) {
+    const byExt = db.prepare('SELECT id FROM devices WHERE external_id = ?').get(item.externalId);
+    if (byExt) return true;
+  }
+  const normMac = normalizeMac(item.macAddress || '');
+  if (normMac && normMac.includes(':')) {
+    const byMac = db.prepare('SELECT id FROM devices WHERE UPPER(mac_address) = ?').get(normMac);
+    if (byMac) return true;
+  }
+  if (item.ipAddress && item.ipAddress !== 'Tapo Cloud' && item.ipAddress !== 'Alexa Cloud') {
+    const byIp = db.prepare('SELECT id FROM devices WHERE ip_address = ?').get(item.ipAddress);
+    if (byIp) return true;
+  }
+  return false;
+}
+
+function upsertDiscoveredCandidates(items: DiscoveredHardware[]): number {
+  let newPendingCount = 0;
+  const txn = db.transaction((list: DiscoveredHardware[]) => {
+    for (const dev of list) {
+      const mac = normalizeMac(dev.macAddress || dev.ipAddress || dev.externalId || 'UNKNOWN');
+      const ip = String(dev.ipAddress || '').trim().slice(0, 64) || 'Wi-Fi';
+      const externalId = String(dev.externalId || '').trim().slice(0, 180);
+
+      if (isDeviceAlreadyRegistered({ macAddress: mac, ipAddress: ip, externalId })) {
+        // Keep queue tidy if the device is already registered
+        db.prepare("UPDATE discovered_devices SET status = 'added', last_seen_at = datetime('now') WHERE (mac_address = ? AND ip_address = ?) OR (? != '' AND external_id = ?)").run(
+          mac,
+          ip,
+          externalId,
+          externalId
+        );
+        continue;
+      }
+
+      const existing = (db
+        .prepare('SELECT id, status FROM discovered_devices WHERE mac_address = ? AND ip_address = ?')
+        .get(mac, ip) ||
+        (externalId
+          ? db.prepare('SELECT id, status FROM discovered_devices WHERE external_id = ? AND external_id != \'\'').get(externalId)
+          : undefined)) as { id: number; status: string } | undefined;
+
+      const portsJson = JSON.stringify(Array.isArray(dev.ports) ? dev.ports.filter((p) => Number.isFinite(p)).slice(0, 20) : []);
+      const confidence = dev.confidence === 'high' || dev.confidence === 'medium' ? dev.confidence : 'low';
+      const vendor = String(dev.vendor || '').slice(0, 80);
+      const protocol = String(dev.protocol || '').slice(0, 80);
+      const model = String(dev.model || '').slice(0, 120);
+      const name = String(dev.name || `${model || 'Appareil Wi-Fi'} (${ip})`).slice(0, 100);
+      const streamUrl = isSafeHttpOrRtspUrl(dev.streamUrl || '') ? String(dev.streamUrl || '').slice(0, 300) : '';
+
+      if (existing) {
+        // Never resurrect ignored or added items automatically; just refresh last_seen_at
+        if (existing.status === 'pending') {
+          db.prepare(`
+            UPDATE discovered_devices
+            SET name = ?, suggested_brand = ?, suggested_category = ?, model = ?, vendor = ?,
+                protocol = ?, confidence = ?, ports_json = ?,
+                external_id = CASE WHEN ? != '' THEN ? ELSE external_id END,
+                stream_url = CASE WHEN ? != '' THEN ? ELSE stream_url END,
+                last_seen_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            name,
+            dev.brand,
+            dev.category,
+            model,
+            vendor,
+            protocol,
+            confidence,
+            portsJson,
+            externalId,
+            externalId,
+            streamUrl,
+            streamUrl,
+            existing.id
+          );
+        } else {
+          db.prepare("UPDATE discovered_devices SET last_seen_at = datetime('now') WHERE id = ?").run(existing.id);
+        }
+      } else {
+        db.prepare(`
+          INSERT OR IGNORE INTO discovered_devices (
+            mac_address, ip_address, name, suggested_brand, suggested_category,
+            model, vendor, protocol, confidence, ports_json, external_id, stream_url, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        `).run(
+          mac,
+          ip,
+          name,
+          dev.brand,
+          dev.category,
+          model,
+          vendor,
+          protocol,
+          confidence,
+          portsJson,
+          externalId,
+          streamUrl
+        );
+        newPendingCount += 1;
+      }
+    }
+  });
+  txn(items);
+  return newPendingCount;
+}
+
+async function runFullWifiDiscovery(actor: string, platform: string, options?: { skipLanInSandbox?: boolean }): Promise<{
+  state: DiscoveryState;
+  scannedCount: number;
+  newPendingCount: number;
+  notes: string[];
+  isCloudSandbox: boolean;
+}> {
+  if (wifiDiscoveryInFlight) {
+    return {
+      state: getDiscoveryState(false),
+      scannedCount: 0,
+      newPendingCount: 0,
+      notes: ['Une détection Wi-Fi est déjà en cours.'],
+      isCloudSandbox: getLocalNetworkInfo().isCloudSandbox,
+    };
+  }
+  wifiDiscoveryInFlight = true;
+  try {
+    const netInfo = getLocalNetworkInfo();
+    const notes: string[] = [];
+    const collected: DiscoveredHardware[] = [];
+
+    if (!options?.skipLanInSandbox || !netInfo.isCloudSandbox) {
+      const lanResult = await scanLocalNetwork();
+      collected.push(...lanResult.devices);
+      notes.push(...lanResult.notes);
+    }
+
+    // Check Tapo Cloud for newly paired bulbs/plugs/cameras not yet added locally
+    const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+      tapo_email: string;
+      tapo_password: string;
+    } | undefined;
+    if (cfg?.tapo_email && cfg?.tapo_password) {
+      try {
+        const tapoRes = await syncTapoCloudDevices(cfg.tapo_email, cfg.tapo_password);
+        for (const d of tapoRes.devices) {
+          const cls = classifySmartWifiDevice({
+            ip: d.ipAddress,
+            mac: d.macAddress,
+            model: d.model,
+            ssdp: { friendlyName: d.name, modelName: d.model },
+          });
+          collected.push({
+            ...d,
+            vendor: d.vendor || 'TP-Link Tapo',
+            protocol: d.protocol || 'Tapo Cloud',
+            confidence: 'high',
+            category: d.category || cls.category,
+          });
+        }
+        if (tapoRes.devices.length > 0) {
+          notes.push(`Tapo Cloud vérifié (${tapoRes.devices.length} appareil(s) trouvés sur le compte).`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur Tapo Cloud';
+        notes.push(`Tapo Cloud ignoré : ${msg}`);
+      }
+    }
+
+    // Check Alexa Smart Home for newly paired lights/plugs not yet added locally
+    if (isAlexaConfigured()) {
+      try {
+        const alexaDevices = await getAlexaSmarthomeDevices({ includeLiveState: false });
+        for (const a of alexaDevices) {
+          const cat: DeviceCategory =
+            a.category === 'bulb' ? 'bulb' : a.category === 'plug' || a.category === 'switch' ? 'plug' : 'client';
+          collected.push({
+            key: a.entityId || a.applianceId,
+            name: a.name,
+            brand: 'alexa',
+            category: cat,
+            room: a.groups?.[0] || 'Alexa',
+            ipAddress: 'Alexa Cloud',
+            macAddress: a.entityId || a.applianceId,
+            wifiBand: 'Cloud',
+            isOn: Boolean(a.isOn),
+            powerWatts: cat === 'bulb' ? 8.5 : cat === 'plug' ? 10 : 0,
+            brightness: typeof a.brightness === 'number' ? a.brightness : 100,
+            signalDbm: -45,
+            streamUrl: '',
+            snapshotUrl: '',
+            source: 'manual',
+            externalId: a.entityId || a.applianceId,
+            model: a.model || a.manufacturer || 'Alexa Smart Home',
+            vendor: a.manufacturer || 'Amazon Alexa',
+            protocol: 'Alexa Smart Home',
+            confidence: 'high',
+            ports: [],
+          });
+        }
+        if (alexaDevices.length > 0) {
+          notes.push(`Alexa vérifié (${alexaDevices.length} appareil(s) Smart Home).`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur Alexa';
+        notes.push(`Alexa ignoré : ${msg}`);
+      }
+    }
+
+    const newPendingCount = upsertDiscoveredCandidates(collected);
+    db.prepare("UPDATE integrations_config SET last_lan_scan_at = datetime('now'), updated_at = datetime('now') WHERE id = 1").run();
+
+    const state = getDiscoveryState(false);
+    broadcastEvent('discovery:updated', state);
+
+    if (newPendingCount > 0) {
+      logActivity(
+        actor,
+        platform,
+        'Réseau',
+        `Détection Wi-Fi : ${newPendingCount} nouvel(aux) appareil(s) prêt(s) à ajouter.`
+      );
+    }
+
+    return {
+      state,
+      scannedCount: collected.length,
+      newPendingCount,
+      notes,
+      isCloudSandbox: netInfo.isCloudSandbox,
+    };
+  } finally {
+    wifiDiscoveryInFlight = false;
+  }
+}
+
+function startWifiAutoScanScheduler(): void {
+  if (wifiAutoScanTimer) return;
+  wifiAutoScanTimer = setInterval(() => {
+    if (!isAutoWifiScanEnabled()) return;
+    if (getLocalNetworkInfo().isCloudSandbox) return;
+    void runFullWifiDiscovery('système', 'Système', { skipLanInSandbox: true }).catch(() => {
+      // keep background loop silent on transient LAN errors
+    });
+  }, AUTO_WIFI_SCAN_INTERVAL_MS);
+  if (typeof wifiAutoScanTimer.unref === 'function') {
+    wifiAutoScanTimer.unref();
+  }
+}
+
+app.get('/api/discovery/pending', requireAuth, (req: AuthenticatedRequest, res) => {
+  const includeIgnored = req.query.includeIgnored === '1' || req.query.includeIgnored === 'true';
+  res.json(getDiscoveryState(includeIgnored));
+});
+
+app.post('/api/discovery/scan', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const result = await runFullWifiDiscovery(req.user!.username, req.user!.clientPlatform);
+  res.json({
+    ...result.state,
+    scannedCount: result.scannedCount,
+    newPendingCount: result.newPendingCount,
+    notes: result.notes,
+    isCloudSandbox: result.isCloudSandbox,
+  });
+});
+
+app.post('/api/discovery/:id/add', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const row = db.prepare('SELECT * FROM discovered_devices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Appareil détecté introuvable.' });
+    return;
+  }
+
+  const candidate = mapDiscoveredRow(row);
+  const name = (typeof req.body?.name === 'string' && req.body.name.trim() ? req.body.name.trim() : candidate.name).slice(0, 80);
+  const brand = VALID_DEVICE_BRANDS.includes(req.body?.brand as DeviceBrand)
+    ? (req.body.brand as DeviceBrand)
+    : candidate.suggestedBrand;
+  const category = VALID_DEVICE_CATEGORIES.includes(req.body?.category as DeviceCategory)
+    ? (req.body.category as DeviceCategory)
+    : candidate.suggestedCategory;
+  const room = (typeof req.body?.room === 'string' && req.body.room.trim() ? req.body.room.trim() : 'Wi-Fi Local').slice(0, 60);
+  const model = (typeof req.body?.model === 'string' && req.body.model.trim() ? req.body.model.trim() : candidate.model).slice(0, 80);
+  const streamUrl = isSafeHttpOrRtspUrl(candidate.streamUrl) ? candidate.streamUrl : '';
+  const source: DeviceSource =
+    candidate.protocol.includes('Tapo Cloud') ? 'tapo_cloud' : candidate.protocol.includes('Kasa') ? 'kasa_lan' : candidate.protocol.includes('ONVIF') ? 'onvif' : 'lan_scan';
+
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  let synced: {
+    name: string;
+    macAddress: string;
+    ipAddress: string;
+    model: string;
+    isOn: boolean;
+    brightness: number;
+    signalDbm: number;
+    powerWatts: number;
+    streamUrl: string;
+    source: DeviceSource;
+    externalId: string;
+    syncedWith: string;
+  } = {
+    name,
+    macAddress: normalizeMac(candidate.macAddress),
+    ipAddress: candidate.ipAddress || 'Wi-Fi Local',
+    model,
+    isOn: true,
+    brightness: category === 'echo' ? 70 : 100,
+    signalDbm: -48,
+    powerWatts: category === 'bulb' ? 8.5 : category === 'plug' ? 10.0 : category === 'camera' || category === 'echo' ? 4.5 : category === 'router' ? 14.0 : 0,
+    streamUrl,
+    source,
+    externalId: candidate.externalId,
+    syncedWith: candidate.protocol || 'Scan Wi-Fi Local',
+  };
+
+  if (brand !== 'alexa' && isUsableLanIpv4(candidate.ipAddress)) {
+    try {
+      synced = await probeAndSyncAddedDevice({
+        name,
+        brand,
+        category,
+        ipAddress: candidate.ipAddress,
+        macAddress: candidate.macAddress,
+        model,
+        streamUrl,
+        tapoEmail: cfg?.tapo_email || '',
+        tapoPassword: cfg?.tapo_password || '',
+      });
+    } catch {
+      // keep discovered defaults if live probe fails
+    }
+  }
+
+  const info = db
+    .prepare(`
+      INSERT INTO devices (
+        name, brand, category, room, ip_address, mac_address, status, is_on,
+        power_watts, brightness, signal_dbm, wifi_band, bandwidth_mbps, stream_url,
+        source, external_id, model, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, datetime('now'))
+    `)
+    .run(
+      synced.name || name,
+      brand,
+      category,
+      room,
+      synced.ipAddress,
+      synced.macAddress,
+      synced.isOn ? 1 : 0,
+      synced.powerWatts,
+      synced.brightness,
+      synced.signalDbm,
+      candidate.ipAddress === 'Alexa Cloud' || candidate.ipAddress === 'Tapo Cloud' ? 'Cloud' : category === 'router' ? 'Ethernet' : '2.4 GHz',
+      synced.streamUrl,
+      synced.source,
+      synced.externalId,
+      synced.model
+    );
+
+  db.prepare("UPDATE discovered_devices SET status = 'added', last_seen_at = datetime('now') WHERE id = ?").run(id);
+  const createdRow = db.prepare('SELECT * FROM devices WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+  const created = mapDeviceRow(createdRow);
+
+  broadcastEvent('device:created', created);
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    'Domotique',
+    `Appareil Wi-Fi détecté ajouté : ${created.name} (${category})`
+  );
+  res.status(201).json(created);
+});
+
+app.post('/api/discovery/:id/dismiss', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const result = db.prepare("UPDATE discovered_devices SET status = 'ignored' WHERE id = ?").run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Appareil détecté introuvable.' });
+    return;
+  }
+  const state = getDiscoveryState(req.query.includeIgnored === '1');
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
+  res.json(state);
+});
+
+app.post('/api/discovery/:id/restore', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const result = db.prepare("UPDATE discovered_devices SET status = 'pending' WHERE id = ?").run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Appareil détecté introuvable.' });
+    return;
+  }
+  const state = getDiscoveryState(true);
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
+  res.json(state);
+});
+
+app.delete('/api/discovery/clear', requireAuth, (req: AuthenticatedRequest, res) => {
+  const scope = req.query.scope === 'pending' ? 'pending' : 'ignored';
+  db.prepare('DELETE FROM discovered_devices WHERE status = ?').run(scope);
+  const state = getDiscoveryState(false);
+  broadcastEvent('discovery:updated', state);
+  res.json(state);
+});
+
+app.patch('/api/discovery/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+  if (typeof req.body?.autoScanEnabled !== 'boolean') {
+    res.status(400).json({ error: 'Paramètre autoScanEnabled invalide.' });
+    return;
+  }
+  db.prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('auto_wifi_scan', ?)").run(
+    req.body.autoScanEnabled ? '1' : '0'
+  );
+  const state = getDiscoveryState(false);
+  broadcastEvent('discovery:updated', state);
+  res.json(state);
+});
+
 app.post('/api/network/scan', requireAuth, async (req: AuthenticatedRequest, res) => {
   const result = await scanLocalNetwork();
   const { addedCount, updatedCount } = upsertDiscoveredHardware(result.devices);
+  const pendingNewCount = upsertDiscoveredCandidates(result.devices);
 
   db.prepare("UPDATE integrations_config SET last_lan_scan_at = datetime('now'), updated_at = datetime('now') WHERE id = 1").run();
 
@@ -3716,6 +4240,7 @@ app.post('/api/network/scan', requireAuth, async (req: AuthenticatedRequest, res
     discoveredCount: result.devices.length,
     addedCount,
     updatedCount,
+    pendingNewCount,
     tapoCount: result.devices.filter((d) => d.brand === 'tapo').length,
     tplinkCount: result.devices.filter((d) => d.brand === 'tplink').length,
     cameraCount: result.devices.filter((d) => d.brand === 'camera').length,
@@ -3726,6 +4251,7 @@ app.post('/api/network/scan', requireAuth, async (req: AuthenticatedRequest, res
   };
 
   broadcastEvent('devices:reload', { summary });
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
   logActivity(
     req.user!.username,
     req.user!.clientPlatform,
@@ -4716,6 +5242,777 @@ app.post('/api/routines/:id/run', requireAuth, async (req: AuthenticatedRequest,
   broadcastEvent('routine:executed', routinePayload);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Alexa', `Routine Alexa « ${routinePayload.name} » déclenchée.`);
   res.json(routinePayload);
+});
+
+// ==================== SMART ACTIONS (SHORTCUTS & AUTOMATIONS) ====================
+function getAllSmartActions(): SmartAction[] {
+  const devices = getAllDevices();
+  const groups = buildDeviceGroupsSummary();
+  const rows = db
+    .prepare('SELECT * FROM smart_actions ORDER BY kind DESC, updated_at DESC, id DESC')
+    .all() as Array<Record<string, unknown>>;
+  const shortcutIds = new Set(rows.filter((r) => String(r.kind) === 'shortcut').map((r) => Number(r.id)));
+  return rows.map((row) => mapSmartActionRow(row, devices, groups, shortcutIds));
+}
+
+function getSmartActionById(id: number): SmartAction | null {
+  const row = db.prepare('SELECT * FROM smart_actions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const devices = getAllDevices();
+  const groups = buildDeviceGroupsSummary();
+  const shortcutRows = db.prepare("SELECT id FROM smart_actions WHERE kind = 'shortcut'").all() as Array<{ id: number }>;
+  return mapSmartActionRow(row, devices, groups, new Set(shortcutRows.map((r) => Number(r.id))));
+}
+
+function recordSmartActionLog(
+  smartActionId: number | null,
+  actionName: string,
+  actionKind: 'shortcut' | 'automation',
+  triggerSource: 'manual' | 'schedule' | 'voice' | 'device' | 'api',
+  actor: string,
+  status: 'ok' | 'partial' | 'error',
+  summary: string
+): void {
+  db.prepare(`
+    INSERT INTO smart_action_logs (smart_action_id, action_name, action_kind, trigger_source, actor, status, summary)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(smartActionId, actionName.slice(0, 80), actionKind, triggerSource, actor.slice(0, 60), status, summary.slice(0, 400));
+  db.prepare(`
+    DELETE FROM smart_action_logs
+    WHERE id NOT IN (SELECT id FROM smart_action_logs ORDER BY id DESC LIMIT 200)
+  `).run();
+}
+
+async function syncSmartActionToEcosystems(
+  action: SmartAction,
+  op: 'create' | 'update' | 'delete' | 'toggle'
+): Promise<{
+  syncStatus: SmartActionSyncStatusMap;
+  externalAlexaId: string;
+  externalTapoId: string;
+}> {
+  const nowIso = new Date().toISOString();
+  const devices = getAllDevices();
+  const groups = buildDeviceGroupsSummary();
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  let externalAlexaId = action.externalAlexaId;
+  let externalTapoId = action.externalTapoId;
+  const syncStatus: SmartActionSyncStatusMap = { ...action.syncStatus };
+
+  // 1. Amazon Alexa routine sync
+  if (action.syncTargets.alexa) {
+    if (op === 'delete') {
+      if (externalAlexaId) {
+        const res = await deleteAlexaRoutine(externalAlexaId);
+        syncStatus.alexa = { status: res.status, detail: res.detail, syncedAt: nowIso };
+      }
+    } else {
+      const voiceTrigger = action.triggers.find((t) => t.type === 'voice');
+      const timeTrigger = action.triggers.find((t) => t.type === 'time');
+      const translated = buildAlexaTextCommandsForAction(action.actions, devices, groups);
+      const res = await createOrUpdateAlexaRoutine({
+        automationId: externalAlexaId || undefined,
+        name: action.name,
+        enabled: action.enabled,
+        triggerPhrase: voiceTrigger?.type === 'voice' ? voiceTrigger.phrase : action.name,
+        timeTrigger: timeTrigger?.type === 'time' ? { time: timeTrigger.time, days: timeTrigger.days } : undefined,
+        speakMessage: translated.speakMessage,
+        textCommands: translated.commands,
+        echoName: translated.echoDevice,
+      });
+      if (res.automationId) externalAlexaId = res.automationId;
+      syncStatus.alexa = {
+        status: res.status,
+        detail: res.detail,
+        externalId: res.automationId || externalAlexaId || undefined,
+        syncedAt: nowIso,
+      };
+    }
+  } else {
+    delete syncStatus.alexa;
+  }
+
+  // 2. TP-Link Tapo & Kasa cloud sync (best-effort)
+  const wantsTapoOrTpLink = action.syncTargets.tapo || action.syncTargets.tplink;
+  if (wantsTapoOrTpLink) {
+    if (op === 'delete') {
+      if (externalTapoId) {
+        await trySyncTapoCloudSmartAction({
+          email: cfg?.tapo_email || '',
+          password: cfg?.tapo_password || '',
+          action: 'delete',
+          externalId: externalTapoId,
+          name: action.name,
+          kind: action.kind,
+          enabled: action.enabled,
+        });
+      }
+    } else {
+      const tapoRes = await trySyncTapoCloudSmartAction({
+        email: cfg?.tapo_email || '',
+        password: cfg?.tapo_password || '',
+        action: externalTapoId ? (op === 'toggle' ? 'toggle' : 'update') : 'create',
+        externalId: externalTapoId || undefined,
+        name: action.name,
+        kind: action.kind,
+        enabled: action.enabled,
+        triggers: action.triggers,
+        actions: action.actions,
+      });
+      if (tapoRes.externalId) externalTapoId = tapoRes.externalId;
+      const entry = {
+        status: tapoRes.status,
+        detail: tapoRes.detail,
+        externalId: tapoRes.externalId || externalTapoId || undefined,
+        syncedAt: nowIso,
+      };
+      if (action.syncTargets.tapo) syncStatus.tapo = entry;
+      else delete syncStatus.tapo;
+      if (action.syncTargets.tplink) {
+        syncStatus.tplink = {
+          ...entry,
+          detail:
+            tapoRes.status === 'synced'
+              ? 'Synchronisé avec votre compte TP-Link.'
+              : tapoRes.status === 'not_connected'
+                ? 'Compte TP-Link non connecté.'
+                : 'Exécuté en direct sur vos appareils TP-Link / Kasa via SysNest (création distante non exposée par TP-Link Cloud).',
+        };
+      } else {
+        delete syncStatus.tplink;
+      }
+    }
+  } else {
+    delete syncStatus.tapo;
+    delete syncStatus.tplink;
+  }
+
+  return { syncStatus, externalAlexaId, externalTapoId };
+}
+
+async function executeSmartActionSteps(
+  steps: SmartActionStep[],
+  visitedShortcuts: Set<number>,
+  actor: string
+): Promise<{ succeeded: number; failed: number; notes: string[] }> {
+  let succeeded = 0;
+  let failed = 0;
+  const notes: string[] = [];
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+
+  for (const step of steps) {
+    try {
+      if (step.type === 'delay') {
+        const waitMs = Math.min(30_000, Math.max(100, step.seconds * 1000));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        notes.push(`Pause ${Math.round(waitMs / 1000)} s`);
+        succeeded++;
+      } else if (step.type === 'device') {
+        const row = db.prepare('SELECT * FROM devices WHERE id = ?').get(step.deviceId) as Record<string, unknown> | undefined;
+        if (!row) {
+          failed++;
+          notes.push(`Appareil introuvable (${step.deviceName || `#${step.deviceId}`})`);
+          continue;
+        }
+        const dev = mapDeviceRow(row);
+        const nextIsOn =
+          step.power === 'toggle'
+            ? !dev.isOn
+            : step.power === 'on'
+              ? true
+              : step.power === 'off'
+                ? false
+                : undefined;
+        const patch: {
+          isOn?: boolean;
+          brightness?: number;
+          colorTemp?: number;
+          colorHex?: string;
+        } = {};
+        if (nextIsOn !== undefined) patch.isOn = nextIsOn;
+        if (typeof step.brightness === 'number') patch.brightness = step.brightness;
+        if (typeof step.colorTemp === 'number') patch.colorTemp = step.colorTemp;
+        if (typeof step.colorHex === 'string' && step.colorHex) patch.colorHex = step.colorHex;
+
+        const isCamera = dev.brand === 'camera' || dev.category === 'camera';
+        if (isCamera && typeof step.privacyMode === 'boolean') {
+          await controlCameraPrivacyMode({
+            ipAddress: dev.ipAddress,
+            macAddress: dev.macAddress,
+            externalId: dev.externalId,
+            deviceName: dev.name,
+            model: dev.model,
+            authUser: String(row.auth_user || ''),
+            authPass: String(row.auth_pass || ''),
+            tapoEmail: cfg?.tapo_email || '',
+            tapoPassword: cfg?.tapo_password || '',
+            privacyMode: step.privacyMode,
+          });
+          db.prepare("UPDATE devices SET privacy_mode = ?, updated_at = datetime('now') WHERE id = ?")
+            .run(step.privacyMode ? 1 : 0, dev.id);
+        } else if (isCamera && (typeof step.motionEnabled === 'boolean' || typeof step.nightMode === 'boolean')) {
+          db.prepare(`
+            UPDATE devices
+            SET motion_enabled = COALESCE(?, motion_enabled),
+                night_mode = COALESCE(?, night_mode),
+                updated_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            typeof step.motionEnabled === 'boolean' ? (step.motionEnabled ? 1 : 0) : null,
+            typeof step.nightMode === 'boolean' ? (step.nightMode ? 1 : 0) : null,
+            dev.id
+          );
+        } else if (Object.keys(patch).length > 0) {
+          const resolvedColor = resolveColorHsv({ colorHex: patch.colorHex });
+          if (dev.brand === 'alexa' && dev.externalId && isAlexaConfigured()) {
+            await controlAlexaSmarthomeDevice(dev.externalId, patch, dev.name);
+          } else {
+            await controlPhysicalDevice({
+              source: dev.source,
+              brand: dev.brand,
+              category: dev.category,
+              ipAddress: dev.ipAddress,
+              macAddress: dev.macAddress,
+              externalId: dev.externalId,
+              deviceName: dev.name,
+              model: dev.model,
+              tapoEmail: cfg?.tapo_email || '',
+              tapoPassword: cfg?.tapo_password || '',
+              patch,
+            });
+          }
+          const finalIsOn = patch.isOn ?? (patch.brightness !== undefined || patch.colorTemp !== undefined || patch.colorHex ? true : dev.isOn);
+          db.prepare(`
+            UPDATE devices
+            SET is_on = ?,
+                brightness = COALESCE(?, brightness),
+                color_temp = COALESCE(?, color_temp),
+                color_hex = CASE WHEN ? != '' THEN ? ELSE color_hex END,
+                hue = COALESCE(?, hue),
+                saturation = COALESCE(?, saturation),
+                updated_at = datetime('now')
+            WHERE id = ?
+          `).run(
+            finalIsOn ? 1 : 0,
+            typeof patch.brightness === 'number' ? patch.brightness : null,
+            typeof patch.colorTemp === 'number' ? patch.colorTemp : null,
+            resolvedColor?.hex || '',
+            resolvedColor?.hex || '',
+            resolvedColor ? resolvedColor.hue : null,
+            resolvedColor ? resolvedColor.saturation : null,
+            dev.id
+          );
+        }
+        const updatedDev = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(dev.id) as Record<string, unknown>);
+        broadcastEvent('device:updated', updatedDev);
+        notes.push(`${dev.name} : ${step.privacyMode !== undefined ? (step.privacyMode ? 'privé ON' : 'privé OFF') : (nextIsOn !== undefined ? (nextIsOn ? 'allumé' : 'éteint') : 'réglé')}`);
+        succeeded++;
+      } else if (step.type === 'group') {
+        const groups = buildDeviceGroupsSummary();
+        const grp = groups.find((g) => g.id === step.groupId);
+        if (!grp) {
+          failed++;
+          notes.push(`Groupe introuvable (${step.groupName || step.groupId})`);
+          continue;
+        }
+        const patch: { isOn?: boolean; brightness?: number; colorHex?: string } = {};
+        if (step.power === 'on') patch.isOn = true;
+        else if (step.power === 'off') patch.isOn = false;
+        if (typeof step.brightness === 'number') patch.brightness = step.brightness;
+        if (step.colorHex) patch.colorHex = step.colorHex;
+
+        if (grp.ecosystem === 'alexa' && grp.externalId && isAlexaConfigured()) {
+          await controlAlexaSmarthomeGroup(grp.externalId, patch, grp.alexaEntityIds, grp.name);
+        }
+        for (const memberId of grp.deviceIds) {
+          const row = db.prepare('SELECT * FROM devices WHERE id = ?').get(memberId) as Record<string, unknown> | undefined;
+          if (!row) continue;
+          const m = mapDeviceRow(row);
+          if (m.brand === 'camera') continue;
+          if (grp.ecosystem !== 'alexa' || !grp.externalId) {
+            await controlPhysicalDevice({
+              source: m.source,
+              brand: m.brand,
+              category: m.category,
+              ipAddress: m.ipAddress,
+              macAddress: m.macAddress,
+              externalId: m.externalId,
+              deviceName: m.name,
+              model: m.model,
+              tapoEmail: cfg?.tapo_email || '',
+              tapoPassword: cfg?.tapo_password || '',
+              patch,
+            }).catch(() => {});
+          }
+          if (typeof patch.isOn === 'boolean' || typeof patch.brightness === 'number') {
+            db.prepare(`
+              UPDATE devices
+              SET is_on = COALESCE(?, is_on),
+                  brightness = COALESCE(?, brightness),
+                  updated_at = datetime('now')
+              WHERE id = ?
+            `).run(
+              typeof patch.isOn === 'boolean' ? (patch.isOn ? 1 : 0) : null,
+              typeof patch.brightness === 'number' ? patch.brightness : null,
+              memberId
+            );
+            const updatedMember = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(memberId) as Record<string, unknown>);
+            broadcastEvent('device:updated', updatedMember);
+          }
+        }
+        notes.push(`Groupe ${grp.name} : ${step.power === 'off' ? 'éteint' : 'allumé'}`);
+        succeeded++;
+      } else if (step.type === 'alexa_speak') {
+        if (!isAlexaConfigured()) {
+          failed++;
+          notes.push('Alexa non connecté pour l’annonce vocale');
+          continue;
+        }
+        await speakOnAlexaDevice(step.echoDevice, step.message);
+        notes.push(`Annonce Alexa envoyée`);
+        succeeded++;
+      } else if (step.type === 'alexa_routine') {
+        let extId = step.externalId || '';
+        if (!extId && step.routineId) {
+          const r = db.prepare('SELECT external_id FROM alexa_routines WHERE id = ?').get(step.routineId) as { external_id?: string } | undefined;
+          extId = String(r?.external_id || '');
+        }
+        if (!extId) {
+          failed++;
+          notes.push(`Routine Alexa introuvable (${step.routineName || 'sans ID'})`);
+          continue;
+        }
+        await executeAlexaAccountRoutine(extId);
+        notes.push(`Routine Alexa « ${step.routineName || extId} » lancée`);
+        succeeded++;
+      } else if (step.type === 'shortcut') {
+        if (visitedShortcuts.has(step.shortcutId)) {
+          notes.push(`Raccourci ignoré (boucle évitée)`);
+          continue;
+        }
+        const nested = getSmartActionById(step.shortcutId);
+        if (!nested || nested.kind !== 'shortcut') {
+          failed++;
+          notes.push(`Raccourci introuvable (#${step.shortcutId})`);
+          continue;
+        }
+        visitedShortcuts.add(nested.id);
+        const sub = await executeSmartActionSteps(nested.actions, visitedShortcuts, actor);
+        succeeded += sub.succeeded;
+        failed += sub.failed;
+        notes.push(`Raccourci « ${nested.name} » (${sub.succeeded} ok)`);
+      }
+    } catch (err) {
+      failed++;
+      notes.push(err instanceof Error ? err.message : 'Erreur d’action');
+    }
+  }
+
+  return { succeeded, failed, notes };
+}
+
+async function runSmartActionById(
+  id: number,
+  triggerSource: 'manual' | 'schedule' | 'voice' | 'device' | 'api',
+  actor: string
+): Promise<SmartAction> {
+  const action = getSmartActionById(id);
+  if (!action) throw new Error('Action intelligente introuvable.');
+
+  const result = await executeSmartActionSteps(action.actions, new Set([id]), actor);
+  const status: 'ok' | 'partial' | 'error' =
+    result.failed === 0 ? 'ok' : result.succeeded > 0 ? 'partial' : 'error';
+  const summary = result.notes.join(' · ') || (status === 'ok' ? 'Exécuté' : 'Aucune action exécutée');
+  const lastError = status === 'error' ? summary : '';
+
+  db.prepare(`
+    UPDATE smart_actions
+    SET last_run_at = datetime('now'),
+        last_error = ?,
+        run_count = run_count + 1,
+        updated_at = datetime('now')
+    WHERE id = ?
+  `).run(lastError.slice(0, 300), id);
+
+  recordSmartActionLog(id, action.name, action.kind, triggerSource, actor, status, summary);
+  const updated = getSmartActionById(id)!;
+  broadcastEvent('smart-actions:updated', getAllSmartActions());
+  logActivity(
+    actor,
+    triggerSource === 'schedule' ? 'Système' : 'Domotique',
+    action.kind === 'shortcut' ? 'Raccourcis' : 'Automatisation',
+    `${action.kind === 'shortcut' ? 'Raccourci' : 'Automatisation'} « ${action.name} » exécuté (${summary.slice(0, 140)}).`
+  );
+  return updated;
+}
+
+const deviceTriggerCooldowns = new Map<string, number>();
+
+async function triggerSmartActionsForDeviceEvent(
+  deviceId: number,
+  event: 'turned_on' | 'turned_off' | 'motion_detected',
+  actor: string
+): Promise<void> {
+  try {
+    const now = new Date();
+    const all = getAllSmartActions();
+    const devicesById = new Map(getAllDevices().map((d) => [d.id, d]));
+    for (const action of all) {
+      if (action.kind !== 'automation' || !action.enabled) continue;
+      const matching = action.triggers.some(
+        (t) => t.type === 'device_state' && t.deviceId === deviceId && t.event === event
+      );
+      if (!matching) continue;
+      if (!isEffectiveTimeActive(action.effectiveTime, now)) continue;
+      if (!evaluateSmartActionConditions(action.conditions, devicesById, now)) continue;
+
+      const key = `${action.id}:${deviceId}:${event}`;
+      const last = deviceTriggerCooldowns.get(key) || 0;
+      if (Date.now() - last < 15_000) continue;
+      deviceTriggerCooldowns.set(key, Date.now());
+      void runSmartActionById(action.id, 'device', actor).catch(() => {});
+    }
+  } catch {
+    // Non-blocking trigger evaluation
+  }
+}
+
+let lastSchedulerMinute = '';
+function startSmartActionsScheduler(): void {
+  setInterval(() => {
+    const now = new Date();
+    const bucket = getMinuteBucketKey(now);
+    if (bucket === lastSchedulerMinute) return;
+    lastSchedulerMinute = bucket;
+
+    try {
+      const all = getAllSmartActions();
+      const devicesById = new Map(getAllDevices().map((d) => [d.id, d]));
+      for (const action of all) {
+        if (!isSmartActionScheduledNow(action, now)) continue;
+        if (!evaluateSmartActionConditions(action.conditions, devicesById, now)) continue;
+        void runSmartActionById(action.id, 'schedule', 'Planificateur').catch(() => {});
+      }
+    } catch {
+      // Keep scheduler resilient
+    }
+  }, 20_000);
+}
+
+app.get('/api/smart-actions', requireAuth, (_req, res) => {
+  res.json(getAllSmartActions());
+});
+
+app.get('/api/smart-actions/logs', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM smart_action_logs ORDER BY id DESC LIMIT 100')
+    .all() as Array<Record<string, unknown>>;
+  res.json(
+    rows.map((r) => ({
+      id: Number(r.id),
+      smartActionId: r.smart_action_id === null ? null : Number(r.smart_action_id),
+      actionName: String(r.action_name || ''),
+      actionKind: String(r.action_kind) === 'automation' ? 'automation' : 'shortcut',
+      triggerSource: String(r.trigger_source || 'manual'),
+      actor: String(r.actor || 'système'),
+      status: (String(r.status) === 'error' ? 'error' : String(r.status) === 'partial' ? 'partial' : 'ok') as 'ok' | 'partial' | 'error',
+      summary: String(r.summary || ''),
+      createdAt: String(r.created_at || ''),
+    }))
+  );
+});
+
+app.post('/api/smart-actions', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const parsed = sanitizeSmartActionInput(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const v = parsed.value;
+  const info = db.prepare(`
+    INSERT INTO smart_actions (
+      name, kind, icon, enabled, effective_time_json, triggers_json, conditions_json,
+      actions_json, sync_targets_json, sync_status_json, source
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'local')
+  `).run(
+    v.name,
+    v.kind,
+    v.icon,
+    v.enabled ? 1 : 0,
+    JSON.stringify(v.effectiveTime),
+    JSON.stringify(v.triggers),
+    JSON.stringify(v.conditions),
+    JSON.stringify(v.actions),
+    JSON.stringify(v.syncTargets)
+  );
+  const id = Number(info.lastInsertRowid);
+  const created = getSmartActionById(id)!;
+  const syncResult = await syncSmartActionToEcosystems(created, 'create');
+  db.prepare(`
+    UPDATE smart_actions
+    SET sync_status_json = ?, external_alexa_id = ?, external_tapo_id = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    JSON.stringify(syncResult.syncStatus),
+    syncResult.externalAlexaId,
+    syncResult.externalTapoId,
+    id
+  );
+  const finalAction = getSmartActionById(id)!;
+  broadcastEvent('smart-actions:updated', getAllSmartActions());
+  logActivity(
+    req.user!.username,
+    req.user!.clientPlatform,
+    v.kind === 'shortcut' ? 'Raccourcis' : 'Automatisation',
+    `${v.kind === 'shortcut' ? 'Raccourci' : 'Automatisation'} « ${v.name} » créé.`
+  );
+  res.status(201).json(finalAction);
+});
+
+app.patch('/api/smart-actions/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const existing = getSmartActionById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Action intelligente introuvable.' });
+    return;
+  }
+
+  const isToggleOnly =
+    typeof req.body?.enabled === 'boolean' &&
+    Object.keys(req.body).every((k) => k === 'enabled');
+
+  if (isToggleOnly) {
+    const nextEnabled = Boolean(req.body.enabled);
+    db.prepare("UPDATE smart_actions SET enabled = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(nextEnabled ? 1 : 0, id);
+    const updatedBase = getSmartActionById(id)!;
+    const syncResult = await syncSmartActionToEcosystems(updatedBase, 'toggle');
+    db.prepare(`
+      UPDATE smart_actions
+      SET sync_status_json = ?, external_alexa_id = ?, external_tapo_id = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      JSON.stringify(syncResult.syncStatus),
+      syncResult.externalAlexaId,
+      syncResult.externalTapoId,
+      id
+    );
+    const finalAction = getSmartActionById(id)!;
+    broadcastEvent('smart-actions:updated', getAllSmartActions());
+    res.json(finalAction);
+    return;
+  }
+
+  const parsed = sanitizeSmartActionInput({
+    name: req.body?.name ?? existing.name,
+    kind: req.body?.kind ?? existing.kind,
+    icon: req.body?.icon ?? existing.icon,
+    enabled: req.body?.enabled ?? existing.enabled,
+    effectiveTime: req.body?.effectiveTime ?? existing.effectiveTime,
+    triggers: req.body?.triggers ?? existing.triggers,
+    conditions: req.body?.conditions ?? existing.conditions,
+    actions: req.body?.actions ?? existing.actions,
+    syncTargets: req.body?.syncTargets ?? existing.syncTargets,
+  });
+  if (!parsed.ok) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const v = parsed.value;
+  db.prepare(`
+    UPDATE smart_actions
+    SET name = ?, kind = ?, icon = ?, enabled = ?,
+        effective_time_json = ?, triggers_json = ?, conditions_json = ?,
+        actions_json = ?, sync_targets_json = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    v.name,
+    v.kind,
+    v.icon,
+    v.enabled ? 1 : 0,
+    JSON.stringify(v.effectiveTime),
+    JSON.stringify(v.triggers),
+    JSON.stringify(v.conditions),
+    JSON.stringify(v.actions),
+    JSON.stringify(v.syncTargets),
+    id
+  );
+  const updatedBase = getSmartActionById(id)!;
+  const syncResult = await syncSmartActionToEcosystems(updatedBase, 'update');
+  db.prepare(`
+    UPDATE smart_actions
+    SET sync_status_json = ?, external_alexa_id = ?, external_tapo_id = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    JSON.stringify(syncResult.syncStatus),
+    syncResult.externalAlexaId,
+    syncResult.externalTapoId,
+    id
+  );
+  const finalAction = getSmartActionById(id)!;
+  broadcastEvent('smart-actions:updated', getAllSmartActions());
+  res.json(finalAction);
+});
+
+app.delete('/api/smart-actions/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const existing = getSmartActionById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Action intelligente introuvable.' });
+    return;
+  }
+  await syncSmartActionToEcosystems(existing, 'delete').catch(() => {});
+  db.prepare('DELETE FROM smart_actions WHERE id = ?').run(id);
+  broadcastEvent('smart-actions:updated', getAllSmartActions());
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Raccourcis', `« ${existing.name} » supprimé.`);
+  res.json({ ok: true });
+});
+
+app.post('/api/smart-actions/:id/run', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  try {
+    const updated = await runSmartActionById(id, 'manual', req.user!.username);
+    res.json(updated);
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Erreur d’exécution.' });
+  }
+});
+
+app.post('/api/smart-actions/:id/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = getSmartActionById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Action intelligente introuvable.' });
+    return;
+  }
+  const syncResult = await syncSmartActionToEcosystems(existing, 'update');
+  db.prepare(`
+    UPDATE smart_actions
+    SET sync_status_json = ?, external_alexa_id = ?, external_tapo_id = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    JSON.stringify(syncResult.syncStatus),
+    syncResult.externalAlexaId,
+    syncResult.externalTapoId,
+    id
+  );
+  const finalAction = getSmartActionById(id)!;
+  broadcastEvent('smart-actions:updated', getAllSmartActions());
+  res.json(finalAction);
+});
+
+app.post('/api/smart-actions/sync-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const notes: string[] = [];
+  let alexaImported = 0;
+  let tapoImported = 0;
+  let pushedCount = 0;
+
+  if (isAlexaConfigured()) {
+    try {
+      const accountRoutines = await getAlexaAccountRoutines();
+      for (const ar of accountRoutines) {
+        const existing = db
+          .prepare("SELECT id FROM alexa_routines WHERE source = 'alexa' AND external_id = ?")
+          .get(ar.automationId) as { id: number } | undefined;
+        if (existing) {
+          db.prepare('UPDATE alexa_routines SET name = ?, trigger_phrase = ?, enabled = ? WHERE id = ?')
+            .run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, existing.id);
+        } else {
+          db.prepare(`
+            INSERT INTO alexa_routines (name, trigger_phrase, echo_device, actions_summary, enabled, source, external_id)
+            VALUES (?, ?, 'Compte Amazon Alexa', 'Routine synchronisée depuis votre compte Alexa', ?, 'alexa', ?)
+          `).run(ar.name.slice(0, 80), ar.utterance.slice(0, 120), ar.enabled ? 1 : 0, ar.automationId);
+        }
+        alexaImported++;
+      }
+      notes.push(`${alexaImported} routine(s) Alexa lue(s)`);
+    } catch (err) {
+      notes.push(`Alexa : ${err instanceof Error ? err.message : 'synchronisation impossible'}`);
+    }
+  } else {
+    notes.push('Alexa non connecté');
+  }
+
+  const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
+    tapo_email: string;
+    tapo_password: string;
+  } | undefined;
+  if (cfg?.tapo_email && cfg?.tapo_password) {
+    const tapoList = await listTapoCloudSmartActions(cfg.tapo_email, cfg.tapo_password);
+    if (tapoList.supported) {
+      for (const item of tapoList.items) {
+        const exists = db
+          .prepare("SELECT id FROM smart_actions WHERE external_tapo_id = ?")
+          .get(item.externalId) as { id: number } | undefined;
+        if (!exists) {
+          db.prepare(`
+            INSERT INTO smart_actions (
+              name, kind, icon, enabled, triggers_json, actions_json,
+              sync_targets_json, sync_status_json, external_tapo_id, source
+            ) VALUES (?, ?, ?, ?, ?, '[]', '{"alexa":false,"tapo":true,"tplink":true}', ?, ?, 'tapo')
+          `).run(
+            item.name.slice(0, 80),
+            item.kind,
+            item.kind === 'shortcut' ? 'zap' : 'clock',
+            item.enabled ? 1 : 0,
+            JSON.stringify(item.kind === 'shortcut' ? [{ type: 'manual' }] : []),
+            JSON.stringify({
+              tapo: { status: 'synced', detail: 'Importé depuis Tapo Cloud.', externalId: item.externalId, syncedAt: new Date().toISOString() },
+            }),
+            item.externalId
+          );
+          tapoImported++;
+        }
+      }
+      notes.push(`${tapoImported} action(s) Tapo importée(s)`);
+    } else {
+      notes.push(tapoList.detail);
+    }
+  } else {
+    notes.push('Tapo / TP-Link non connecté');
+  }
+
+  // Push local smart actions to selected ecosystems
+  const all = getAllSmartActions();
+  for (const action of all) {
+    if (action.source !== 'local') continue;
+    const syncResult = await syncSmartActionToEcosystems(action, 'update');
+    db.prepare(`
+      UPDATE smart_actions
+      SET sync_status_json = ?, external_alexa_id = ?, external_tapo_id = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      JSON.stringify(syncResult.syncStatus),
+      syncResult.externalAlexaId,
+      syncResult.externalTapoId,
+      action.id
+    );
+    pushedCount++;
+  }
+
+  const refreshed = getAllSmartActions();
+  broadcastEvent('smart-actions:updated', refreshed);
+  logActivity(req.user!.username, req.user!.clientPlatform, 'Raccourcis', `Synchronisation globale (${pushedCount} locales traitées).`);
+  res.json({ smartActions: refreshed, alexaImported, tapoImported, pushedCount, notes });
 });
 
 // ==================== MEDIA STREAMING & MUSIC + SYNC ====================
@@ -6141,6 +7438,8 @@ async function startServer(): Promise<void> {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`SysNest local server listening on http://0.0.0.0:${PORT}`);
     initAlexaAutoReconnect();
+    startSmartActionsScheduler();
+    startWifiAutoScanScheduler();
   });
 }
 
