@@ -105,6 +105,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [visibleCameraIds, setVisibleCameraIds] = useState<Set<number>>(() => new Set());
   const [liveErrorIds, setLiveErrorIds] = useState<Record<number, string>>({});
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
+  const [liveReadyIds, setLiveReadyIds] = useState<Record<number, boolean>>({});
   const [privacyBusyIds, setPrivacyBusyIds] = useState<Record<number, boolean>>({});
   const [privacyErrors, setPrivacyErrors] = useState<Record<number, string>>({});
   const [deletingCamIds, setDeletingCamIds] = useState<Record<number, boolean>>({});
@@ -113,6 +114,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const cameraViewportRefs = useRef(new Map<number, HTMLDivElement>());
   const cameraImgRefs = useRef(new Map<number, HTMLImageElement>());
   const initializedLiveIdsRef = useRef(new Set<number>());
+  const streamTabIdRef = useRef(`${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const cameraIdsKey = useMemo(() => cameras.map((c) => c.id).join(','), [cameras]);
   const [recordingState, setRecordingState] = useState<CameraRecordingState>({
     disks: [],
@@ -213,6 +215,37 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
     }).catch(() => {});
   }, [token, cameraIdsKey]);
 
+  // Explicitly abort active MJPEG <img> connections and tell the server to release
+  // FFmpeg/RTSP slots immediately whenever leaving the Cameras tab or closing the page.
+  useEffect(() => {
+    const releaseStreams = () => {
+      cameraImgRefs.current.forEach((img) => {
+        try {
+          img.removeAttribute('src');
+          img.src = '';
+        } catch {
+          // Best-effort abort
+        }
+      });
+      if (token) {
+        void fetch('/api/cameras/streams/release', {
+          method: 'POST',
+          credentials: 'include',
+          keepalive: true,
+          headers: {
+            'X-Requested-With': 'SysNest',
+            Authorization: `Bearer ${token}`,
+          },
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', releaseStreams);
+    return () => {
+      window.removeEventListener('pagehide', releaseStreams);
+      releaseStreams();
+    };
+  }, [token]);
+
   useEffect(() => {
     if (!('IntersectionObserver' in window)) {
       setVisibleCameraIds(new Set(cameras.slice(0, 4).map((camera) => camera.id)));
@@ -280,6 +313,13 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         return Boolean(img && img.naturalWidth > 0 && img.naturalHeight > 0);
       });
       if (readyIds.length === 0) return;
+      setLiveReadyIds((current) => {
+        const next = { ...current };
+        readyIds.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
       setLiveLoadingIds((current) => {
         const next = { ...current };
         readyIds.forEach((id) => {
@@ -310,7 +350,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         });
         return next;
       });
-    }, 5_000);
+    }, 8_000);
 
     return () => {
       window.clearInterval(poll);
@@ -1059,12 +1099,13 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
             const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id] && !cam.privacyMode;
             const usingSnapshotFallback = Boolean(liveFallbackIds[cam.id]) || !mjpegLiveCameraIds.has(cam.id);
             const streamNonce = liveNonceIds[cam.id] || 0;
+            const tabSid = streamTabIdRef.current;
             const imgSrc = cam.privacyMode
               ? ''
               : isLive
                 ? usingSnapshotFallback
-                  ? `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&v=${streamNonce}&t=${liveSnapTick}`
-                  : `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}&v=${streamNonce}`
+                  ? `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&sid=${tabSid}&v=${streamNonce}&t=${liveSnapTick}`
+                  : `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}&sid=${tabSid}&v=${streamNonce}`
                 : cam.snapshotUrl;
             const isChecked = selectedCamIds.includes(cam.id);
             const hasRtspCredentials =
@@ -1116,6 +1157,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       alt={cam.name}
                       referrerPolicy="no-referrer"
                       onLoad={() => {
+                        setLiveReadyIds((current) => (
+                          current[cam.id] ? current : { ...current, [cam.id]: true }
+                        ));
                         setLiveLoadingIds((current) => (
                           current[cam.id] ? { ...current, [cam.id]: false } : current
                         ));
@@ -1208,8 +1252,16 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         {cam.ipAddress} · {cam.model || 'Wi-Fi Local'} · Pan {cam.ptzPan}° / Tilt {cam.ptzTilt}°
                       </div>
                     </div>
-                    <span className={`text-[11px] font-mono ${cam.privacyMode ? 'text-amber-300' : 'text-emerald-300'}`}>
-                      {cam.privacyMode ? 'Mode privé · OFF' : isLive && !liveErrorIds[cam.id] ? 'Vidéo en direct' : cam.nightMode ? 'IR Nocturne' : 'Veille'}
+                    <span className={`text-[11px] font-mono ${cam.privacyMode ? 'text-amber-300' : liveReadyIds[cam.id] && isLive && !liveErrorIds[cam.id] ? 'text-emerald-300' : 'text-slate-300'}`}>
+                      {cam.privacyMode
+                        ? 'Mode privé · OFF'
+                        : isLive && !liveErrorIds[cam.id]
+                          ? liveReadyIds[cam.id]
+                            ? 'Vidéo en direct'
+                            : 'Connexion…'
+                          : cam.nightMode
+                            ? 'IR Nocturne'
+                            : 'Veille'}
                     </span>
                   </div>
                 </div>
@@ -1235,6 +1287,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                             ...prev,
                             [cam.id]: (prev[cam.id] || 0) + 1,
                           }));
+                          setLiveReadyIds((current) => ({ ...current, [cam.id]: false }));
                           setLiveLoadingIds((current) => ({ ...current, [cam.id]: !isLive }));
                           setLivePausedIds((prev) => ({ ...prev, [cam.id]: isLive }));
                         }}

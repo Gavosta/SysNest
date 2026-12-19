@@ -2346,35 +2346,59 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   res.json(updated);
 });
 
-const activeMjpegStreams = new Map<number, Set<() => void>>();
+interface ActiveMjpegEntry {
+  viewerKey: string;
+  cleanup: (destroySocket?: boolean) => void;
+}
 
-function registerMjpegStream(cameraId: number, cleanup: () => void): () => void {
+const activeMjpegStreams = new Map<number, Set<ActiveMjpegEntry>>();
+
+function registerMjpegStream(
+  cameraId: number,
+  viewerKey: string,
+  cleanup: (destroySocket?: boolean) => void
+): () => void {
   let set = activeMjpegStreams.get(cameraId);
   if (!set) {
     set = new Set();
     activeMjpegStreams.set(cameraId, set);
   }
-  set.add(cleanup);
+  const entry: ActiveMjpegEntry = { viewerKey, cleanup };
+  set.add(entry);
   return () => {
     const current = activeMjpegStreams.get(cameraId);
     if (!current) return;
-    current.delete(cleanup);
+    current.delete(entry);
     if (current.size === 0) activeMjpegStreams.delete(cameraId);
   };
 }
 
-function abortCameraStreams(cameraId: number): void {
+function abortCameraStreams(cameraId: number, viewerKey?: string): void {
   const set = activeMjpegStreams.get(cameraId);
   if (!set) return;
-  for (const cleanup of Array.from(set)) {
+  for (const entry of Array.from(set)) {
+    if (viewerKey !== undefined && entry.viewerKey !== viewerKey) continue;
     try {
-      cleanup();
+      entry.cleanup(true);
     } catch {
       // Best-effort stream teardown
     }
+    set.delete(entry);
   }
-  activeMjpegStreams.delete(cameraId);
+  if (set.size === 0) activeMjpegStreams.delete(cameraId);
 }
+
+function abortAllViewerStreams(viewerKey: string): void {
+  for (const cameraId of Array.from(activeMjpegStreams.keys())) {
+    abortCameraStreams(cameraId, viewerKey);
+  }
+}
+
+app.post('/api/cameras/streams/release', requireMediaQueryOrBearerAuth, (req: AuthenticatedRequest, res) => {
+  const viewerKey = String(req.user?.id ?? 'anon');
+  abortAllViewerStreams(viewerKey);
+  res.json({ ok: true });
+});
 
 app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
@@ -2515,8 +2539,9 @@ app.get('/api/cameras/:id/live.jpg', requireMediaQueryOrBearerAuth, async (req, 
   res.send(result.buffer);
 });
 
-app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req, res) => {
+app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
+  const viewerKey = String(req.user?.id ?? 'anon');
   const cam = db.prepare("SELECT * FROM devices WHERE id = ? AND brand = 'camera'").get(id) as Record<string, unknown> | undefined;
   if (!cam) {
     res.status(404).json({ error: 'Caméra introuvable.' });
@@ -2526,6 +2551,10 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
     res.status(423).json({ error: 'Caméra en mode privé (OFF) — flux vidéo coupé.' });
     return;
   }
+
+  // Replace any orphaned stream from the same user/camera (e.g. after switching tabs)
+  // so Tapo C200 RTSP slots and browser HTTP/1.1 connections never pile up.
+  abortCameraStreams(id, viewerKey);
 
   const ipAddress = String(cam.ip_address || '');
   const configuredStreamUrl = String(cam.stream_url || '');
@@ -2542,7 +2571,7 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
   let pollingTimer: ReturnType<typeof setTimeout> | null = null;
 
   let unregisterStream: (() => void) | null = null;
-  const cleanupAll = () => {
+  const cleanupAll = (destroySocket = false) => {
     if (clientClosed) return;
     clientClosed = true;
     if (unregisterStream) {
@@ -2555,7 +2584,12 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
     }
     if (activeChild && !activeChild.killed) {
       const childToKill = activeChild;
-      childToKill.kill('SIGTERM');
+      activeChild = null;
+      try {
+        childToKill.kill('SIGTERM');
+      } catch {
+        // Best-effort termination
+      }
       setTimeout(() => {
         if (childToKill.exitCode === null && childToKill.signalCode === null) {
           try {
@@ -2564,18 +2598,31 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
             // Best-effort hard kill
           }
         }
-      }, 2_000).unref();
+      }, 1_500).unref();
     }
     if (!res.writableEnded) {
-      res.end();
+      try {
+        res.end();
+      } catch {
+        // Ignore write-after-close errors
+      }
+    }
+    if (destroySocket && !res.destroyed) {
+      try {
+        res.destroy();
+      } catch {
+        // Ignore destroy errors
+      }
     }
   };
-  unregisterStream = registerMjpegStream(id, cleanupAll);
+  unregisterStream = registerMjpegStream(id, viewerKey, cleanupAll);
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Accel-Buffering', 'no');
-  res.on('close', cleanupAll);
-  req.on('close', cleanupAll);
+  res.on('close', () => cleanupAll(false));
+  res.on('error', () => cleanupAll(true));
+  res.socket?.once('close', () => cleanupAll(false));
+  req.on('close', () => cleanupAll(false));
 
   const tryStreamCandidate = (streamUrl: string, transport: 'tcp' | 'udp'): Promise<{ streamed: boolean; stderr: string }> =>
     new Promise((resolve) => {
@@ -2657,12 +2704,21 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
               });
             }
           }
-          const wroteHeader = res.write(
-            `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
-          );
-          const wroteFrame = res.write(jpeg);
-          const wroteSeparator = res.write('\r\n');
-          responseBlocked = !wroteHeader || !wroteFrame || !wroteSeparator;
+          if (clientClosed || res.destroyed || res.writableEnded) {
+            cleanupAll(false);
+            return;
+          }
+          try {
+            const wroteHeader = res.write(
+              `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`
+            );
+            const wroteFrame = res.write(jpeg);
+            const wroteSeparator = res.write('\r\n');
+            responseBlocked = !wroteHeader || !wroteFrame || !wroteSeparator;
+          } catch {
+            cleanupAll(true);
+            return;
+          }
         }
       });
 
@@ -2761,10 +2817,14 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
       Connection: 'keep-alive',
     });
     const sendFrame = (buf: Buffer) => {
-      if (clientClosed || res.writableEnded) return;
-      res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`);
-      res.write(buf);
-      res.write('\r\n');
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+      try {
+        res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${buf.length}\r\n\r\n`);
+        res.write(buf);
+        res.write('\r\n');
+      } catch {
+        cleanupAll(true);
+      }
     };
     sendFrame(firstSnap.buffer);
 
@@ -3931,7 +3991,11 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
             patch: devPatch,
           });
           ok = ctrl.applied;
-          if (!ctrl.applied && ctrl.detail) {
+          if (!ok && alexaGroupHandled && (devCategory === 'bulb' || devCategory === 'plug')) {
+            // The parent Alexa group command already succeeded; reflect the group state in DB
+            // without surfacing a redundant Tapo Cloud/LAN failure banner.
+            ok = true;
+          } else if (!ctrl.applied && ctrl.detail) {
             errors.push(`${String(row.name)} : ${ctrl.detail}`);
           }
         }

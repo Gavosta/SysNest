@@ -634,7 +634,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
   const [cameraStreamErrors, setCameraStreamErrors] = useState<Record<number, boolean>>({});
-  const [cameraSnapshotFallback, setCameraSnapshotFallback] = useState<Record<number, boolean>>({});
+  const [cameraSnapTick, setCameraSnapTick] = useState<number>(() => Date.now());
   const [phoneStatusError, setPhoneStatusError] = useState('');
   const enabledWidgetIds = new Set(widgets.map((widget) => widget.widgetId));
 
@@ -935,6 +935,16 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     return !query || `${device.name} ${device.room} ${device.groups.join(' ')} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
   });
   const cameras = matchingDevices.filter((device) => device.brand === 'camera');
+  const shouldRefreshCameraSnapshots =
+    enabledWidgetIds.has('cameras') && cameras.some((camera) => !camera.privacyMode);
+
+  useEffect(() => {
+    if (!shouldRefreshCameraSnapshots) return;
+    const timer = window.setInterval(() => {
+      setCameraSnapTick(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [shouldRefreshCameraSnapshots]);
   const smartDevices = matchingDevices.filter(
     (device) =>
       device.brand === 'tapo' ||
@@ -1269,12 +1279,6 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                     {cameras.length ? (
                       <div className="grid grid-cols-2 gap-2">
                         {cameras.slice(0, 4).map((camera) => {
-                          const activeStreamIndex = cameras
-                            .slice(0, 4)
-                            .filter((c) => !c.privacyMode)
-                            .findIndex((c) => c.id === camera.id);
-                          const useSnapshotFallback =
-                            Boolean(cameraSnapshotFallback[camera.id]) || activeStreamIndex >= 2;
                           if (camera.privacyMode) {
                             return (
                               <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
@@ -1289,19 +1293,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                           return (
                             <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
                               <img
-                                src={
-                                  useSnapshotFallback
-                                    ? `/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}`
-                                    : `/api/cameras/${camera.id}/live.mjpg?token=${encodeURIComponent(token)}`
-                                }
+                                src={`/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}&t=${cameraSnapTick}`}
                                 alt={`Aperçu de ${camera.name}`}
                                 loading="lazy"
                                 className="h-full w-full object-cover transition-opacity group-hover:opacity-80"
                                 onError={() => {
-                                  if (!useSnapshotFallback) {
-                                    setCameraSnapshotFallback((current) => ({ ...current, [camera.id]: true }));
-                                    return;
-                                  }
                                   setCameraStreamErrors((current) => (
                                     current[camera.id] ? current : { ...current, [camera.id]: true }
                                   ));

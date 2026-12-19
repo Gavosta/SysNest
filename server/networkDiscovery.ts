@@ -8,6 +8,7 @@ import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
 import * as securePassthroughTransportModule from 'tp-link-tapo-connect/dist/secure-passthrough-transport.js';
+import * as klapTransportModule from 'tp-link-tapo-connect/dist/klap-transport.js';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
 import {
   controlTapoCloudCameraPrivacy,
@@ -32,6 +33,7 @@ interface TapoLocalDeviceClient {
   setHSL: (hue: number, sat: number, lum: number) => Promise<void>;
   getDeviceInfo: () => Promise<Record<string, unknown>>;
   getEnergyUsage: () => Promise<Record<string, unknown>>;
+  close?: () => void;
 }
 
 interface TapoLocalTransport {
@@ -39,6 +41,7 @@ interface TapoLocalTransport {
 }
 
 const securePassthroughTransport = securePassthroughTransportModule as unknown as TapoLocalTransport;
+const klapTransport = klapTransportModule as unknown as TapoLocalTransport;
 
 function sha1Buf(data: string | Buffer): Buffer {
   return crypto.createHash('sha1').update(data).digest();
@@ -56,13 +59,14 @@ function klapHttpPost(
   deviceIp: string,
   reqPath: string,
   body: Buffer,
-  options: { contentType?: string; cookie?: string; timeoutMs?: number } = {}
+  options: { contentType?: string; cookie?: string; timeoutMs?: number; agent?: http.Agent } = {}
 ): Promise<{ status: number; body: Buffer; setCookie: string }> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string | number> = {
       Host: deviceIp,
+      Accept: '*/*',
       'Content-Length': body.length,
-      Connection: 'close',
+      Connection: options.agent ? 'keep-alive' : 'close',
     };
     if (options.contentType) {
       headers['Content-Type'] = options.contentType;
@@ -77,7 +81,8 @@ function klapHttpPost(
         path: reqPath,
         method: 'POST',
         headers,
-        timeout: options.timeoutMs ?? 2_500,
+        agent: options.agent,
+        timeout: options.timeoutMs ?? 3_000,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -96,8 +101,8 @@ function klapHttpPost(
     req.on('timeout', () => {
       req.destroy(new Error('Délai local Tapo expiré'));
     });
-    req.write(body);
-    req.end();
+    // Send headers and body together to avoid fragmenting small KLAP frames on embedded stacks.
+    req.end(body);
   });
 }
 
@@ -106,7 +111,8 @@ function createKlapClient(
   localSeed: Buffer,
   remoteSeed: Buffer,
   authHash: Buffer,
-  sessionCookie: string
+  sessionCookie: string,
+  agent?: http.Agent
 ): TapoLocalDeviceClient {
   const key = sha256Buf(Buffer.concat([Buffer.from('lsk', 'utf8'), localSeed, remoteSeed, authHash])).subarray(0, 16);
   const fullIv = sha256Buf(Buffer.concat([Buffer.from('iv', 'utf8'), localSeed, remoteSeed, authHash]));
@@ -127,7 +133,8 @@ function createKlapClient(
     const res = await klapHttpPost(deviceIp, `/app/request?seq=${seq}`, payload, {
       contentType: 'application/octet-stream',
       cookie: sessionCookie,
-      timeoutMs: 2_500,
+      timeoutMs: 3_000,
+      agent,
     });
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`KLAP request HTTP ${res.status}`);
@@ -168,70 +175,80 @@ function createKlapClient(
     },
     getDeviceInfo: async () => send({ method: 'get_device_info' }),
     getEnergyUsage: async () => send({ method: 'get_energy_usage' }),
+    close: () => { agent?.destroy(); },
   };
 }
 
 async function loginTapoKlapUnified(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
-  const localSeed = crypto.randomBytes(16);
-  let res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
-    contentType: 'application/octet-stream',
-    timeoutMs: 2_500,
-  });
-  // Some Tapo L535/Matter firmwares reject unexpected Content-Type headers on handshake1 with HTTP 400
-  if (res1.status === 400) {
-    res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
-      timeoutMs: 2_500,
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  try {
+    const localSeed = crypto.randomBytes(16);
+    let res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
+      contentType: 'application/octet-stream',
+      timeoutMs: 3_000,
+      agent,
     });
-  }
-  if (res1.status === 404) {
-    throw new Error('Klap protocol not supported');
-  }
-  if (res1.status < 200 || res1.status >= 300) {
-    const snippet = res1.body.toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 80);
-    throw new Error(`handshake1 failed: HTTP ${res1.status}${snippet ? ` (${snippet})` : ''}`);
-  }
-  const respBytes = res1.body;
-  if (respBytes.length < 48) {
-    throw new Error('handshake1 invalid response length');
-  }
-  const sessionCookie = res1.setCookie;
-  const remoteSeed = respBytes.subarray(0, 16);
-  const serverHash = respBytes.subarray(16, 48);
+    // Some Tapo L535/Matter firmwares reject unexpected Content-Type headers on handshake1 with HTTP 400
+    if (res1.status === 400) {
+      res1 = await klapHttpPost(deviceIp, '/app/handshake1', localSeed, {
+        timeoutMs: 3_000,
+        agent,
+      });
+    }
+    if (res1.status === 404) {
+      throw new Error('Klap protocol not supported');
+    }
+    if (res1.status < 200 || res1.status >= 300) {
+      const snippet = res1.body.toString('utf8').replace(/\s+/g, ' ').trim().slice(0, 80);
+      throw new Error(`handshake1 failed: HTTP ${res1.status}${snippet ? ` (${snippet})` : ''}`);
+    }
+    const respBytes = res1.body;
+    if (respBytes.length < 48) {
+      throw new Error('handshake1 invalid response length');
+    }
+    const sessionCookie = res1.setCookie;
+    const remoteSeed = respBytes.subarray(0, 16);
+    const serverHash = respBytes.subarray(16, 48);
 
-  const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
-  const candidates: Array<{ version: 1 | 2; authHash: Buffer; expected: Buffer; reply: Buffer }> = [];
-  for (const candidateEmail of emailCandidates) {
-    const v2Hash = sha256Buf(Buffer.concat([sha1Buf(candidateEmail), sha1Buf(password)]));
-    candidates.push({
-      version: 2,
-      authHash: v2Hash,
-      expected: sha256Buf(Buffer.concat([localSeed, remoteSeed, v2Hash])),
-      reply: sha256Buf(Buffer.concat([remoteSeed, localSeed, v2Hash])),
+    const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+    const candidates: Array<{ version: 1 | 2; authHash: Buffer; expected: Buffer; reply: Buffer }> = [];
+    for (const candidateEmail of emailCandidates) {
+      const v2Hash = sha256Buf(Buffer.concat([sha1Buf(candidateEmail), sha1Buf(password)]));
+      candidates.push({
+        version: 2,
+        authHash: v2Hash,
+        expected: sha256Buf(Buffer.concat([localSeed, remoteSeed, v2Hash])),
+        reply: sha256Buf(Buffer.concat([remoteSeed, localSeed, v2Hash])),
+      });
+      const v1Hash = md5Buf(Buffer.concat([md5Buf(candidateEmail), md5Buf(password)]));
+      candidates.push({
+        version: 1,
+        authHash: v1Hash,
+        expected: sha256Buf(Buffer.concat([localSeed, v1Hash])),
+        reply: sha256Buf(Buffer.concat([remoteSeed, v1Hash])),
+      });
+    }
+
+    const matched = candidates.find((c) => c.expected.equals(serverHash));
+    if (!matched) {
+      throw new Error('email or password incorrect');
+    }
+
+    const res2 = await klapHttpPost(deviceIp, '/app/handshake2', matched.reply, {
+      contentType: 'application/octet-stream',
+      cookie: sessionCookie,
+      timeoutMs: 3_000,
+      agent,
     });
-    const v1Hash = md5Buf(Buffer.concat([md5Buf(candidateEmail), md5Buf(password)]));
-    candidates.push({
-      version: 1,
-      authHash: v1Hash,
-      expected: sha256Buf(Buffer.concat([localSeed, v1Hash])),
-      reply: sha256Buf(Buffer.concat([remoteSeed, v1Hash])),
-    });
-  }
+    if (res2.status < 200 || res2.status >= 300) {
+      throw new Error(`handshake2 failed: HTTP ${res2.status}`);
+    }
 
-  const matched = candidates.find((c) => c.expected.equals(serverHash));
-  if (!matched) {
-    throw new Error('email or password incorrect');
+    return createKlapClient(deviceIp, localSeed, remoteSeed, matched.authHash, sessionCookie, agent);
+  } catch (err) {
+    agent.destroy();
+    throw err;
   }
-
-  const res2 = await klapHttpPost(deviceIp, '/app/handshake2', matched.reply, {
-    contentType: 'application/octet-stream',
-    cookie: sessionCookie,
-    timeoutMs: 2_500,
-  });
-  if (res2.status < 200 || res2.status >= 300) {
-    throw new Error(`handshake2 failed: HTTP ${res2.status}`);
-  }
-
-  return createKlapClient(deviceIp, localSeed, remoteSeed, matched.authHash, sessionCookie);
 }
 
 async function loginTapoLocalStrict(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
@@ -239,8 +256,17 @@ async function loginTapoLocalStrict(email: string, password: string, deviceIp: s
     return await loginTapoKlapUnified(email, password, deviceIp);
   } catch (klapErr) {
     const msg = klapErr instanceof Error ? klapErr.message : String(klapErr);
-    if (/klap protocol not supported/i.test(msg)) {
-      const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+    const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+    if (/handshake1 failed:\s*http\s*400/i.test(msg)) {
+      for (const candidateEmail of emailCandidates) {
+        try {
+          return await klapTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
+        } catch {
+          // Try next email variant or secure passthrough transport
+        }
+      }
+    }
+    if (/klap protocol not supported|handshake1 failed:\s*http\s*400/i.test(msg)) {
       let lastErr: unknown = klapErr;
       for (const candidateEmail of emailCandidates) {
         try {
@@ -2065,38 +2091,42 @@ export async function controlPhysicalDevice(opts: {
 
   if (brand === 'tapo' || brand === 'tplink' || source === 'tapo_cloud' || source === 'kasa_lan') {
     if (tapoEmail && tapoPassword && resolvedIp && !isCloudSandbox) {
-      const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 500);
+      const tapoPortOpen = await probeTcpPort(resolvedIp, 80, 1_200);
       if (tapoPortOpen) {
         const executeLocalTapo = async () => {
           const dev = await loginTapoLocalStrict(tapoEmail, tapoPassword, resolvedIp);
-          if (patch.isOn === false) {
-            await dev.turnOff();
-          } else if (patch.isOn === true || typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
-            await dev.turnOn();
-          }
-          if (category === 'bulb' && color) {
-            try {
-              const targetLum = typeof patch.brightness === 'number' ? patch.brightness : 100;
-              await dev.setHSL(color.hue, color.saturation, targetLum);
-            } catch (colorErr) {
-              if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
-                throw colorErr;
-              }
+          try {
+            if (patch.isOn === false) {
+              await dev.turnOff();
+            } else if (patch.isOn === true || typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
+              await dev.turnOn();
             }
-          } else {
-            if (typeof patch.brightness === 'number' && category === 'bulb') {
-              await dev.setBrightness(patch.brightness);
-            }
-            if (typeof patch.colorTemp === 'number' && category === 'bulb') {
-              const clampedTemp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+            if (category === 'bulb' && color) {
               try {
-                await dev.setColour(`${clampedTemp}k`);
+                const targetLum = typeof patch.brightness === 'number' ? patch.brightness : 100;
+                await dev.setHSL(color.hue, color.saturation, targetLum);
               } catch (colorErr) {
                 if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
                   throw colorErr;
                 }
               }
+            } else {
+              if (typeof patch.brightness === 'number' && category === 'bulb') {
+                await dev.setBrightness(patch.brightness);
+              }
+              if (typeof patch.colorTemp === 'number' && category === 'bulb') {
+                const clampedTemp = Math.max(2500, Math.min(6500, Math.round(patch.colorTemp)));
+                try {
+                  await dev.setColour(`${clampedTemp}k`);
+                } catch (colorErr) {
+                  if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
+                    throw colorErr;
+                  }
+                }
+              }
             }
+          } finally {
+            dev.close?.();
           }
         };
 
@@ -2145,7 +2175,7 @@ export async function controlPhysicalDevice(opts: {
 
     // Automatic cloud fallback through linked Amazon Alexa Smart Home if Tapo Cloud/LAN couldn't reach it
     let alexaError = '';
-    if (!skipAlexaFallback && isAlexaConfigured() && Date.now() - startedAt < 12_000) {
+    if (!skipAlexaFallback && isAlexaConfigured() && Date.now() - startedAt < 24_000) {
       const alexaFallback = await findAndControlAlexaDeviceByName(deviceName, externalId, patch);
       if (alexaFallback.matched && alexaFallback.applied) {
         return {
