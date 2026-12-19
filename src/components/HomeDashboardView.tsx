@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -634,7 +634,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [wifiTraffic, setWifiTraffic] = useState<WifiTrafficSummary | null>(null);
   const [wifiError, setWifiError] = useState('');
   const [cameraStreamErrors, setCameraStreamErrors] = useState<Record<number, boolean>>({});
+  const [cameraStreamFallbackIds, setCameraStreamFallbackIds] = useState<Record<number, boolean>>({});
+  const [cameraStreamReadyIds, setCameraStreamReadyIds] = useState<Record<number, boolean>>({});
   const [cameraSnapTick, setCameraSnapTick] = useState<number>(() => Date.now());
+  const dashboardCameraImgRefs = useRef(new Map<number, HTMLImageElement>());
+  const dashboardStreamSidRef = useRef(`dash-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const [phoneStatusError, setPhoneStatusError] = useState('');
   const enabledWidgetIds = new Set(widgets.map((widget) => widget.widgetId));
 
@@ -935,14 +939,52 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     return !query || `${device.name} ${device.room} ${device.groups.join(' ')} ${device.ipAddress} ${device.model}`.toLocaleLowerCase('fr').includes(query);
   });
   const cameras = matchingDevices.filter((device) => device.brand === 'camera');
+  const dashboardMjpegCameraIds = new Set(
+    cameras
+      .slice(0, 4)
+      .filter((camera) => !camera.privacyMode && !cameraStreamFallbackIds[camera.id])
+      .slice(0, 2)
+      .map((camera) => camera.id)
+  );
   const shouldRefreshCameraSnapshots =
-    enabledWidgetIds.has('cameras') && cameras.some((camera) => !camera.privacyMode);
+    enabledWidgetIds.has('cameras') &&
+    cameras.slice(0, 4).some((camera) => !camera.privacyMode && !dashboardMjpegCameraIds.has(camera.id));
+
+  useEffect(() => {
+    const tabSid = dashboardStreamSidRef.current;
+    const releaseDashboardStreams = () => {
+      dashboardCameraImgRefs.current.forEach((img) => {
+        try {
+          img.removeAttribute('src');
+          img.src = '';
+        } catch {
+          // Best-effort abort
+        }
+      });
+      if (token) {
+        void fetch(`/api/cameras/streams/release?sid=${encodeURIComponent(tabSid)}`, {
+          method: 'POST',
+          credentials: 'include',
+          keepalive: true,
+          headers: {
+            'X-Requested-With': 'SysNest',
+            Authorization: `Bearer ${token}`,
+          },
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', releaseDashboardStreams);
+    return () => {
+      window.removeEventListener('pagehide', releaseDashboardStreams);
+      releaseDashboardStreams();
+    };
+  }, [token]);
 
   useEffect(() => {
     if (!shouldRefreshCameraSnapshots) return;
     const timer = window.setInterval(() => {
       setCameraSnapTick(Date.now());
-    }, 5_000);
+    }, 4_000);
     return () => window.clearInterval(timer);
   }, [shouldRefreshCameraSnapshots]);
   const smartDevices = matchingDevices.filter(
@@ -1290,19 +1332,43 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                               </button>
                             );
                           }
+                          const useMjpeg = dashboardMjpegCameraIds.has(camera.id);
+                          const tabSid = dashboardStreamSidRef.current;
+                          const previewSrc = useMjpeg
+                            ? `/api/cameras/${camera.id}/live.mjpg?token=${encodeURIComponent(token)}&quality=sub&sid=${encodeURIComponent(tabSid)}`
+                            : `/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}&t=${cameraSnapTick}`;
+                          const isStreamReady = Boolean(cameraStreamReadyIds[camera.id]);
                           return (
                             <button key={camera.id} type="button" onClick={() => onNavigate('cameras')} className="group relative aspect-video overflow-hidden rounded-lg bg-slate-950 text-left">
                               <img
-                                src={`/api/cameras/${camera.id}/live.jpg?token=${encodeURIComponent(token)}&t=${cameraSnapTick}`}
+                                ref={(el) => {
+                                  if (el) dashboardCameraImgRefs.current.set(camera.id, el);
+                                  else dashboardCameraImgRefs.current.delete(camera.id);
+                                }}
+                                src={previewSrc}
                                 alt={`Aperçu de ${camera.name}`}
-                                loading="lazy"
                                 className="h-full w-full object-cover transition-opacity group-hover:opacity-80"
                                 onError={() => {
-                                  setCameraStreamErrors((current) => (
-                                    current[camera.id] ? current : { ...current, [camera.id]: true }
-                                  ));
+                                  setCameraStreamReadyIds((current) => {
+                                    if (!current[camera.id]) return current;
+                                    const next = { ...current };
+                                    delete next[camera.id];
+                                    return next;
+                                  });
+                                  if (useMjpeg) {
+                                    setCameraStreamFallbackIds((current) => (
+                                      current[camera.id] ? current : { ...current, [camera.id]: true }
+                                    ));
+                                  } else {
+                                    setCameraStreamErrors((current) => (
+                                      current[camera.id] ? current : { ...current, [camera.id]: true }
+                                    ));
+                                  }
                                 }}
                                 onLoad={() => {
+                                  setCameraStreamReadyIds((current) => (
+                                    current[camera.id] ? current : { ...current, [camera.id]: true }
+                                  ));
                                   setCameraStreamErrors((current) => {
                                     if (!current[camera.id]) return current;
                                     const next = { ...current };
@@ -1311,6 +1377,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                                   });
                                 }}
                               />
+                              {!isStreamReady && !cameraStreamErrors[camera.id] && (
+                                <span className="absolute inset-0 grid place-items-center bg-slate-950/60 text-[10px] font-medium text-slate-200">
+                                  Connexion…
+                                </span>
+                              )}
                               {cameraStreamErrors[camera.id] && (
                                 <span className="absolute inset-0 grid place-items-center bg-slate-950/85 px-3 text-center text-[10px] text-red-200">
                                   Flux indisponible — vérifiez le RTSP et le compte caméra

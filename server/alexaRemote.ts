@@ -157,6 +157,15 @@ interface AlexaRemoteClient {
     }) => void
   ): void;
   discoverSmarthomeDevice(callback: (error?: Error | null, result?: unknown) => void): void;
+  httpsGet?: (
+    noCheck: boolean,
+    path: string,
+    callback: (error?: (Error & { statusCode?: number; retryAfter?: string }) | null, result?: {
+      controlResponses?: Array<Record<string, unknown>>;
+      errors?: Array<{ code?: string; entity?: { entityId?: string }; message?: string | null }>;
+    } | null) => void,
+    flags?: Record<string, unknown>
+  ) => void;
   on(event: 'cookie', listener: () => void): void;
   stop(): void;
 }
@@ -951,28 +960,83 @@ function nearestAlexaColorName(hue: number, saturation: number): string {
   return 'pink';
 }
 
+function normalizeAlexaRequestError(err: unknown): Error {
+  const statusCode =
+    err && typeof err === 'object' && 'statusCode' in err
+      ? Number((err as { statusCode?: unknown }).statusCode)
+      : NaN;
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  if (statusCode === 429 || /throttl|rate exceeded|too many requests/i.test(rawMessage)) {
+    return new Error('Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez quelques secondes.');
+  }
+  if (statusCode === 401 || statusCode === 403 || /401|403|unauth|cookie invalid|csrf/i.test(rawMessage)) {
+    return new Error(`Session Amazon Alexa expirée (${Number.isFinite(statusCode) ? `HTTP ${statusCode}` : 'auth'}). Reconnectez votre compte Alexa.`);
+  }
+  if (statusCode === 503 || statusCode === 502 || statusCode === 504) {
+    return new Error(`Service Amazon Alexa temporairement indisponible (HTTP ${statusCode}).`);
+  }
+  if (/^timeout$/i.test(rawMessage.trim()) || /etimedout/i.test(rawMessage)) {
+    return new Error('Délai dépassé lors de l’envoi de la commande Alexa.');
+  }
+  if (/connection closed/i.test(rawMessage)) {
+    return new Error('Connexion interrompue avec Amazon Alexa. Réessayez dans un instant.');
+  }
+  return err instanceof Error ? err : new Error(rawMessage || 'Erreur Alexa inconnue.');
+}
+
 async function runPhoenixAction(
   remote: AlexaRemoteClient,
   entityIds: string | string[],
   parameters: Record<string, unknown>,
-  entityType: 'APPLIANCE' | 'GROUP' = 'APPLIANCE'
+  entityType: 'APPLIANCE' | 'GROUP' = 'APPLIANCE',
+  timeoutMs = 10_000
 ): Promise<void> {
   const targets = (Array.isArray(entityIds) ? entityIds : [entityIds]).map((id) => id.trim()).filter(Boolean);
   if (targets.length === 0) return;
 
-  const result = await withAlexaTimeout(
-    new Promise<{
-      controlResponses?: Array<Record<string, unknown>>;
-      errors?: Array<{ code?: string; message?: string | null }>;
-    }>((resolve, reject) => {
-      remote.executeSmarthomeDeviceAction(targets, parameters, entityType, (err, res) => {
-        if (err) reject(err);
-        else resolve(res || {});
-      });
-    }),
-    10_000,
-    'Délai dépassé lors de l’envoi de la commande Alexa.'
-  );
+  type PhoenixResponse = {
+    controlResponses?: Array<Record<string, unknown>>;
+    errors?: Array<{ code?: string; message?: string | null }>;
+  };
+
+  let result: PhoenixResponse;
+  try {
+    result = await withAlexaTimeout(
+      new Promise<PhoenixResponse>((resolve, reject) => {
+        if (typeof remote.httpsGet === 'function') {
+          const controlRequests = targets.map((entityId) => ({
+            entityId,
+            entityType,
+            parameters,
+          }));
+          remote.httpsGet(
+            true,
+            '/api/phoenix/state',
+            (err, res) => {
+              if (err) reject(err);
+              else resolve(res || {});
+            },
+            {
+              method: 'PUT',
+              data: JSON.stringify({ controlRequests }),
+              timeout: timeoutMs,
+              // Prevent alexa-remote2 from silently sleeping 10–40s on 503/throttling
+              failOnHttpError: true,
+            }
+          );
+        } else {
+          remote.executeSmarthomeDeviceAction(targets, parameters, entityType, (err, res) => {
+            if (err) reject(err);
+            else resolve(res || {});
+          });
+        }
+      }),
+      timeoutMs,
+      'Délai dépassé lors de l’envoi de la commande Alexa.'
+    );
+  } catch (err) {
+    throw normalizeAlexaRequestError(err);
+  }
 
   if (Array.isArray(result.errors) && result.errors.length > 0) {
     const hasControlResponse = Array.isArray(result.controlResponses) && result.controlResponses.length > 0;
@@ -985,30 +1049,31 @@ async function runPhoenixAction(
 
 async function executePhoenixPatch(
   remote: AlexaRemoteClient,
-  entityId: string,
+  entityIds: string | string[],
   patch: AlexaCommandPatch,
-  entityType: 'APPLIANCE' | 'GROUP'
+  entityType: 'APPLIANCE' | 'GROUP',
+  timeoutMs = 10_000
 ): Promise<void> {
   const color = resolveColorHsv(patch);
 
   if (typeof patch.isOn === 'boolean') {
-    await runPhoenixAction(remote, entityId, { action: patch.isOn ? 'turnOn' : 'turnOff' }, entityType);
+    await runPhoenixAction(remote, entityIds, { action: patch.isOn ? 'turnOn' : 'turnOff' }, entityType, timeoutMs);
   } else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || color) {
-    await runPhoenixAction(remote, entityId, { action: 'turnOn' }, entityType);
+    await runPhoenixAction(remote, entityIds, { action: 'turnOn' }, entityType, timeoutMs);
   }
 
   if (typeof patch.brightness === 'number') {
     const clamped = Math.max(1, Math.min(100, Math.round(patch.brightness)));
     try {
-      await runPhoenixAction(remote, entityId, {
+      await runPhoenixAction(remote, entityIds, {
         action: 'setBrightness',
         brightness: Number((clamped / 100).toFixed(2)),
-      }, entityType);
+      }, entityType, timeoutMs);
     } catch {
-      await runPhoenixAction(remote, entityId, {
+      await runPhoenixAction(remote, entityIds, {
         action: 'setBrightness',
         brightness: clamped,
-      }, entityType);
+      }, entityType, timeoutMs);
     }
   }
 
@@ -1017,20 +1082,20 @@ async function executePhoenixPatch(
       ? Math.max(0.05, Math.min(1, Number((patch.brightness / 100).toFixed(2))))
       : 1;
     try {
-      await runPhoenixAction(remote, entityId, {
+      await runPhoenixAction(remote, entityIds, {
         action: 'setColor',
         color: {
           hue: color.hue,
           saturation: Number((color.saturation / 100).toFixed(3)),
           brightness: briVal,
         },
-      }, entityType);
+      }, entityType, timeoutMs);
     } catch (colorErr) {
       try {
-        await runPhoenixAction(remote, entityId, {
+        await runPhoenixAction(remote, entityIds, {
           action: 'setColor',
           colorName: nearestAlexaColorName(color.hue, color.saturation),
-        }, entityType);
+        }, entityType, timeoutMs);
       } catch {
         if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
           throw colorErr;
@@ -1040,10 +1105,10 @@ async function executePhoenixPatch(
   } else if (typeof patch.colorTemp === 'number') {
     const kelvin = Math.max(2200, Math.min(6500, Math.round(patch.colorTemp)));
     try {
-      await runPhoenixAction(remote, entityId, {
+      await runPhoenixAction(remote, entityIds, {
         action: 'setColorTemperature',
         colorTemperatureInKelvin: kelvin,
-      }, entityType);
+      }, entityType, timeoutMs);
     } catch (err) {
       if (typeof patch.isOn !== 'boolean' && typeof patch.brightness !== 'number') {
         throw err;
@@ -1068,14 +1133,14 @@ export async function controlAlexaSmarthomeDevice(
       remotePromise = null;
     }
     const remote = await initializeRemote();
-    await executePhoenixPatch(remote, entityId, patch, 'APPLIANCE');
+    await executePhoenixPatch(remote, entityId, patch, 'APPLIANCE', 10_000);
   };
 
   try {
     await execute(false);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|connectez|not initialized/i.test(msg);
+    const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(msg);
     if (!isAuthOrSessionError) {
       throw err;
     }
@@ -1091,61 +1156,72 @@ export async function controlAlexaSmarthomeGroup(
   if (!groupId.trim()) {
     throw new Error('Identifiant de groupe Alexa manquant.');
   }
-  const remote = await initializeRemote();
+  const runOnce = async (forceReinit: boolean): Promise<{ method: 'group' | 'members'; controlledCount: number }> => {
+    if (forceReinit) {
+      if (remoteClient) {
+        remoteClient.stop();
+        remoteClient = null;
+      }
+      remotePromise = null;
+    }
+    const remote = await initializeRemote();
+
+    try {
+      await executePhoenixPatch(remote, groupId, patch, 'GROUP', 6_000);
+      return {
+        method: 'group',
+        controlledCount: Math.max(1, fallbackMemberEntityIds.length),
+      };
+    } catch (groupErr) {
+      let memberIds = Array.from(new Set(fallbackMemberEntityIds.map((id) => id.trim()).filter(Boolean)));
+      if (memberIds.length === 0) {
+        try {
+          const [groups, smartDevices] = await Promise.all([
+            withAlexaTimeout(getAlexaSmarthomeGroups(), 4_000, 'timeout').catch(() => [] as AlexaSmarthomeGroup[]),
+            getAlexaSmarthomeDevices({ includeLiveState: false }).catch(() => [] as AlexaSmarthomeDevice[]),
+          ]);
+          const targetGroup = groups.find((g) => g.groupId === groupId);
+          if (targetGroup) {
+            const validById = new Map<string, string>();
+            for (const sd of smartDevices) {
+              if (!sd.enabled) continue;
+              validById.set(sd.entityId, sd.entityId);
+              validById.set(sd.applianceId, sd.entityId);
+              validById.set(sd.endpointId, sd.entityId);
+            }
+            memberIds = Array.from(
+              new Set(
+                targetGroup.memberIds
+                  .map((mId) => validById.get(mId) || '')
+                  .filter(Boolean)
+              )
+            );
+          }
+        } catch {
+          // Fallback discovery optional
+        }
+      }
+
+      if (memberIds.length > 0) {
+        // Send a single batched APPLIANCE PUT per action instead of N parallel requests
+        // to avoid Amazon throttling and cascading timeouts.
+        await executePhoenixPatch(remote, memberIds, patch, 'APPLIANCE', 10_000);
+        return { method: 'members', controlledCount: memberIds.length };
+      }
+
+      throw groupErr;
+    }
+  };
 
   try {
-    await executePhoenixPatch(remote, groupId, patch, 'GROUP');
-    return {
-      method: 'group',
-      controlledCount: Math.max(1, fallbackMemberEntityIds.length),
-    };
-  } catch (groupErr) {
-    let memberIds = Array.from(new Set(fallbackMemberEntityIds.map((id) => id.trim()).filter(Boolean)));
-    if (memberIds.length === 0) {
-      try {
-        const [groups, smartDevices] = await Promise.all([
-          withAlexaTimeout(getAlexaSmarthomeGroups(), 4_000, 'timeout').catch(() => [] as AlexaSmarthomeGroup[]),
-          getAlexaSmarthomeDevices({ includeLiveState: false }).catch(() => [] as AlexaSmarthomeDevice[]),
-        ]);
-        const targetGroup = groups.find((g) => g.groupId === groupId);
-        if (targetGroup) {
-          const validById = new Map<string, string>();
-          for (const sd of smartDevices) {
-            if (!sd.enabled) continue;
-            validById.set(sd.entityId, sd.entityId);
-            validById.set(sd.applianceId, sd.entityId);
-            validById.set(sd.endpointId, sd.entityId);
-          }
-          memberIds = Array.from(
-            new Set(
-              targetGroup.memberIds
-                .map((mId) => validById.get(mId) || '')
-                .filter(Boolean)
-            )
-          );
-        }
-      } catch {
-        // Fallback discovery optional
-      }
+    return await runOnce(false);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(msg);
+    if (!isAuthOrSessionError) {
+      throw err;
     }
-
-    if (memberIds.length > 0) {
-      const results = await Promise.allSettled(
-        memberIds.map((entityId) => executePhoenixPatch(remote, entityId, patch, 'APPLIANCE'))
-      );
-      const succeededCount = results.filter((r) => r.status === 'fulfilled').length;
-      if (succeededCount > 0) {
-        return { method: 'members', controlledCount: succeededCount };
-      }
-      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-      if (firstRejected) {
-        throw firstRejected.reason instanceof Error
-          ? firstRejected.reason
-          : new Error(String(firstRejected.reason));
-      }
-    }
-
-    throw groupErr;
+    return await runOnce(true);
   }
 }
 

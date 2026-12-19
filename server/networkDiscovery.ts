@@ -1495,7 +1495,7 @@ async function sendTapoCameraCommand(
   return rawResp;
 }
 
-const cameraAuthCooldowns = new Map<string, { until: number; reason: string }>();
+const cameraAuthCooldowns = new Map<string, { until: number; reason: string; isLockout?: boolean }>();
 
 function extractCameraSecLeft(resp: Record<string, unknown>): number {
   const result = isRecord(resp.result) ? resp.result : {};
@@ -1513,9 +1513,15 @@ function formatCameraLockoutError(secLeft: number): string {
 }
 
 function recordCameraLockout(ip: string, secLeft: number): string {
-  const waitMs = secLeft > 0 ? secLeft * 1000 : 3 * 60_000;
+  const waitMs = secLeft > 0 ? secLeft * 1000 : 5 * 60_000;
   const reason = formatCameraLockoutError(secLeft);
-  cameraAuthCooldowns.set(ip, { until: Date.now() + waitMs, reason });
+  cameraAuthCooldowns.set(ip, { until: Date.now() + waitMs, reason, isLockout: true });
+  return reason;
+}
+
+function recordCameraAuthRejection(ip: string, code: number): string {
+  const reason = `Authentification caméra Tapo refusée (code ${code}). Vérifiez le mot de passe TP-Link avant de réessayer.`;
+  cameraAuthCooldowns.set(ip, { until: Date.now() + 3 * 60_000, reason, isLockout: false });
   return reason;
 }
 
@@ -1525,6 +1531,9 @@ function getActiveCameraCooldown(ip: string): string | null {
   if (Date.now() >= entry.until) {
     cameraAuthCooldowns.delete(ip);
     return null;
+  }
+  if (entry.isLockout === false) {
+    return entry.reason;
   }
   const secLeft = Math.ceil((entry.until - Date.now()) / 1000);
   return formatCameraLockoutError(secLeft);
@@ -1614,9 +1623,15 @@ async function loginTapoCameraHttps(ip: string, password: string): Promise<TapoC
     if (shaCode === -40404 || Number(shaData.code ?? 0) === -40404) {
       throw new Error(recordCameraLockout(ip, extractCameraSecLeft(shaResp)));
     }
+    if (shaCode === -40401 || shaCode === -40413) {
+      throw new Error(recordCameraAuthRejection(ip, shaCode));
+    }
     throw new Error(`Caméra Tapo code ${shaCode}`);
   }
 
+  if (errCode === -40401 || errCode === -40413) {
+    throw new Error(recordCameraAuthRejection(ip, errCode));
+  }
   throw new Error(`Caméra Tapo code ${errCode}`);
 }
 
@@ -2636,13 +2651,13 @@ export function startCameraMjpegStream(opts: {
     '-flags', 'low_delay',
     '-allowed_media_types', 'video',
     '-timeout', '6000000',
-    '-analyzeduration', '4000000',
-    '-probesize', '2000000',
+    '-analyzeduration', '1500000',
+    '-probesize', '1000000',
     '-rtsp_transport', opts.transport || 'tcp',
     '-i', streamUrl,
     '-an',
     '-map', '0:v:0',
-    '-vf', "fps=10,scale='min(800,iw)':-2,format=yuvj420p",
+    '-vf', "fps=15,scale='min(800,iw)':-2,format=yuvj420p",
     '-strict', 'unofficial',
     '-q:v', '6',
     '-f', 'image2pipe',

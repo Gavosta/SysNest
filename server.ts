@@ -2348,14 +2348,18 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
 
 interface ActiveMjpegEntry {
   viewerKey: string;
+  viewerSid: string;
   cleanup: (destroySocket?: boolean) => void;
 }
 
 const activeMjpegStreams = new Map<number, Set<ActiveMjpegEntry>>();
+const lastCameraPrivacyProbeAt = new Map<number, number>();
+const CAMERA_PRIVACY_PROBE_COOLDOWN_MS = 5 * 60_000;
 
 function registerMjpegStream(
   cameraId: number,
   viewerKey: string,
+  viewerSid: string,
   cleanup: (destroySocket?: boolean) => void
 ): () => void {
   let set = activeMjpegStreams.get(cameraId);
@@ -2363,7 +2367,7 @@ function registerMjpegStream(
     set = new Set();
     activeMjpegStreams.set(cameraId, set);
   }
-  const entry: ActiveMjpegEntry = { viewerKey, cleanup };
+  const entry: ActiveMjpegEntry = { viewerKey, viewerSid, cleanup };
   set.add(entry);
   return () => {
     const current = activeMjpegStreams.get(cameraId);
@@ -2373,11 +2377,12 @@ function registerMjpegStream(
   };
 }
 
-function abortCameraStreams(cameraId: number, viewerKey?: string): void {
+function abortCameraStreams(cameraId: number, viewerKey?: string, viewerSid?: string): void {
   const set = activeMjpegStreams.get(cameraId);
   if (!set) return;
   for (const entry of Array.from(set)) {
     if (viewerKey !== undefined && entry.viewerKey !== viewerKey) continue;
+    if (viewerSid && entry.viewerSid !== viewerSid) continue;
     try {
       entry.cleanup(true);
     } catch {
@@ -2388,15 +2393,21 @@ function abortCameraStreams(cameraId: number, viewerKey?: string): void {
   if (set.size === 0) activeMjpegStreams.delete(cameraId);
 }
 
-function abortAllViewerStreams(viewerKey: string): void {
+function abortAllViewerStreams(viewerKey: string, viewerSid?: string): void {
   for (const cameraId of Array.from(activeMjpegStreams.keys())) {
-    abortCameraStreams(cameraId, viewerKey);
+    abortCameraStreams(cameraId, viewerKey, viewerSid);
   }
 }
 
 app.post('/api/cameras/streams/release', requireMediaQueryOrBearerAuth, (req: AuthenticatedRequest, res) => {
   const viewerKey = String(req.user?.id ?? 'anon');
-  abortAllViewerStreams(viewerKey);
+  const rawSid = typeof req.query.sid === 'string'
+    ? req.query.sid
+    : typeof req.body?.sid === 'string'
+      ? req.body.sid
+      : '';
+  const viewerSid = rawSid.trim();
+  abortAllViewerStreams(viewerKey, viewerSid || undefined);
   res.json({ ok: true });
 });
 
@@ -2459,12 +2470,13 @@ app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, r
   res.json({ ok: true, capturedAt: new Date().toISOString(), camera: mapped });
 });
 
-app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
+app.post('/api/cameras/probe-privacy', requireAuth, async (req, res) => {
   const { isCloudSandbox } = getLocalNetworkInfo();
   if (isCloudSandbox) {
     res.json({ updatedIds: [] });
     return;
   }
+  const forceProbe = req.query.force === '1';
   const cfg = db.prepare('SELECT tapo_password, camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
     tapo_password: string;
     camera_default_user: string;
@@ -2477,12 +2489,16 @@ app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
     return;
   }
 
+  const now = Date.now();
   const updatedIds: number[] = [];
   await Promise.all(
     cams.map(async (cam) => {
       const id = Number(cam.id);
       const ip = String(cam.ip_address || '');
       if (!isUsableLanIpv4(ip)) return;
+      const lastProbe = lastCameraPrivacyProbeAt.get(id) ?? 0;
+      if (!forceProbe && now - lastProbe < CAMERA_PRIVACY_PROBE_COOLDOWN_MS) return;
+      lastCameraPrivacyProbeAt.set(id, now);
       const realPrivacy = await readTapoLocalCameraPrivacy(ip, password).catch(() => null);
       if (realPrivacy === null) return;
       const nextVal = realPrivacy ? 1 : 0;
@@ -2615,7 +2631,8 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req:
       }
     }
   };
-  unregisterStream = registerMjpegStream(id, viewerKey, cleanupAll);
+  const viewerSid = typeof req.query.sid === 'string' ? req.query.sid.trim() : '';
+  unregisterStream = registerMjpegStream(id, viewerKey, viewerSid, cleanupAll);
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Accel-Buffering', 'no');

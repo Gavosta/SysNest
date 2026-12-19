@@ -74,6 +74,9 @@ interface CamerasViewProps {
   }) => Promise<void>;
 }
 
+let lastAutoPrivacyProbeAt = 0;
+const AUTO_PRIVACY_PROBE_COOLDOWN_MS = 5 * 60_000;
+
 export const CamerasView: React.FC<CamerasViewProps> = ({
   token,
   isAdmin,
@@ -209,6 +212,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
 
   useEffect(() => {
     if (!token || cameras.length === 0) return;
+    const now = Date.now();
+    if (now - lastAutoPrivacyProbeAt < AUTO_PRIVACY_PROBE_COOLDOWN_MS) return;
+    lastAutoPrivacyProbeAt = now;
     void apiFetch<{ updatedIds: number[] }>('/api/cameras/probe-privacy', token, {
       method: 'POST',
       timeoutMs: 8_000,
@@ -218,6 +224,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   // Explicitly abort active MJPEG <img> connections and tell the server to release
   // FFmpeg/RTSP slots immediately whenever leaving the Cameras tab or closing the page.
   useEffect(() => {
+    const tabSid = streamTabIdRef.current;
     const releaseStreams = () => {
       cameraImgRefs.current.forEach((img) => {
         try {
@@ -228,7 +235,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
         }
       });
       if (token) {
-        void fetch('/api/cameras/streams/release', {
+        void fetch(`/api/cameras/streams/release?sid=${encodeURIComponent(tabSid)}`, {
           method: 'POST',
           credentials: 'include',
           keepalive: true,
