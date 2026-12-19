@@ -2004,7 +2004,7 @@ export async function controlPhysicalDevice(opts: {
     if (isAlexaConfigured()) {
       if (externalId) {
         try {
-          await controlAlexaSmarthomeDevice(externalId, patch);
+          await controlAlexaSmarthomeDevice(externalId, patch, deviceName);
           return { applied: true, detail: 'Amazon Alexa Smart Home', resolvedExternalId: externalId };
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Erreur Alexa Smart Home';

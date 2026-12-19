@@ -23,6 +23,7 @@ interface AlexaDeviceRecord {
   deviceTypeFriendlyName?: string;
   deviceType?: string;
   deviceFamily?: string;
+  deviceOwnerCustomerId?: string;
   capabilities?: string[];
   online?: boolean;
   hasMusicPlayer?: boolean;
@@ -197,29 +198,36 @@ let cachedSmarthomeLive: { devices: AlexaSmarthomeDevice[]; expiresAt: number } 
 let inFlightSmarthomeLive: Promise<AlexaSmarthomeDevice[]> | null = null;
 let cachedEchoDevices: { devices: Array<{ serialNumber: string; name: string; model: string; online: boolean; controllable: boolean }>; expiresAt: number } | null = null;
 let alexaRateLimitUntil = 0;
+let alexaPhoenixRateLimitUntil = 0;
 
 function parseRetryAfterMs(retryAfter: unknown): number {
   if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
-    return Math.min(90_000, Math.max(10_000, retryAfter * 1000));
+    return Math.min(5 * 60_000, Math.max(15_000, retryAfter * 1000));
   }
   if (typeof retryAfter === 'string' && retryAfter.trim()) {
     const asSeconds = Number(retryAfter.trim());
     if (Number.isFinite(asSeconds) && asSeconds > 0) {
-      return Math.min(90_000, Math.max(10_000, asSeconds * 1000));
+      return Math.min(5 * 60_000, Math.max(15_000, asSeconds * 1000));
     }
     const asDate = Date.parse(retryAfter.trim());
     if (Number.isFinite(asDate) && asDate > Date.now()) {
-      return Math.min(90_000, Math.max(10_000, asDate - Date.now()));
+      return Math.min(5 * 60_000, Math.max(15_000, asDate - Date.now()));
     }
   }
-  return 20_000;
+  return 3 * 60_000;
 }
 
-function recordAlexaRateLimit(retryAfter?: unknown): Error {
+function recordAlexaPhoenixRateLimit(retryAfter?: unknown): Error {
   const waitMs = parseRetryAfterMs(retryAfter);
-  alexaRateLimitUntil = Math.max(alexaRateLimitUntil, Date.now() + waitMs);
-  const secs = Math.max(5, Math.ceil((alexaRateLimitUntil - Date.now()) / 1000));
-  return new Error(`Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
+  alexaPhoenixRateLimitUntil = Math.max(alexaPhoenixRateLimitUntil, Date.now() + waitMs);
+  const secs = Math.max(10, Math.ceil((alexaPhoenixRateLimitUntil - Date.now()) / 1000));
+  return new Error(`Amazon Alexa limite temporairement l’API Phoenix (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
+}
+
+function getActiveAlexaPhoenixRateLimitError(): Error | null {
+  if (Date.now() >= alexaPhoenixRateLimitUntil) return null;
+  const secs = Math.max(1, Math.ceil((alexaPhoenixRateLimitUntil - Date.now()) / 1000));
+  return new Error(`Amazon Alexa limite temporairement l’API Phoenix (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
 }
 
 function getActiveAlexaRateLimitError(): Error | null {
@@ -231,6 +239,11 @@ function getActiveAlexaRateLimitError(): Error | null {
 function isAlexaRateLimitedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
   return /429|limite temporairement|throttl|rate exceeded|too many requests/i.test(msg);
+}
+
+function isAlexaTimeoutOrThrottleError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return isAlexaRateLimitedError(err) || /délai dépassé|timeout|service amazon alexa temporairement/i.test(msg);
 }
 
 function updateCachedSmarthomeState(entityIds: string[], patch: AlexaCommandPatch): void {
@@ -951,8 +964,8 @@ export async function getAlexaSmarthomeDevices(
     });
   }
 
-  // Query live power/brightness/color/connectivity states in batches
-  if (includeLiveState) {
+  // Query live power/brightness/color/connectivity states in batches (skip while Phoenix API is rate-limited)
+  if (includeLiveState && !getActiveAlexaPhoenixRateLimitError()) {
     const queryIds = mapped.map((d) => d.entityId).filter(Boolean);
     for (let i = 0; i < queryIds.length; i += 25) {
       const batch = queryIds.slice(i, i + 25);
@@ -1058,12 +1071,192 @@ function nearestAlexaColorName(hue: number, saturation: number): string {
   return 'pink';
 }
 
-function normalizeAlexaRequestError(err: unknown): Error {
+function nearestAlexaColorNameFrench(hue: number, saturation: number): string {
+  if (saturation < 15) return 'blanc';
+  const h = ((hue % 360) + 360) % 360;
+  if (h < 18 || h >= 340) return 'rouge';
+  if (h < 42) return 'orange';
+  if (h < 72) return 'jaune';
+  if (h < 155) return 'vert';
+  if (h < 200) return 'cyan';
+  if (h < 258) return 'bleu';
+  if (h < 298) return 'violet';
+  return 'rose';
+}
+
+function resolveAlexaLocale(): string {
+  const page = String(getStoredAlexaConfig()?.amazon_page || loginAmazonPage || 'amazon.ca').toLowerCase();
+  if (page.includes('amazon.fr')) return 'fr-FR';
+  if (page.includes('amazon.ca')) return 'fr-CA';
+  if (page.includes('amazon.co.uk')) return 'en-GB';
+  if (page.includes('amazon.de')) return 'de-DE';
+  return 'en-US';
+}
+
+function pickEchoForTextCommand(remote: AlexaRemoteClient): AlexaDeviceRecord | null {
+  const records = Object.values(remote.serialNumbers || {}).filter(
+    (d) =>
+      d &&
+      typeof d.serialNumber === 'string' &&
+      d.serialNumber.trim().length > 0 &&
+      typeof d.deviceType === 'string' &&
+      d.deviceType.trim().length > 0 &&
+      typeof d.deviceOwnerCustomerId === 'string' &&
+      d.deviceOwnerCustomerId.trim().length > 0 &&
+      d.deviceType !== 'A2IVLV5VM2W81' &&
+      d.deviceType !== 'A2TF17PFR55MTB'
+  );
+  if (records.length === 0) return null;
+  const isEcho = (d: AlexaDeviceRecord) => {
+    const family = String(d.deviceFamily || '').toLowerCase();
+    const model = String(d.deviceTypeFriendlyName || '').toLowerCase();
+    return family.includes('echo') || model.includes('echo');
+  };
+  return (
+    records.find((d) => isEcho(d) && d.online !== false) ||
+    records.find((d) => isEcho(d)) ||
+    records.find((d) => d.online !== false) ||
+    records[0]
+  );
+}
+
+function buildAlexaTextUtterances(targetLabel: string, patch: AlexaCommandPatch, locale: string): string[] {
+  const cleanName = targetLabel.trim();
+  if (!cleanName) return [];
+  const isFrench = locale.startsWith('fr');
+  const utterances: string[] = [];
+  const color = resolveColorHsv(patch);
+
+  if (typeof patch.isOn === 'boolean') {
+    utterances.push(
+      isFrench
+        ? `${patch.isOn ? 'allume' : 'éteins'} ${cleanName}`
+        : `turn ${patch.isOn ? 'on' : 'off'} ${cleanName}`
+    );
+  }
+  if (typeof patch.brightness === 'number') {
+    const clamped = Math.max(1, Math.min(100, Math.round(patch.brightness)));
+    utterances.push(
+      isFrench
+        ? `mets ${cleanName} à ${clamped} pour cent`
+        : `set ${cleanName} to ${clamped} percent`
+    );
+  }
+  if (color) {
+    utterances.push(
+      isFrench
+        ? `mets ${cleanName} en ${nearestAlexaColorNameFrench(color.hue, color.saturation)}`
+        : `set ${cleanName} to ${nearestAlexaColorName(color.hue, color.saturation)}`
+    );
+  } else if (typeof patch.colorTemp === 'number') {
+    const tempWord = isFrench
+      ? patch.colorTemp <= 3200 ? 'blanc chaud' : patch.colorTemp >= 5000 ? 'blanc froid' : 'blanc neutre'
+      : patch.colorTemp <= 3200 ? 'warm white' : patch.colorTemp >= 5000 ? 'cool white' : 'daylight white';
+    utterances.push(isFrench ? `mets ${cleanName} en ${tempWord}` : `set ${cleanName} to ${tempWord}`);
+  }
+  return utterances;
+}
+
+function findCachedAlexaDeviceName(entityId: string): string {
+  const sources = [cachedSmarthomeLive?.devices, cachedSmarthomeDirectory?.devices];
+  for (const list of sources) {
+    const match = list?.find(
+      (d) => d.entityId === entityId || d.applianceId === entityId || d.endpointId === entityId
+    );
+    if (match?.name) return match.name;
+  }
+  return '';
+}
+
+async function sendAlexaBehaviorTextCommand(
+  remote: AlexaRemoteClient,
+  utterance: string
+): Promise<void> {
+  const echo = pickEchoForTextCommand(remote);
+  if (!echo) {
+    throw new Error('Aucun appareil Echo disponible pour relayer la commande Alexa.');
+  }
+  const locale = resolveAlexaLocale();
+  const sequence = {
+    '@type': 'com.amazon.alexa.behaviors.model.Sequence',
+    startNode: {
+      '@type': 'com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode',
+      type: 'Alexa.TextCommand',
+      skillId: 'amzn1.ask.1p.tellalexa',
+      operationPayload: {
+        deviceType: echo.deviceType,
+        deviceSerialNumber: echo.serialNumber,
+        locale,
+        customerId: echo.deviceOwnerCustomerId,
+        text: utterance.trim().toLowerCase(),
+      },
+    },
+  };
+  const payload = JSON.stringify({
+    behaviorId: 'PREVIEW',
+    sequenceJson: JSON.stringify(sequence),
+    status: 'ENABLED',
+  });
+
+  await withAlexaTimeout(
+    new Promise<void>((resolve, reject) => {
+      if (typeof remote.httpsGet === 'function') {
+        remote.httpsGet(
+          true,
+          '/api/behaviors/preview',
+          (err) => {
+            if (err) reject(err);
+            else resolve();
+          },
+          {
+            method: 'POST',
+            data: payload,
+            timeout: 10_000,
+            failOnHttpError: true,
+          }
+        );
+      } else {
+        remote.sendSequenceCommand(echo.serialNumber, 'textCommand', utterance, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }
+    }),
+    10_000,
+    'Délai dépassé lors de l’envoi de la commande vocale Alexa.'
+  );
+}
+
+async function executeAlexaTextCommandFallback(
+  remote: AlexaRemoteClient,
+  targetLabel: string,
+  patch: AlexaCommandPatch
+): Promise<boolean> {
+  const locale = resolveAlexaLocale();
+  const utterances = buildAlexaTextUtterances(targetLabel, patch, locale);
+  if (utterances.length === 0) return false;
+  for (const utterance of utterances) {
+    try {
+      await sendAlexaBehaviorTextCommand(remote, utterance);
+    } catch (err) {
+      throw normalizeAlexaRequestError(err, 'behaviors');
+    }
+  }
+  return true;
+}
+
+function normalizeAlexaRequestError(err: unknown, channel: 'phoenix' | 'behaviors' = 'phoenix'): Error {
   const errObj = err && typeof err === 'object' ? (err as { statusCode?: unknown; retryAfter?: unknown }) : {};
   const statusCode = Number(errObj.statusCode);
   const rawMessage = err instanceof Error ? err.message : String(err || '');
   if (statusCode === 429 || /throttl|rate exceeded|too many requests/i.test(rawMessage)) {
-    return recordAlexaRateLimit(errObj.retryAfter);
+    if (channel === 'phoenix') {
+      return recordAlexaPhoenixRateLimit(errObj.retryAfter);
+    }
+    const waitMs = Math.min(90_000, parseRetryAfterMs(errObj.retryAfter));
+    alexaRateLimitUntil = Math.max(alexaRateLimitUntil, Date.now() + waitMs);
+    const secs = Math.max(10, Math.ceil((alexaRateLimitUntil - Date.now()) / 1000));
+    return new Error(`Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
   }
   if (statusCode === 401 || statusCode === 403 || /401|403|unauth|cookie invalid|csrf/i.test(rawMessage)) {
     return new Error(`Session Amazon Alexa expirée (${Number.isFinite(statusCode) ? `HTTP ${statusCode}` : 'auth'}). Reconnectez votre compte Alexa.`);
@@ -1090,9 +1283,9 @@ async function runPhoenixAction(
   const targets = (Array.isArray(entityIds) ? entityIds : [entityIds]).map((id) => id.trim()).filter(Boolean);
   if (targets.length === 0) return;
 
-  const activeRateLimit = getActiveAlexaRateLimitError();
-  if (activeRateLimit) {
-    throw activeRateLimit;
+  const activePhoenixLimit = getActiveAlexaPhoenixRateLimitError();
+  if (activePhoenixLimit) {
+    throw activePhoenixLimit;
   }
 
   type PhoenixResponse = {
@@ -1220,7 +1413,8 @@ async function executePhoenixPatch(
 
 export async function controlAlexaSmarthomeDevice(
   entityId: string,
-  patch: AlexaCommandPatch
+  patch: AlexaCommandPatch,
+  deviceName = ''
 ): Promise<void> {
   if (!entityId.trim()) {
     throw new Error('Identifiant d’appareil Alexa Smart Home manquant.');
@@ -1234,7 +1428,20 @@ export async function controlAlexaSmarthomeDevice(
       remotePromise = null;
     }
     const remote = await initializeRemote();
-    await executePhoenixPatch(remote, entityId, patch, 'APPLIANCE', 10_000);
+    const label = deviceName.trim() || findCachedAlexaDeviceName(entityId);
+    if (getActiveAlexaPhoenixRateLimitError() && label) {
+      await executeAlexaTextCommandFallback(remote, label, patch);
+      return;
+    }
+    try {
+      await executePhoenixPatch(remote, entityId, patch, 'APPLIANCE', 10_000);
+    } catch (err) {
+      if (label && isAlexaTimeoutOrThrottleError(err)) {
+        const sent = await executeAlexaTextCommandFallback(remote, label, patch);
+        if (sent) return;
+      }
+      throw err;
+    }
   };
 
   try {
@@ -1254,16 +1461,13 @@ export async function controlAlexaSmarthomeDevice(
 export async function controlAlexaSmarthomeGroup(
   groupId: string,
   patch: AlexaCommandPatch,
-  fallbackMemberEntityIds: string[] = []
-): Promise<{ method: 'group' | 'members'; controlledCount: number }> {
+  fallbackMemberEntityIds: string[] = [],
+  groupName = ''
+): Promise<{ method: 'group' | 'members' | 'voice'; controlledCount: number }> {
   if (!groupId.trim()) {
     throw new Error('Identifiant de groupe Alexa manquant.');
   }
-  const activeRateLimit = getActiveAlexaRateLimitError();
-  if (activeRateLimit) {
-    throw activeRateLimit;
-  }
-  const runOnce = async (forceReinit: boolean): Promise<{ method: 'group' | 'members'; controlledCount: number }> => {
+  const runOnce = async (forceReinit: boolean): Promise<{ method: 'group' | 'members' | 'voice'; controlledCount: number }> => {
     if (forceReinit) {
       if (remoteClient) {
         remoteClient.stop();
@@ -1272,6 +1476,17 @@ export async function controlAlexaSmarthomeGroup(
       remotePromise = null;
     }
     const remote = await initializeRemote();
+    const cleanGroupName = groupName.trim();
+
+    // When Amazon's legacy Phoenix API is rate-limiting (HTTP 429), immediately relay
+    // through /api/behaviors/preview (Alexa.TextCommand) instead of failing in a loop.
+    if (getActiveAlexaPhoenixRateLimitError() && cleanGroupName) {
+      const sent = await executeAlexaTextCommandFallback(remote, cleanGroupName, patch);
+      if (sent) {
+        updateCachedSmarthomeState(fallbackMemberEntityIds, patch);
+        return { method: 'voice', controlledCount: Math.max(1, fallbackMemberEntityIds.length) };
+      }
+    }
 
     try {
       await executePhoenixPatch(remote, groupId, patch, 'GROUP', 6_000);
@@ -1281,12 +1496,18 @@ export async function controlAlexaSmarthomeGroup(
         controlledCount: Math.max(1, fallbackMemberEntityIds.length),
       };
     } catch (groupErr) {
-      // Never amplify HTTP 429 rate-limits or expired-auth errors with fallback API calls.
-      if (isAlexaRateLimitedError(groupErr)) {
-        throw groupErr;
-      }
       const groupErrMsg = groupErr instanceof Error ? groupErr.message : '';
       if (/unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(groupErrMsg)) {
+        throw groupErr;
+      }
+      if (isAlexaRateLimitedError(groupErr) || isAlexaTimeoutOrThrottleError(groupErr)) {
+        if (cleanGroupName) {
+          const sent = await executeAlexaTextCommandFallback(remote, cleanGroupName, patch);
+          if (sent) {
+            updateCachedSmarthomeState(fallbackMemberEntityIds, patch);
+            return { method: 'voice', controlledCount: Math.max(1, fallbackMemberEntityIds.length) };
+          }
+        }
         throw groupErr;
       }
       let memberIds = Array.from(new Set(fallbackMemberEntityIds.map((id) => id.trim()).filter(Boolean)));
@@ -1448,7 +1669,7 @@ export async function findAndControlAlexaDeviceByName(
     if (!match) {
       return { matched: false, applied: false };
     }
-    await controlAlexaSmarthomeDevice(match.entityId, patch);
+    await controlAlexaSmarthomeDevice(match.entityId, patch, match.name || targetName);
     return { matched: true, applied: true, entityId: match.entityId, detail: 'Amazon Alexa Smart Home' };
   } catch (err) {
     return {
@@ -1463,6 +1684,7 @@ export function disconnectAlexa(): void {
   clearReconnectTimer();
   reconnectAttempt = 0;
   alexaRateLimitUntil = 0;
+  alexaPhoenixRateLimitUntil = 0;
   cachedSmarthomeDirectory = null;
   cachedSmarthomeLive = null;
   inFlightSmarthomeLive = null;

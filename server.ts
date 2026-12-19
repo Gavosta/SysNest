@@ -3968,7 +3968,7 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
   let alexaGroupError = '';
   if (targetGroup.ecosystem === 'alexa' && targetGroup.externalId && isAlexaConfigured()) {
     try {
-      const groupRes = await controlAlexaSmarthomeGroup(targetGroup.externalId, patch, fallbackAlexaEntityIds);
+      const groupRes = await controlAlexaSmarthomeGroup(targetGroup.externalId, patch, fallbackAlexaEntityIds, targetGroup.name);
       alexaGroupHandled = true;
       controlledCount += Math.max(1, groupRes.controlledCount || targetGroup.alexaEntityIds.length);
     } catch (err) {
