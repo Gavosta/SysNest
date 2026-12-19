@@ -2317,6 +2317,9 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   );
 
   const updated = mapDeviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id) as Record<string, unknown>);
+  if (hasPrivacyChange && updated.privacyMode) {
+    abortCameraStreams(id);
+  }
   broadcastEvent('device:updated', updated);
   logActivity(
     req.user!.username,
@@ -2329,13 +2332,48 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   res.json(updated);
 });
 
+const activeMjpegStreams = new Map<number, Set<() => void>>();
+
+function registerMjpegStream(cameraId: number, cleanup: () => void): () => void {
+  let set = activeMjpegStreams.get(cameraId);
+  if (!set) {
+    set = new Set();
+    activeMjpegStreams.set(cameraId, set);
+  }
+  set.add(cleanup);
+  return () => {
+    const current = activeMjpegStreams.get(cameraId);
+    if (!current) return;
+    current.delete(cleanup);
+    if (current.size === 0) activeMjpegStreams.delete(cameraId);
+  };
+}
+
+function abortCameraStreams(cameraId: number): void {
+  const set = activeMjpegStreams.get(cameraId);
+  if (!set) return;
+  for (const cleanup of Array.from(set)) {
+    try {
+      cleanup();
+    } catch {
+      // Best-effort stream teardown
+    }
+  }
+  activeMjpegStreams.delete(cameraId);
+}
+
 app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant d’appareil invalide.' });
+    return;
+  }
   const existing = db.prepare('SELECT name FROM devices WHERE id = ?').get(id) as { name: string } | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Appareil introuvable.' });
     return;
   }
+  abortCameraStreams(id);
   db.prepare('DELETE FROM devices WHERE id = ?').run(id);
   broadcastEvent('device:deleted', { id });
   logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `Appareil retiré : ${existing.name}.`);
@@ -2354,6 +2392,9 @@ app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, re
   if (targetIds.length === 0) {
     res.status(404).json({ error: 'Aucun appareil correspondant trouvé.' });
     return;
+  }
+  for (const targetId of targetIds) {
+    abortCameraStreams(targetId);
   }
   const delPlaceholders = targetIds.map(() => '?').join(', ');
   db.prepare(`DELETE FROM devices WHERE id IN (${delPlaceholders})`).run(...targetIds);
@@ -2467,9 +2508,14 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
   let activeChild: ReturnType<typeof startCameraMjpegStream> | null = null;
   let pollingTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let unregisterStream: (() => void) | null = null;
   const cleanupAll = () => {
     if (clientClosed) return;
     clientClosed = true;
+    if (unregisterStream) {
+      unregisterStream();
+      unregisterStream = null;
+    }
     if (pollingTimer) {
       clearTimeout(pollingTimer);
       pollingTimer = null;
@@ -2477,7 +2523,11 @@ app.get('/api/cameras/:id/live.mjpg', requireMediaQueryOrBearerAuth, async (req,
     if (activeChild && !activeChild.killed) {
       activeChild.kill('SIGTERM');
     }
+    if (!res.writableEnded) {
+      res.end();
+    }
   };
+  unregisterStream = registerMjpegStream(id, cleanupAll);
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Accel-Buffering', 'no');

@@ -9,6 +9,11 @@ import {
   listTapoCloudDevices,
   resolveColorHsv,
 } from './tapoCloud.ts';
+import {
+  decryptTapoCameraResponse,
+  deriveTapoCameraKeys,
+  encryptTapoCameraRequest,
+} from './networkDiscovery.ts';
 
 test('builds relay and smart-bulb cloud commands', () => {
   assert.deepEqual(buildTapoCloudCommand('plug', { isOn: true }), {
@@ -393,4 +398,30 @@ test('refreshes cached cloud session and falls back to cloudUrl when passthrough
   assert.equal(loginCount, 1);
   assert.equal(passthroughHosts[0], 'stale-app-server.example.test');
   assert.equal(passthroughHosts.length, 2);
+});
+
+test('derives Tapo camera encrypt_type 3 keys and round-trips securePassthrough payload', () => {
+  const keys = deriveTapoCameraKeys('test-pass-123', 'AABBCCDD11223344', '9988776655443322', 100);
+  assert.equal(keys.lsk.length, 16);
+  assert.equal(keys.ivb.length, 16);
+  assert.equal(keys.seq, 100);
+
+  const cmd = { method: 'set', lens_mask: { lens_mask_info: { enabled: 'off' } } };
+  const wrapped = encryptTapoCameraRequest(
+    {
+      lsk: keys.lsk,
+      ivb: keys.ivb,
+      passwordHash: keys.passwordHash,
+      cnonce: 'AABBCCDD11223344',
+      seq: keys.seq,
+    },
+    cmd
+  );
+
+  assert.equal(wrapped.body.method, 'securePassthrough');
+  assert.equal(wrapped.seq, 100);
+  assert.match(wrapped.tapoTag, /^[0-9A-F]{64}$/);
+  const params = wrapped.body.params as { request: string };
+  assert.equal(typeof params.request, 'string');
+  assert.deepEqual(decryptTapoCameraResponse(keys, params.request), cmd);
 });

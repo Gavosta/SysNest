@@ -1280,11 +1280,67 @@ export async function scanLocalNetwork(): Promise<{
 }
 
 // ==================== TAPO CAMERA LOCAL HTTPS (:443) PRIVACY MODE ====================
+export interface TapoCameraSession {
+  stok: string;
+  encrypted: boolean;
+  lsk?: Buffer;
+  ivb?: Buffer;
+  seq?: number;
+  passwordHash?: string;
+  cnonce?: string;
+}
+
+export function deriveTapoCameraKeys(
+  password: string,
+  cnonce: string,
+  nonce: string,
+  startSeq: number
+): { passwordHash: string; hashedKey: string; lsk: Buffer; ivb: Buffer; seq: number } {
+  const sha256Upper = (val: string) => crypto.createHash('sha256').update(val).digest('hex').toUpperCase();
+  const passwordHash = sha256Upper(password);
+  const hashedKey = sha256Upper(`${cnonce}${passwordHash}${nonce}`);
+  const lsk = crypto.createHash('sha256').update(`lsk${cnonce}${nonce}${hashedKey}`).digest().subarray(0, 16);
+  const ivb = crypto.createHash('sha256').update(`ivb${cnonce}${nonce}${hashedKey}`).digest().subarray(0, 16);
+  return { passwordHash, hashedKey, lsk, ivb, seq: startSeq };
+}
+
+export function encryptTapoCameraRequest(
+  session: Required<Pick<TapoCameraSession, 'lsk' | 'ivb' | 'passwordHash' | 'cnonce'>> & { seq: number },
+  command: Record<string, unknown>
+): { body: Record<string, unknown>; payload: string; tapoTag: string; seq: number } {
+  const sha256Upper = (val: string) => crypto.createHash('sha256').update(val).digest('hex').toUpperCase();
+  const plaintext = JSON.stringify(command);
+  const cipher = crypto.createCipheriv('aes-128-cbc', session.lsk, session.ivb);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]).toString('base64');
+  const body = { method: 'securePassthrough', params: { request: encrypted } };
+  const payload = JSON.stringify(body);
+  const seq = session.seq;
+  const tagKey = sha256Upper(`${session.passwordHash}${session.cnonce}`);
+  const tapoTag = sha256Upper(`${tagKey}${payload}${seq}`);
+  return { body, payload, tapoTag, seq };
+}
+
+export function decryptTapoCameraResponse(
+  session: Pick<TapoCameraSession, 'lsk' | 'ivb'>,
+  encryptedB64: string
+): Record<string, unknown> {
+  if (!session.lsk || !session.ivb) {
+    throw new Error('Clés de session Tapo manquantes pour déchiffrer la réponse.');
+  }
+  const decipher = crypto.createDecipheriv('aes-128-cbc', session.lsk, session.ivb);
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(encryptedB64, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+  return JSON.parse(decrypted) as Record<string, unknown>;
+}
+
 function postTapoCameraHttps(
   ip: string,
   stokPath: string,
   body: Record<string, unknown>,
-  timeoutMs = 1100
+  timeoutMs = 2500,
+  extraHeaders?: Record<string, string>
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -1299,6 +1355,7 @@ function postTapoCameraHttps(
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
+          ...(extraHeaders || {}),
         },
       },
       (res) => {
@@ -1322,6 +1379,42 @@ function postTapoCameraHttps(
     req.write(payload);
     req.end();
   });
+}
+
+async function sendTapoCameraCommand(
+  ip: string,
+  session: TapoCameraSession,
+  command: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const stokPath = `/stok=${encodeURIComponent(session.stok)}/ds`;
+  if (!session.encrypted || !session.lsk || !session.ivb || !session.passwordHash || !session.cnonce) {
+    return postTapoCameraHttps(ip, stokPath, command);
+  }
+  const currentSeq = session.seq ?? 0;
+  const wrapped = encryptTapoCameraRequest(
+    {
+      lsk: session.lsk,
+      ivb: session.ivb,
+      passwordHash: session.passwordHash,
+      cnonce: session.cnonce,
+      seq: currentSeq,
+    },
+    command
+  );
+  session.seq = currentSeq + 1;
+  const rawResp = await postTapoCameraHttps(ip, stokPath, wrapped.body, 2500, {
+    Tapo_tag: wrapped.tapoTag,
+    Seq: String(wrapped.seq),
+  });
+  const result = isRecord(rawResp.result) ? rawResp.result : {};
+  if (typeof result.response === 'string' && result.response) {
+    try {
+      return decryptTapoCameraResponse(session, result.response);
+    } catch {
+      return rawResp;
+    }
+  }
+  return rawResp;
 }
 
 const cameraAuthCooldowns = new Map<string, { until: number; reason: string }>();
@@ -1359,7 +1452,7 @@ function getActiveCameraCooldown(ip: string): string | null {
   return formatCameraLockoutError(secLeft);
 }
 
-async function loginTapoCameraHttps(ip: string, password: string): Promise<string> {
+async function loginTapoCameraHttps(ip: string, password: string): Promise<TapoCameraSession> {
   const activeCooldown = getActiveCameraCooldown(ip);
   if (activeCooldown) {
     throw new Error(activeCooldown);
@@ -1380,12 +1473,18 @@ async function loginTapoCameraHttps(ip: string, password: string): Promise<strin
 
   const errCode = Number(resp.error_code ?? -1);
   const result = isRecord(resp.result) ? resp.result : {};
-  if (errCode === 0 && typeof result.stok === 'string' && result.stok) {
+  const data = isRecord(result.data) ? result.data : {};
+  const directStok =
+    typeof result.stok === 'string' && result.stok
+      ? result.stok
+      : typeof data.stok === 'string' && data.stok
+        ? data.stok
+        : '';
+  if (errCode === 0 && directStok) {
     cameraAuthCooldowns.delete(ip);
-    return result.stok;
+    return { stok: directStok, encrypted: false };
   }
 
-  const data = isRecord(result.data) ? result.data : {};
   const innerCode = Number(data.code ?? 0);
   if (errCode === -40404 || innerCode === -40404) {
     throw new Error(recordCameraLockout(ip, extractCameraSecLeft(resp)));
@@ -1409,11 +1508,31 @@ async function loginTapoCameraHttps(ip: string, password: string): Promise<strin
     });
     const shaCode = Number(shaResp.error_code ?? -1);
     const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
-    if (shaCode === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
-      cameraAuthCooldowns.delete(ip);
-      return shaResult.stok;
-    }
     const shaData = isRecord(shaResult.data) ? shaResult.data : {};
+    const shaStok =
+      typeof shaResult.stok === 'string' && shaResult.stok
+        ? shaResult.stok
+        : typeof shaData.stok === 'string' && shaData.stok
+          ? shaData.stok
+          : '';
+    if (shaCode === 0 && shaStok) {
+      cameraAuthCooldowns.delete(ip);
+      const rawStartSeq = shaResult.start_seq ?? shaData.start_seq;
+      const startSeq = Number(rawStartSeq);
+      if (rawStartSeq !== undefined && Number.isFinite(startSeq)) {
+        const derived = deriveTapoCameraKeys(password, cnonce, nonce, startSeq);
+        return {
+          stok: shaStok,
+          encrypted: true,
+          lsk: derived.lsk,
+          ivb: derived.ivb,
+          seq: derived.seq,
+          passwordHash: derived.passwordHash,
+          cnonce,
+        };
+      }
+      return { stok: shaStok, encrypted: false };
+    }
     if (shaCode === -40404 || Number(shaData.code ?? 0) === -40404) {
       throw new Error(recordCameraLockout(ip, extractCameraSecLeft(shaResp)));
     }
@@ -1432,8 +1551,8 @@ export async function readTapoLocalCameraPrivacy(
   if (getActiveCameraCooldown(ip)) return null;
   try {
     if (!(await probeTcpPort(ip, 443, 500))) return null;
-    const stok = await loginTapoCameraHttps(ip, tapoPassword);
-    const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
+    const session = await loginTapoCameraHttps(ip, tapoPassword);
+    const resp = await sendTapoCameraCommand(ip, session, {
       method: 'get',
       lens_mask: { name: ['lens_mask_info'] },
     });
@@ -1455,10 +1574,9 @@ export async function controlTapoLocalCameraPrivacy(
   privacyMode: boolean,
   _cameraUser = ''
 ): Promise<void> {
-  const stok = await loginTapoCameraHttps(ip, password);
+  const session = await loginTapoCameraHttps(ip, password);
   const enabledStr = privacyMode ? 'on' : 'off';
-  const stokPath = `/stok=${encodeURIComponent(stok)}/ds`;
-  const resp = await postTapoCameraHttps(ip, stokPath, {
+  const resp = await sendTapoCameraCommand(ip, session, {
     method: 'set',
     lens_mask: {
       lens_mask_info: {
@@ -1474,7 +1592,7 @@ export async function controlTapoLocalCameraPrivacy(
     if (code === -40401 || code === -40413) {
       throw new Error(`Session caméra Tapo refusée (code ${code}).`);
     }
-    const fallbackResp = await postTapoCameraHttps(ip, stokPath, {
+    const fallbackResp = await sendTapoCameraCommand(ip, session, {
       method: 'setLensMaskConfig',
       params: {
         lens_mask: {
@@ -1508,7 +1626,13 @@ export async function controlCameraPrivacyMode(opts: {
       detail: `Adresse IP invalide (${opts.ipAddress}). Supprimez cette caméra factice et ajoutez l’IP locale réelle de la caméra.`,
     };
   }
-  const passwords = Array.from(new Set([opts.tapoPassword, opts.authPass].filter(Boolean)));
+  // Tapo local HTTPS (:443) uses the TP-Link account password, not the RTSP camera account password.
+  // Trying authPass after tapoPassword fails accelerates -40404 lockouts.
+  const passwords = opts.tapoPassword
+    ? [opts.tapoPassword]
+    : opts.authPass
+      ? [opts.authPass]
+      : [];
   let localError = '';
 
   if (isUsableLanIpv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
@@ -1534,7 +1658,7 @@ export async function controlCameraPrivacyMode(opts: {
           const okLocal = await Promise.race([
             tryLocalWithBudget(),
             new Promise<boolean>((_, reject) =>
-              setTimeout(() => reject(new Error('Délai local HTTPS caméra expiré')), 4_500)
+              setTimeout(() => reject(new Error('Délai local HTTPS caméra expiré')), 7_000)
             ),
           ]);
           if (okLocal) {

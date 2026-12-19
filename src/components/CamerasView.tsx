@@ -107,6 +107,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const [liveLoadingIds, setLiveLoadingIds] = useState<Record<number, boolean>>({});
   const [privacyBusyIds, setPrivacyBusyIds] = useState<Record<number, boolean>>({});
   const [privacyErrors, setPrivacyErrors] = useState<Record<number, string>>({});
+  const [deletingCamIds, setDeletingCamIds] = useState<Record<number, boolean>>({});
+  const [confirmingDeleteRecordingId, setConfirmingDeleteRecordingId] = useState<number | null>(null);
+  const [confirmingDisconnectTapo, setConfirmingDisconnectTapo] = useState(false);
   const cameraViewportRefs = useRef(new Map<number, HTMLDivElement>());
   const cameraImgRefs = useRef(new Map<number, HTMLImageElement>());
   const initializedLiveIdsRef = useRef(new Set<number>());
@@ -309,6 +312,7 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   const hasLiveSnapshotPolling = cameras.some(
     (cam) =>
       visibleCameraIds.has(cam.id) &&
+      !cam.privacyMode &&
       !livePausedIds[cam.id] &&
       Boolean(liveFallbackIds[cam.id]) &&
       !liveErrorIds[cam.id]
@@ -425,13 +429,13 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   }
 
   async function handleDisconnectTapo() {
-    if (!window.confirm('Déconnecter votre compte TP-Link Tapo de SysNest?')) return;
     setSyncing(true);
     setNotice(null);
     try {
       await onSaveIntegrations({ clearTapo: true });
       setTapoEmail('');
       setTapoPassword('');
+      setConfirmingDisconnectTapo(false);
       setShowTapoModal(false);
       setNotice({ type: 'ok', text: 'Compte TP-Link Tapo déconnecté.' });
     } catch (err) {
@@ -441,6 +445,27 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       });
     } finally {
       setSyncing(false);
+    }
+  }
+
+  async function handleDeleteCamera(cam: HomeDevice) {
+    setDeletingCamIds((prev) => ({ ...prev, [cam.id]: true }));
+    setLivePausedIds((prev) => ({ ...prev, [cam.id]: true }));
+    setNotice(null);
+    try {
+      await onDeleteDevice(cam.id);
+      setSelectedCamIds((prev) => prev.filter((id) => id !== cam.id));
+      setNotice({ type: 'ok', text: `Caméra « ${cam.name} » supprimée.` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Impossible de supprimer « ${cam.name} ».`;
+      setPrivacyErrors((prev) => ({ ...prev, [cam.id]: msg }));
+      setNotice({ type: 'error', text: msg });
+    } finally {
+      setDeletingCamIds((prev) => {
+        const next = { ...prev };
+        delete next[cam.id];
+        return next;
+      });
     }
   }
 
@@ -630,12 +655,12 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
   }
 
   async function deleteRecording(recording: CameraRecording) {
-    if (!window.confirm(`Supprimer définitivement ${recording.fileName} du disque?`)) return;
     setRecordingBusy(true);
     setRecordingError('');
     try {
       await apiFetch(`/api/camera-recordings/${recording.id}`, token, { method: 'DELETE' });
       if (playingRecordingId === recording.id) setPlayingRecordingId(null);
+      setConfirmingDeleteRecordingId(null);
       await loadRecordingState();
       setRecordingMessage(`${recording.fileName} supprimé.`);
     } catch (error) {
@@ -908,15 +933,36 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         </a>
                       </>
                     )}
-                    <button
-                      type="button"
-                      disabled={recordingBusy}
-                      onClick={() => void deleteRecording(recording)}
-                      aria-label={`Supprimer ${recording.fileName}`}
-                      className="inline-flex items-center justify-center rounded-md border border-red-200 p-2 text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {confirmingDeleteRecordingId === recording.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={recordingBusy}
+                          onClick={() => void deleteRecording(recording)}
+                          className="rounded-md bg-red-700 hover:bg-red-800 px-2.5 py-2 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                        >
+                          Confirmer
+                        </button>
+                        <button
+                          type="button"
+                          disabled={recordingBusy}
+                          onClick={() => setConfirmingDeleteRecordingId(null)}
+                          className="rounded-md border border-slate-300 dark:border-slate-700 px-2 py-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
+                        >
+                          Annuler
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={recordingBusy}
+                        onClick={() => setConfirmingDeleteRecordingId(recording.id)}
+                        aria-label={`Supprimer ${recording.fileName}`}
+                        className="inline-flex items-center justify-center rounded-md border border-red-200 p-2 text-red-700 disabled:opacity-50 dark:border-red-900 dark:text-red-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -955,14 +1001,16 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {cameras.map((cam) => {
-            const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id];
+            const isLive = visibleCameraIds.has(cam.id) && !livePausedIds[cam.id] && !cam.privacyMode;
             const usingSnapshotFallback = Boolean(liveFallbackIds[cam.id]);
             const streamNonce = liveNonceIds[cam.id] || 0;
-            const imgSrc = isLive
-              ? usingSnapshotFallback
-                ? `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&v=${streamNonce}&t=${liveSnapTick}`
-                : `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}&v=${streamNonce}`
-              : cam.snapshotUrl;
+            const imgSrc = cam.privacyMode
+              ? ''
+              : isLive
+                ? usingSnapshotFallback
+                  ? `/api/cameras/${cam.id}/live.jpg?token=${encodeURIComponent(token)}&v=${streamNonce}&t=${liveSnapTick}`
+                  : `/api/cameras/${cam.id}/live.mjpg?token=${encodeURIComponent(token)}&v=${streamNonce}`
+                : cam.snapshotUrl;
             const isChecked = selectedCamIds.includes(cam.id);
             const hasRtspCredentials =
               Boolean(cam.authUser || integrations?.cameraDefaultUser) &&
@@ -1075,6 +1123,11 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                         <Eye className="w-3.5 h-3.5" />
                         {privacyBusyIds[cam.id] ? 'Désactivation…' : 'Enlever le mode privé'}
                       </button>
+                      {privacyErrors[cam.id] && (
+                        <p role="alert" className="max-w-sm rounded-md bg-amber-950/90 border border-amber-500/40 px-3 py-2 text-[11px] text-amber-200">
+                          {privacyErrors[cam.id]}
+                        </p>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -1225,8 +1278,9 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteDevice(cam.id)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                        disabled={Boolean(deletingCamIds[cam.id])}
+                        onClick={() => void handleDeleteCamera(cam)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer"
                         aria-label={`Supprimer ${cam.name}`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1367,14 +1421,35 @@ export const CamerasView: React.FC<CamerasViewProps> = ({
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 {integrations?.hasTapoPassword ? (
-                  <button
-                    type="button"
-                    disabled={syncing}
-                    onClick={() => void handleDisconnectTapo()}
-                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
-                  >
-                    Déconnecter Tapo
-                  </button>
+                  confirmingDisconnectTapo ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={syncing}
+                        onClick={() => void handleDisconnectTapo()}
+                        className="px-3 py-2 text-xs font-medium bg-red-700 hover:bg-red-800 text-white rounded-lg disabled:opacity-50 cursor-pointer"
+                      >
+                        Confirmer déconnexion
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncing}
+                        onClick={() => setConfirmingDisconnectTapo(false)}
+                        className="px-2.5 py-2 text-xs text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={syncing}
+                      onClick={() => setConfirmingDisconnectTapo(true)}
+                      className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
+                    >
+                      Déconnecter Tapo
+                    </button>
+                  )
                 ) : (
                   <span />
                 )}

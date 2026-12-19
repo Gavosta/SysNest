@@ -217,6 +217,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [camDefPass, setCamDefPass] = useState('');
   const [syncingTapo, setSyncingTapo] = useState(false);
   const [controllingDeviceId, setControllingDeviceId] = useState<number | null>(null);
+  const [deletingDeviceIds, setDeletingDeviceIds] = useState<Record<number, boolean>>({});
+  const [confirmingDisconnectTapo, setConfirmingDisconnectTapo] = useState(false);
+  const [confirmingDisconnectAlexa, setConfirmingDisconnectAlexa] = useState(false);
   const [deviceErrors, setDeviceErrors] = useState<Record<number, string>>({});
   const [sliderDrafts, setSliderDrafts] = useState<Record<number, { brightness?: number; colorTemp?: number; colorHex?: string }>>({});
   const [alexaAmazonPage, setAlexaAmazonPage] = useState('amazon.ca');
@@ -478,13 +481,13 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   }
 
   async function handleDisconnectTapo() {
-    if (!window.confirm('Déconnecter votre compte TP-Link Tapo de SysNest?')) return;
     setSyncingTapo(true);
     setSyncMessage(null);
     try {
       await onSaveIntegrations({ clearTapo: true });
       setTapoEmail('');
       setTapoPassword('');
+      setConfirmingDisconnectTapo(false);
       setShowTapoModal(false);
       setSyncMessage({
         type: 'ok',
@@ -497,6 +500,31 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       });
     } finally {
       setSyncingTapo(false);
+    }
+  }
+
+  async function handleDeleteSingleDevice(dev: HomeDevice) {
+    setDeletingDeviceIds((prev) => ({ ...prev, [dev.id]: true }));
+    setDeviceErrors((prev) => {
+      const next = { ...prev };
+      delete next[dev.id];
+      return next;
+    });
+    setSyncMessage(null);
+    try {
+      await onDeleteDevice(dev.id);
+      setSelectedDeviceIds((prev) => prev.filter((id) => id !== dev.id));
+      setSyncMessage({ type: 'ok', text: `Appareil « ${dev.name} » supprimé.` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Impossible de supprimer « ${dev.name} ».`;
+      setDeviceErrors((prev) => ({ ...prev, [dev.id]: msg }));
+      setSyncMessage({ type: 'error', text: msg });
+    } finally {
+      setDeletingDeviceIds((prev) => {
+        const next = { ...prev };
+        delete next[dev.id];
+        return next;
+      });
     }
   }
 
@@ -684,11 +712,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   }
 
   async function handleAlexaDisconnect() {
-    if (!window.confirm('Déconnecter le compte Amazon Alexa de SysNest?')) return;
     setAlexaLoading(true);
     setAlexaCommandError('');
     try {
       await onDisconnectAlexa();
+      setConfirmingDisconnectAlexa(false);
       setAlexaRemoteStatus(null);
       setAlexaRemoteDevices([]);
       setAlexaSmarthomeDevices([]);
@@ -1352,8 +1380,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onDeleteDevice(d.id)}
-                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 p-1 cursor-pointer"
+                      disabled={Boolean(deletingDeviceIds[d.id])}
+                      onClick={() => void handleDeleteSingleDevice(d)}
+                      className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 p-1 cursor-pointer"
                       aria-label={`Supprimer ${d.name}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1404,14 +1433,35 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   {alexaLoading ? 'Connexion…' : 'Connecter'}
                 </button>
                 {alexaRemoteStatus?.configured && (
-                  <button
-                    type="button"
-                    disabled={alexaLoading}
-                    onClick={() => void handleAlexaDisconnect()}
-                    className="px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 rounded-md disabled:opacity-50 cursor-pointer"
-                  >
-                    Déconnecter
-                  </button>
+                  confirmingDisconnectAlexa ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={alexaLoading}
+                        onClick={() => void handleAlexaDisconnect()}
+                        className="px-2 py-1.5 text-xs font-medium bg-red-700 text-white rounded-md disabled:opacity-50 cursor-pointer"
+                      >
+                        Confirmer
+                      </button>
+                      <button
+                        type="button"
+                        disabled={alexaLoading}
+                        onClick={() => setConfirmingDisconnectAlexa(false)}
+                        className="px-2 py-1.5 text-xs text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={alexaLoading}
+                      onClick={() => setConfirmingDisconnectAlexa(true)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 rounded-md disabled:opacity-50 cursor-pointer"
+                    >
+                      Déconnecter
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -2053,8 +2103,9 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                               )}
                             <button
                               type="button"
-                              onClick={() => onDeleteDevice(dev.id)}
-                              className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                              disabled={Boolean(deletingDeviceIds[dev.id])}
+                              onClick={() => void handleDeleteSingleDevice(dev)}
+                              className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer"
                               aria-label={`Supprimer ${dev.name}`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -2143,14 +2194,35 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 {integrations?.hasTapoPassword ? (
-                  <button
-                    type="button"
-                    disabled={syncingTapo}
-                    onClick={() => void handleDisconnectTapo()}
-                    className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
-                  >
-                    Déconnecter
-                  </button>
+                  confirmingDisconnectTapo ? (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={syncingTapo}
+                        onClick={() => void handleDisconnectTapo()}
+                        className="px-3 py-2 text-xs font-medium bg-red-700 hover:bg-red-800 text-white rounded-lg disabled:opacity-50 cursor-pointer"
+                      >
+                        Confirmer
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingTapo}
+                        onClick={() => setConfirmingDisconnectTapo(false)}
+                        className="px-2.5 py-2 text-xs text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={syncingTapo}
+                      onClick={() => setConfirmingDisconnectTapo(true)}
+                      className="px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg disabled:opacity-50 cursor-pointer"
+                    >
+                      Déconnecter
+                    </button>
+                  )
                 ) : (
                   <span />
                 )}

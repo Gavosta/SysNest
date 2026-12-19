@@ -105,6 +105,8 @@ export const ContainerView: React.FC<ContainerViewProps> = ({
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingSelected, setCheckingSelected] = useState(false);
   const [checkingId, setCheckingId] = useState<number | null>(null);
+  const [deletingIds, setDeletingIds] = useState<Record<number, boolean>>({});
+  const [actionError, setActionError] = useState('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [previewTarget, setPreviewTarget] = useState<ContainerMonitor | null>(null);
   const [iframeKey, setIframeKey] = useState(0);
@@ -272,24 +274,43 @@ export const ContainerView: React.FC<ContainerViewProps> = ({
   }
 
   async function handleDelete(item: ContainerMonitor) {
-    await apiFetch(`/api/containers/${item.id}`, token, { method: 'DELETE' });
-    if (previewTarget?.id === item.id) {
-      setPreviewTarget(null);
+    setDeletingIds((prev) => ({ ...prev, [item.id]: true }));
+    setActionError('');
+    try {
+      await apiFetch(`/api/containers/${item.id}`, token, { method: 'DELETE' });
+      if (previewTarget?.id === item.id) {
+        setPreviewTarget(null);
+      }
+      await onRefreshContainers();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `Impossible de supprimer « ${item.name} ».`);
+    } finally {
+      setDeletingIds((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
     }
-    await onRefreshContainers();
   }
 
   async function handleBulkDelete() {
     if (selectedIds.length === 0) return;
-    await apiFetch('/api/containers/bulk-delete', token, {
-      method: 'POST',
-      body: JSON.stringify({ ids: selectedIds }),
-    });
-    if (previewTarget && selectedIds.includes(previewTarget.id)) {
-      setPreviewTarget(null);
+    setActionError('');
+    try {
+      await apiFetch('/api/containers/bulk-delete', token, {
+        method: 'POST',
+        body: JSON.stringify({ ids: selectedIds }),
+      });
+      if (previewTarget && selectedIds.includes(previewTarget.id)) {
+        setPreviewTarget(null);
+      }
+      setSelectedIds([]);
+      await onRefreshContainers();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Impossible de supprimer la sélection.';
+      setActionError(msg);
+      throw err;
     }
-    setSelectedIds([]);
-    await onRefreshContainers();
   }
 
   async function handleCheckSelected() {
@@ -446,6 +467,12 @@ export const ContainerView: React.FC<ContainerViewProps> = ({
             ))}
           </div>
         </div>
+
+        {actionError && (
+          <p role="alert" className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+            {actionError}
+          </p>
+        )}
 
         <SelectionBar
           selectedCount={selectedIds.length}
@@ -690,8 +717,9 @@ export const ContainerView: React.FC<ContainerViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDelete(c)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                        disabled={Boolean(deletingIds[c.id])}
+                        onClick={() => void handleDelete(c)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer"
                         title="Supprimer"
                         aria-label={`Supprimer ${c.name}`}
                       >
