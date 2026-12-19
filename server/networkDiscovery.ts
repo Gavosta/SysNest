@@ -7,7 +7,6 @@ import crypto from 'crypto';
 import { execFile, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { promisify } from 'util';
-import * as klapTransportModule from 'tp-link-tapo-connect/dist/klap-transport.js';
 import * as securePassthroughTransportModule from 'tp-link-tapo-connect/dist/secure-passthrough-transport.js';
 import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts';
 import {
@@ -39,29 +38,175 @@ interface TapoLocalTransport {
   loginDeviceByIp: (email: string, password: string, deviceIp: string) => Promise<TapoLocalDeviceClient>;
 }
 
-const klapTransport = klapTransportModule as unknown as TapoLocalTransport;
 const securePassthroughTransport = securePassthroughTransportModule as unknown as TapoLocalTransport;
 
-async function loginTapoLocalStrict(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
-  const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
-  let lastError: unknown;
+function sha1Buf(data: string | Buffer): Buffer {
+  return crypto.createHash('sha1').update(data).digest();
+}
 
-  for (const candidateEmail of emailCandidates) {
-    try {
-      return await klapTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
-    } catch (klapErr) {
-      lastError = klapErr;
-      const msg = klapErr instanceof Error ? klapErr.message : String(klapErr);
-      if (/klap protocol not supported/i.test(msg)) {
-        return securePassthroughTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
-      }
-      if (!/email or password incorrect|invalid credentials/i.test(msg)) {
-        throw klapErr;
-      }
+function sha256Buf(data: string | Buffer): Buffer {
+  return crypto.createHash('sha256').update(data).digest();
+}
+
+function md5Buf(data: string | Buffer): Buffer {
+  return crypto.createHash('md5').update(data).digest();
+}
+
+function createKlapClient(
+  deviceIp: string,
+  localSeed: Buffer,
+  remoteSeed: Buffer,
+  authHash: Buffer,
+  sessionCookie: string
+): TapoLocalDeviceClient {
+  const key = sha256Buf(Buffer.concat([Buffer.from('lsk', 'utf8'), localSeed, remoteSeed, authHash])).subarray(0, 16);
+  const fullIv = sha256Buf(Buffer.concat([Buffer.from('iv', 'utf8'), localSeed, remoteSeed, authHash]));
+  const ivPrefix = fullIv.subarray(0, 12);
+  const sig = sha256Buf(Buffer.concat([Buffer.from('ldk', 'utf8'), localSeed, remoteSeed, authHash])).subarray(0, 28);
+  let seq = fullIv.readInt32BE(fullIv.length - 4);
+
+  const send = async (deviceRequest: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    seq = (seq + 1) | 0;
+    const seqBuf = Buffer.alloc(4);
+    seqBuf.writeInt32BE(seq, 0);
+    const reqIv = Buffer.concat([ivPrefix, seqBuf]);
+    const cipher = crypto.createCipheriv('aes-128-cbc', key, reqIv);
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(deviceRequest), 'utf8'), cipher.final()]);
+    const signature = sha256Buf(Buffer.concat([sig, seqBuf, ciphertext]));
+    const payload = Buffer.concat([signature, ciphertext]);
+
+    const res = await fetch(`http://${deviceIp}/app/request?seq=${seq}`, {
+      method: 'POST',
+      headers: {
+        Cookie: sessionCookie,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: new Uint8Array(payload),
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) {
+      throw new Error(`KLAP request HTTP ${res.status}`);
     }
+    const respBytes = Buffer.from(await res.arrayBuffer());
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, reqIv);
+    const decryptedText = Buffer.concat([decipher.update(respBytes.subarray(32)), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(decryptedText) as { error_code?: number; result?: Record<string, unknown> };
+    const code = Number(parsed.error_code ?? 0);
+    if (code !== 0) {
+      throw new Error(`Tapo local error code ${code}`);
+    }
+    return parsed.result ?? {};
+  };
+
+  return {
+    turnOn: async () => { await send({ method: 'set_device_info', params: { device_on: true } }); },
+    turnOff: async () => { await send({ method: 'set_device_info', params: { device_on: false } }); },
+    setBrightness: async (brightnessLevel = 100) => {
+      await send({ method: 'set_device_info', params: { brightness: Math.max(1, Math.min(100, Math.round(brightnessLevel))) } });
+    },
+    setColour: async (colour = '4000k') => {
+      const parsedTemp = parseInt(String(colour), 10);
+      if (Number.isFinite(parsedTemp) && parsedTemp >= 2500 && parsedTemp <= 6500) {
+        await send({ method: 'set_device_info', params: { color_temp: parsedTemp } });
+        return;
+      }
+      await send({ method: 'set_device_info', params: { color_temp: 4000 } });
+    },
+    setHSL: async (hue: number, sat: number, lum: number) => {
+      const normHue = ((Math.round(hue) % 360) + 360) % 360;
+      const normSat = Math.max(0, Math.min(100, Math.round(sat)));
+      const normLum = Math.max(0, Math.min(100, Math.round(lum)));
+      await send({
+        method: 'set_device_info',
+        params: { hue: normHue, saturation: normSat, brightness: Math.max(1, normLum), color_temp: 0 },
+      });
+    },
+    getDeviceInfo: async () => send({ method: 'get_device_info' }),
+    getEnergyUsage: async () => send({ method: 'get_energy_usage' }),
+  };
+}
+
+async function loginTapoKlapUnified(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
+  const localSeed = crypto.randomBytes(16);
+  const res1 = await fetch(`http://${deviceIp}/app/handshake1`, {
+    method: 'POST',
+    body: new Uint8Array(localSeed),
+    signal: AbortSignal.timeout(2_500),
+  });
+  if (res1.status === 404) {
+    throw new Error('Klap protocol not supported');
+  }
+  if (!res1.ok) {
+    throw new Error(`handshake1 failed: HTTP ${res1.status}`);
+  }
+  const respBytes = Buffer.from(await res1.arrayBuffer());
+  if (respBytes.length < 48) {
+    throw new Error('handshake1 invalid response length');
+  }
+  const rawSetCookie = res1.headers.get('set-cookie') || '';
+  const sessionCookie = rawSetCookie ? rawSetCookie.split(';')[0] : '';
+  const remoteSeed = respBytes.subarray(0, 16);
+  const serverHash = respBytes.subarray(16, 48);
+
+  const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+  const candidates: Array<{ version: 1 | 2; authHash: Buffer; expected: Buffer; reply: Buffer }> = [];
+  for (const candidateEmail of emailCandidates) {
+    const v2Hash = sha256Buf(Buffer.concat([sha1Buf(candidateEmail), sha1Buf(password)]));
+    candidates.push({
+      version: 2,
+      authHash: v2Hash,
+      expected: sha256Buf(Buffer.concat([localSeed, remoteSeed, v2Hash])),
+      reply: sha256Buf(Buffer.concat([remoteSeed, localSeed, v2Hash])),
+    });
+    const v1Hash = md5Buf(Buffer.concat([md5Buf(candidateEmail), md5Buf(password)]));
+    candidates.push({
+      version: 1,
+      authHash: v1Hash,
+      expected: sha256Buf(Buffer.concat([localSeed, v1Hash])),
+      reply: sha256Buf(Buffer.concat([remoteSeed, v1Hash])),
+    });
   }
 
-  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Échec de connexion locale Tapo'));
+  const matched = candidates.find((c) => c.expected.equals(serverHash));
+  if (!matched) {
+    throw new Error('email or password incorrect');
+  }
+
+  const res2 = await fetch(`http://${deviceIp}/app/handshake2`, {
+    method: 'POST',
+    headers: sessionCookie ? { Cookie: sessionCookie } : undefined,
+    body: new Uint8Array(matched.reply),
+    signal: AbortSignal.timeout(2_500),
+  });
+  if (!res2.ok) {
+    throw new Error(`handshake2 failed: HTTP ${res2.status}`);
+  }
+
+  return createKlapClient(deviceIp, localSeed, remoteSeed, matched.authHash, sessionCookie);
+}
+
+async function loginTapoLocalStrict(email: string, password: string, deviceIp: string): Promise<TapoLocalDeviceClient> {
+  try {
+    return await loginTapoKlapUnified(email, password, deviceIp);
+  } catch (klapErr) {
+    const msg = klapErr instanceof Error ? klapErr.message : String(klapErr);
+    if (/klap protocol not supported/i.test(msg)) {
+      const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+      let lastErr: unknown = klapErr;
+      for (const candidateEmail of emailCandidates) {
+        try {
+          return await securePassthroughTransport.loginDeviceByIp(candidateEmail, password, deviceIp);
+        } catch (err) {
+          lastErr = err;
+          if (!/email or password incorrect|invalid credentials/i.test(err instanceof Error ? err.message : String(err))) {
+            throw err;
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : klapErr;
+    }
+    throw klapErr;
+  }
 }
 
 const execFileAsync = promisify(execFile);
@@ -178,6 +323,14 @@ function isPrivateHomeIp(ip: string): boolean {
   const parts = ip.split('.').map(Number);
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
   return false;
+}
+
+export function isUsableLanIpv4(ip: string): boolean {
+  if (!net.isIPv4(ip)) return false;
+  const first = Number(ip.split('.')[0]);
+  if (first === 0 || first === 127 || first >= 224) return false;
+  if (ip.startsWith('169.254.')) return false;
+  return true;
 }
 
 function isTailscaleOrVirtual(ip: string, ifaceName: string): boolean {
@@ -309,6 +462,7 @@ async function discoverKasaUdp(broadcastTargets: string[]): Promise<DiscoveredHa
     });
 
     socket.on('message', (msg, rinfo) => {
+      if (!isUsableLanIpv4(rinfo.address)) return;
       try {
         const decoded = JSON.parse(decryptKasa(msg)) as {
           system?: { get_sysinfo?: Record<string, unknown> };
@@ -409,7 +563,7 @@ async function discoverTapoTdpUdp(broadcastTargets: string[]): Promise<Discovere
     });
 
     socket.on('message', (msg, rinfo) => {
-      if (msg.length <= 16) return;
+      if (msg.length <= 16 || !isUsableLanIpv4(rinfo.address)) return;
       try {
         const jsonStart = msg.indexOf('{', 16);
         if (jsonStart < 0) return;
@@ -651,6 +805,7 @@ async function discoverOnvifCameras(): Promise<DiscoveredHardware[]> {
       }
 
       const ip = rinfo.address;
+      if (!isUsableLanIpv4(ip)) return;
       const firstXAddr = xaddrs.trim().split(/\s+/).find((u) => u.startsWith('http')) || '';
       const isTapo = hardwareModel.toLowerCase().includes('tapo') || xaddrs.includes(':2020');
 
@@ -1169,89 +1324,115 @@ function postTapoCameraHttps(
   });
 }
 
-async function loginTapoCameraHttps(ip: string, password: string, username = 'admin'): Promise<string> {
+const cameraAuthCooldowns = new Map<string, { until: number; reason: string }>();
+
+function extractCameraSecLeft(resp: Record<string, unknown>): number {
+  const result = isRecord(resp.result) ? resp.result : {};
+  const data = isRecord(result.data) ? result.data : (isRecord(resp.data) ? resp.data : {});
+  const sec = Number(data.sec_left ?? result.sec_left ?? 0);
+  return Number.isFinite(sec) && sec > 0 ? Math.min(sec, 3600) : 0;
+}
+
+function formatCameraLockoutError(secLeft: number): string {
+  if (secLeft > 0) {
+    const mins = Math.max(1, Math.ceil(secLeft / 60));
+    return `Caméra Tapo temporairement verrouillée (-40404) suite à trop de tentatives. Patientez ~${mins} min avant de réessayer.`;
+  }
+  return 'Caméra Tapo temporairement verrouillée (-40404) suite à des tentatives refusées. Patientez quelques minutes ou vérifiez le mot de passe TP-Link.';
+}
+
+function recordCameraLockout(ip: string, secLeft: number): string {
+  const waitMs = secLeft > 0 ? secLeft * 1000 : 3 * 60_000;
+  const reason = formatCameraLockoutError(secLeft);
+  cameraAuthCooldowns.set(ip, { until: Date.now() + waitMs, reason });
+  return reason;
+}
+
+function getActiveCameraCooldown(ip: string): string | null {
+  const entry = cameraAuthCooldowns.get(ip);
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    cameraAuthCooldowns.delete(ip);
+    return null;
+  }
+  const secLeft = Math.ceil((entry.until - Date.now()) / 1000);
+  return formatCameraLockoutError(secLeft);
+}
+
+async function loginTapoCameraHttps(ip: string, password: string): Promise<string> {
+  const activeCooldown = getActiveCameraCooldown(ip);
+  if (activeCooldown) {
+    throw new Error(activeCooldown);
+  }
+
   const md5Upper = (val: string) => crypto.createHash('md5').update(val).digest('hex').toUpperCase();
   const sha256Upper = (val: string) => crypto.createHash('sha256').update(val).digest('hex').toUpperCase();
 
-  const candidates = Array.from(new Set(['admin', username || 'admin'])).filter(Boolean);
-  let lastError = 'Authentification caméra Tapo refusée';
+  // Tapo's local HTTPS control API on port 443 always uses username "admin" with the TP-Link account password.
+  const resp = await postTapoCameraHttps(ip, '/', {
+    method: 'login',
+    params: {
+      hashed: true,
+      username: 'admin',
+      password: md5Upper(password),
+    },
+  });
 
-  for (const user of candidates) {
-    // Attempt 1: Classic MD5 hashed login (also returns -40413 nonce on newer firmware)
-    const resp = await postTapoCameraHttps(ip, '/', {
-      method: 'login',
-      params: {
-        hashed: true,
-        username: user,
-        password: md5Upper(password),
-      },
-    });
-
-    const errCode = Number(resp.error_code ?? -1);
-    const result = isRecord(resp.result) ? resp.result : {};
-    if (errCode === 0 && typeof result.stok === 'string' && result.stok) {
-      return result.stok;
-    }
-
-    let data = isRecord(result.data) ? result.data : {};
-    let nonce = typeof data.nonce === 'string' ? data.nonce : '';
-    let encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
-
-    // Explicit encrypt_type 3 challenge only if MD5 probe didn't return nonce and didn't explicitly reject password (-40401)
-    if (!nonce && errCode !== -40401) {
-      const challengeResp = await postTapoCameraHttps(ip, '/', {
-        method: 'login',
-        params: {
-          encrypt_type: '3',
-          username: user,
-        },
-      }).catch(() => ({} as Record<string, unknown>));
-      const chResult = isRecord(challengeResp.result) ? challengeResp.result : {};
-      data = isRecord(chResult.data) ? chResult.data : {};
-      nonce = typeof data.nonce === 'string' ? data.nonce : '';
-      encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
-    }
-
-    if (nonce && (encTypes.length === 0 || encTypes.includes('3'))) {
-      const passHash = sha256Upper(password);
-      const digestFormats = [
-        (cnonce: string) => `${sha256Upper(`${passHash}${cnonce}${nonce}`)}${cnonce}${nonce}`,
-        (cnonce: string) => `${sha256Upper(`${passHash}:${nonce}:${cnonce}`)}:${nonce}:${cnonce}`,
-      ];
-      for (const makeDigest of digestFormats) {
-        const cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
-        const shaResp = await postTapoCameraHttps(ip, '/', {
-          method: 'login',
-          params: {
-            encrypt_type: '3',
-            username: user,
-            digest_passwd: makeDigest(cnonce),
-            cnonce,
-          },
-        });
-        const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
-        if (Number(shaResp.error_code ?? -1) === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
-          return shaResult.stok;
-        }
-        lastError = `Caméra Tapo code ${String(shaResp.error_code ?? errCode)}`;
-      }
-    } else if (errCode !== 0) {
-      lastError = `Caméra Tapo code ${errCode}`;
-    }
+  const errCode = Number(resp.error_code ?? -1);
+  const result = isRecord(resp.result) ? resp.result : {};
+  if (errCode === 0 && typeof result.stok === 'string' && result.stok) {
+    cameraAuthCooldowns.delete(ip);
+    return result.stok;
   }
 
-  throw new Error(lastError);
+  const data = isRecord(result.data) ? result.data : {};
+  const innerCode = Number(data.code ?? 0);
+  if (errCode === -40404 || innerCode === -40404) {
+    throw new Error(recordCameraLockout(ip, extractCameraSecLeft(resp)));
+  }
+
+  const nonce = typeof data.nonce === 'string' ? data.nonce : '';
+  const encTypes = Array.isArray(data.encrypt_type) ? data.encrypt_type.map(String) : [];
+
+  if (nonce && (encTypes.length === 0 || encTypes.includes('3'))) {
+    const passHash = sha256Upper(password);
+    const cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
+    const digestPasswd = `${sha256Upper(`${passHash}${cnonce}${nonce}`)}${cnonce}${nonce}`;
+    const shaResp = await postTapoCameraHttps(ip, '/', {
+      method: 'login',
+      params: {
+        encrypt_type: '3',
+        username: 'admin',
+        digest_passwd: digestPasswd,
+        cnonce,
+      },
+    });
+    const shaCode = Number(shaResp.error_code ?? -1);
+    const shaResult = isRecord(shaResp.result) ? shaResp.result : {};
+    if (shaCode === 0 && typeof shaResult.stok === 'string' && shaResult.stok) {
+      cameraAuthCooldowns.delete(ip);
+      return shaResult.stok;
+    }
+    const shaData = isRecord(shaResult.data) ? shaResult.data : {};
+    if (shaCode === -40404 || Number(shaData.code ?? 0) === -40404) {
+      throw new Error(recordCameraLockout(ip, extractCameraSecLeft(shaResp)));
+    }
+    throw new Error(`Caméra Tapo code ${shaCode}`);
+  }
+
+  throw new Error(`Caméra Tapo code ${errCode}`);
 }
 
 export async function readTapoLocalCameraPrivacy(
   ip: string,
   tapoPassword: string,
-  cameraUser = ''
+  _cameraUser = ''
 ): Promise<boolean | null> {
-  if (!net.isIPv4(ip) || !tapoPassword) return null;
+  if (!isUsableLanIpv4(ip) || !tapoPassword) return null;
+  if (getActiveCameraCooldown(ip)) return null;
   try {
     if (!(await probeTcpPort(ip, 443, 500))) return null;
-    const stok = await loginTapoCameraHttps(ip, tapoPassword, cameraUser || 'admin');
+    const stok = await loginTapoCameraHttps(ip, tapoPassword);
     const resp = await postTapoCameraHttps(ip, `/stok=${encodeURIComponent(stok)}/ds`, {
       method: 'get',
       lens_mask: { name: ['lens_mask_info'] },
@@ -1263,7 +1444,7 @@ export async function readTapoLocalCameraPrivacy(
       return info.enabled.toLowerCase() === 'on';
     }
   } catch {
-    // Best-effort probe
+    // Best-effort probe; cooldown is already recorded on -40404
   }
   return null;
 }
@@ -1272,9 +1453,9 @@ export async function controlTapoLocalCameraPrivacy(
   ip: string,
   password: string,
   privacyMode: boolean,
-  cameraUser = ''
+  _cameraUser = ''
 ): Promise<void> {
-  const stok = await loginTapoCameraHttps(ip, password, cameraUser || 'admin');
+  const stok = await loginTapoCameraHttps(ip, password);
   const enabledStr = privacyMode ? 'on' : 'off';
   const stokPath = `/stok=${encodeURIComponent(stok)}/ds`;
   const resp = await postTapoCameraHttps(ip, stokPath, {
@@ -1287,6 +1468,12 @@ export async function controlTapoLocalCameraPrivacy(
   });
   let code = Number(resp.error_code ?? 0);
   if (code !== 0) {
+    if (code === -40404) {
+      throw new Error(recordCameraLockout(ip, extractCameraSecLeft(resp)));
+    }
+    if (code === -40401 || code === -40413) {
+      throw new Error(`Session caméra Tapo refusée (code ${code}).`);
+    }
     const fallbackResp = await postTapoCameraHttps(ip, stokPath, {
       method: 'setLensMaskConfig',
       params: {
@@ -1315,41 +1502,52 @@ export async function controlCameraPrivacyMode(opts: {
   privacyMode: boolean;
 }): Promise<{ applied: boolean; detail?: string }> {
   const { isCloudSandbox } = getLocalNetworkInfo();
+  if (net.isIPv4(opts.ipAddress) && !isUsableLanIpv4(opts.ipAddress)) {
+    return {
+      applied: false,
+      detail: `Adresse IP invalide (${opts.ipAddress}). Supprimez cette caméra factice et ajoutez l’IP locale réelle de la caméra.`,
+    };
+  }
   const passwords = Array.from(new Set([opts.tapoPassword, opts.authPass].filter(Boolean)));
   let localError = '';
 
-  if (net.isIPv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
-    const port443Open = await probeTcpPort(opts.ipAddress, 443, 550);
-    if (port443Open) {
-      const tryLocalWithBudget = async (): Promise<boolean> => {
-        for (const pwd of passwords) {
-          try {
-            await controlTapoLocalCameraPrivacy(opts.ipAddress, pwd, opts.privacyMode, opts.authUser);
-            return true;
-          } catch (err) {
-            localError = err instanceof Error ? err.message : String(err);
-            if (/ECONNREFUSED|EHOSTUNREACH|Délai expiré/i.test(localError)) break;
+  if (isUsableLanIpv4(opts.ipAddress) && !isCloudSandbox && passwords.length > 0) {
+    const activeCooldown = getActiveCameraCooldown(opts.ipAddress);
+    if (activeCooldown) {
+      localError = activeCooldown;
+    } else {
+      const port443Open = await probeTcpPort(opts.ipAddress, 443, 550);
+      if (port443Open) {
+        const tryLocalWithBudget = async (): Promise<boolean> => {
+          for (const pwd of passwords) {
+            try {
+              await controlTapoLocalCameraPrivacy(opts.ipAddress, pwd, opts.privacyMode, opts.authUser);
+              return true;
+            } catch (err) {
+              localError = err instanceof Error ? err.message : String(err);
+              if (/ECONNREFUSED|EHOSTUNREACH|Délai expiré|-40404|verrouillée/i.test(localError)) break;
+            }
+          }
+          return false;
+        };
+        try {
+          const okLocal = await Promise.race([
+            tryLocalWithBudget(),
+            new Promise<boolean>((_, reject) =>
+              setTimeout(() => reject(new Error('Délai local HTTPS caméra expiré')), 4_500)
+            ),
+          ]);
+          if (okLocal) {
+            return { applied: true, detail: 'Caméra Tapo LAN (HTTPS)' };
+          }
+        } catch (budgetErr) {
+          if (!localError) {
+            localError = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
           }
         }
-        return false;
-      };
-      try {
-        const okLocal = await Promise.race([
-          tryLocalWithBudget(),
-          new Promise<boolean>((_, reject) =>
-            setTimeout(() => reject(new Error('Délai local HTTPS caméra expiré')), 4_500)
-          ),
-        ]);
-        if (okLocal) {
-          return { applied: true, detail: 'Caméra Tapo LAN (HTTPS)' };
-        }
-      } catch (budgetErr) {
-        if (!localError) {
-          localError = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
-        }
+      } else {
+        localError = `Port HTTPS 443 fermé sur ${opts.ipAddress}`;
       }
-    } else {
-      localError = `Port HTTPS 443 fermé sur ${opts.ipAddress}`;
     }
   }
 
@@ -1725,7 +1923,7 @@ export async function controlPhysicalDevice(opts: {
           ]);
 
         try {
-          await runWithTimeout(executeLocalTapo, 3_500);
+          await runWithTimeout(executeLocalTapo, 5_000);
           return { applied: true, detail: 'Tapo KLAP local', resolvedIp };
         } catch (error) {
           localError = error instanceof Error ? error.message : String(error);

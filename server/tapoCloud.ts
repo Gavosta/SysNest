@@ -4,6 +4,7 @@ import type { DeviceCategory } from '../src/types.ts';
 const DEFAULT_TAPO_CLOUD_URLS = [
   process.env.TAPO_CLOUD_URL?.trim(),
   'https://wap.tplinkcloud.com/',
+  'https://use1-wap.tplinkcloud.com/',
   'https://eu-wap.tplinkcloud.com/',
   'https://aps1-wap.tplinkcloud.com/',
 ].filter((url, index, urls): url is string => Boolean(url) && urls.indexOf(url) === index);
@@ -173,7 +174,7 @@ async function postCloudRequest(url: string, payload: unknown, token?: string): 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(3_500),
+    signal: AbortSignal.timeout(5_000),
   });
   if (!response.ok) throw new Error(`réponse HTTP ${response.status}`);
 
@@ -587,36 +588,49 @@ export async function controlTapoCloudDevice(options: {
   }
   if (!device) throw new Error('appareil absent du compte TP-Link; relancez la synchronisation Tapo');
 
+  const postPassthroughTo = async (url: string, targetDeviceId: string, command: Record<string, unknown>, token: string) => {
+    const response = await postCloudRequest(url, {
+      method: 'passthrough',
+      params: {
+        deviceId: targetDeviceId,
+        requestData: JSON.stringify(command),
+      },
+    }, token);
+    const result = response.result;
+    if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
+    checkDeviceResponse(result.responseData);
+  };
+
   const sendPassthrough = async (command: Record<string, unknown>) => {
     try {
-      const response = await postCloudRequest(device!.appServerUrl, {
-        method: 'passthrough',
-        params: {
-          deviceId: device!.deviceId,
-          requestData: JSON.stringify(command),
-        },
-      }, session.token);
-      const result = response.result;
-      if (!result || !('responseData' in result)) throw new Error('réponse de commande TP-Link incomplète');
-      checkDeviceResponse(result.responseData);
+      await postPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (/(-20651|-20652|token)/i.test(msg)) {
+      const isTokenError = /(-20651|-20652|token)/i.test(msg);
+      const isOfflineError = /(-20571|device is offline)/i.test(msg);
+
+      if (isTokenError || (isOfflineError && session.fromCache)) {
         invalidateCachedCloudSession(options.email, options.password);
         session = await loginAndFetchCloudSession(options.email, options.password, true);
         device = findMatchingCloudDevice(session.devices, options) ?? device;
-        const retryRes = await postCloudRequest(device!.appServerUrl, {
-          method: 'passthrough',
-          params: {
-            deviceId: device!.deviceId,
-            requestData: JSON.stringify(command),
-          },
-        }, session.token);
-        const retryResult = retryRes.result;
-        if (!retryResult || !('responseData' in retryResult)) throw new Error('réponse de commande TP-Link incomplète');
-        checkDeviceResponse(retryResult.responseData);
+        try {
+          await postPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
+          return;
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : '';
+          if (/(-20571|device is offline)/i.test(retryMsg) && device!.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+            await postPassthroughTo(session.cloudUrl, device!.deviceId, command, session.token);
+            return;
+          }
+          throw retryErr;
+        }
+      }
+
+      if (isOfflineError && device!.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+        await postPassthroughTo(session.cloudUrl, device!.deviceId, command, session.token);
         return;
       }
+
       throw err;
     }
   };
@@ -677,36 +691,49 @@ export async function controlTapoCloudCameraPrivacy(options: {
   if (!device) throw new Error('caméra absente du compte TP-Link; relancez la synchronisation Tapo');
 
   const enabledStr = options.privacyMode ? 'on' : 'off';
+  const postCamPassthroughTo = async (url: string, targetDeviceId: string, command: Record<string, unknown>, token: string) => {
+    const response = await postCloudRequest(url, {
+      method: 'passthrough',
+      params: {
+        deviceId: targetDeviceId,
+        requestData: JSON.stringify(command),
+      },
+    }, token);
+    const result = response.result;
+    if (!result || !('responseData' in result)) throw new Error('réponse de commande caméra TP-Link incomplète');
+    checkDeviceResponse(result.responseData);
+  };
+
   const sendPassthrough = async (command: Record<string, unknown>) => {
     try {
-      const response = await postCloudRequest(device!.appServerUrl, {
-        method: 'passthrough',
-        params: {
-          deviceId: device!.deviceId,
-          requestData: JSON.stringify(command),
-        },
-      }, session.token);
-      const result = response.result;
-      if (!result || !('responseData' in result)) throw new Error('réponse de commande caméra TP-Link incomplète');
-      checkDeviceResponse(result.responseData);
+      await postCamPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (/(-20651|-20652|token)/i.test(msg)) {
+      const isTokenError = /(-20651|-20652|token)/i.test(msg);
+      const isOfflineError = /(-20571|device is offline)/i.test(msg);
+
+      if (isTokenError || (isOfflineError && session.fromCache)) {
         invalidateCachedCloudSession(options.email, options.password);
         session = await loginAndFetchCloudSession(options.email, options.password, true);
         device = findMatchingCloudDevice(session.devices, { ...options, category: 'camera' }) ?? device;
-        const retryRes = await postCloudRequest(device!.appServerUrl, {
-          method: 'passthrough',
-          params: {
-            deviceId: device!.deviceId,
-            requestData: JSON.stringify(command),
-          },
-        }, session.token);
-        const retryResult = retryRes.result;
-        if (!retryResult || !('responseData' in retryResult)) throw new Error('réponse de commande caméra TP-Link incomplète');
-        checkDeviceResponse(retryResult.responseData);
+        try {
+          await postCamPassthroughTo(device!.appServerUrl, device!.deviceId, command, session.token);
+          return;
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : '';
+          if (/(-20571|device is offline)/i.test(retryMsg) && device!.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+            await postCamPassthroughTo(session.cloudUrl, device!.deviceId, command, session.token);
+            return;
+          }
+          throw retryErr;
+        }
+      }
+
+      if (isOfflineError && device!.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+        await postCamPassthroughTo(session.cloudUrl, device!.deviceId, command, session.token);
         return;
       }
+
       throw err;
     }
   };

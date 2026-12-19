@@ -72,6 +72,7 @@ import {
   discoverOnvifStreamUri,
   getLocalNetworkInfo,
   grabCameraLiveJpeg,
+  isUsableLanIpv4,
   normalizeMac,
   probeAndSyncAddedDevice,
   readTapoLocalCameraPrivacy,
@@ -2374,12 +2375,17 @@ app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, r
 });
 
 app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
+  const { isCloudSandbox } = getLocalNetworkInfo();
+  if (isCloudSandbox) {
+    res.json({ updatedIds: [] });
+    return;
+  }
   const cfg = db.prepare('SELECT tapo_password, camera_default_user, camera_default_pass FROM integrations_config WHERE id = 1').get() as {
     tapo_password: string;
     camera_default_user: string;
     camera_default_pass: string;
   } | undefined;
-  const password = cfg?.tapo_password || cfg?.camera_default_pass || '';
+  const password = cfg?.tapo_password || '';
   const cams = db.prepare("SELECT * FROM devices WHERE brand = 'camera'").all() as Array<Record<string, unknown>>;
   if (!password || cams.length === 0) {
     res.json({ updatedIds: [] });
@@ -2391,10 +2397,8 @@ app.post('/api/cameras/probe-privacy', requireAuth, async (_req, res) => {
     cams.map(async (cam) => {
       const id = Number(cam.id);
       const ip = String(cam.ip_address || '');
-      const user = String(cam.auth_user || cfg?.camera_default_user || 'admin');
-      const pwd = cfg?.tapo_password || String(cam.auth_pass || cfg?.camera_default_pass || '');
-      if (!pwd || !net.isIPv4(ip)) return;
-      const realPrivacy = await readTapoLocalCameraPrivacy(ip, pwd, user).catch(() => null);
+      if (!isUsableLanIpv4(ip)) return;
+      const realPrivacy = await readTapoLocalCameraPrivacy(ip, password).catch(() => null);
       if (realPrivacy === null) return;
       const nextVal = realPrivacy ? 1 : 0;
       if (Number(cam.privacy_mode || 0) !== nextVal) {

@@ -343,4 +343,54 @@ test('disables camera privacy mode (lens_mask) via Tapo cloud passthrough', asyn
   });
 });
 
+test('refreshes cached cloud session and falls back to cloudUrl when passthrough returns -20571', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const passthroughHosts: string[] = [];
+  let loginCount = 0;
 
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'login') {
+      loginCount += 1;
+      return new Response(JSON.stringify({ error_code: 0, result: { token: `tok-${loginCount}` } }), { status: 200 });
+    }
+    if (body.method === 'getDeviceList') {
+      return new Response(JSON.stringify({
+        error_code: 0,
+        result: {
+          deviceList: [{
+            deviceId: `dev-${loginCount}`,
+            deviceMac: 'CC:DD:EE:11:22:33',
+            deviceType: 'SMART.TAPOBULB',
+            deviceModel: 'L530',
+            appServerUrl: 'https://stale-app-server.example.test/',
+          }],
+        },
+      }), { status: 200 });
+    }
+
+    passthroughHosts.push(url.hostname);
+    if (url.hostname === 'stale-app-server.example.test') {
+      return new Response(JSON.stringify({ error_code: -20571, msg: 'Device is offline' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error_code: 0, result: { responseData: JSON.stringify({ error_code: 0 }) } }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await controlTapoCloudDevice({
+    email: 'offline-retry@example.test',
+    password: 'not-a-real-password',
+    category: 'bulb',
+    externalId: 'dev-1',
+    macAddress: 'CC:DD:EE:11:22:33',
+    ipAddress: '192.168.2.62',
+    deviceName: 'L530E(CA)',
+    model: 'L530E(CA)',
+    patch: { isOn: true },
+  });
+
+  assert.equal(loginCount, 1);
+  assert.equal(passthroughHosts[0], 'stale-app-server.example.test');
+  assert.equal(passthroughHosts.length, 2);
+});
