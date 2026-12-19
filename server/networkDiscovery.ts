@@ -210,7 +210,9 @@ async function loginTapoKlapUnified(email: string, password: string, deviceIp: s
     const remoteSeed = respBytes.subarray(0, 16);
     const serverHash = respBytes.subarray(16, 48);
 
-    const emailCandidates = Array.from(new Set([email.trim(), email.trim().toLowerCase()].filter(Boolean)));
+    const emailCandidates = Array.from(
+      new Set([email.trim(), email.trim().toLowerCase(), email.trim().toUpperCase()].filter(Boolean))
+    );
     const candidates: Array<{ version: 1 | 2; authHash: Buffer; expected: Buffer; reply: Buffer }> = [];
     for (const candidateEmail of emailCandidates) {
       const v2Hash = sha256Buf(Buffer.concat([sha1Buf(candidateEmail), sha1Buf(password)]));
@@ -227,10 +229,22 @@ async function loginTapoKlapUnified(email: string, password: string, deviceIp: s
         expected: sha256Buf(Buffer.concat([localSeed, v1Hash])),
         reply: sha256Buf(Buffer.concat([remoteSeed, v1Hash])),
       });
+      candidates.push({
+        version: 1,
+        authHash: v1Hash,
+        expected: sha256Buf(Buffer.concat([localSeed, remoteSeed, v1Hash])),
+        reply: sha256Buf(Buffer.concat([remoteSeed, localSeed, v1Hash])),
+      });
     }
 
     const matched = candidates.find((c) => c.expected.equals(serverHash));
     if (!matched) {
+      const blankV2 = sha256Buf(Buffer.concat([sha1Buf(''), sha1Buf('')]));
+      const blankV2Expected = sha256Buf(Buffer.concat([localSeed, remoteSeed, blankV2]));
+      const isZeroHash = serverHash.every((byte) => byte === 0);
+      if (isZeroHash || blankV2Expected.equals(serverHash)) {
+        throw new Error('third-party compatibility disabled');
+      }
       throw new Error('email or password incorrect');
     }
 
@@ -381,8 +395,11 @@ function humanizeTapoLocalError(error: string): string {
   if (/403|forbidden/i.test(error)) {
     return 'accès local KLAP refusé par l’appareil (activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
   }
+  if (/third-party compatibility disabled/i.test(error)) {
+    return '« Compatibilité tierce » désactivée sur l’ampoule (app Tapo → Moi → Services tiers → activer Compatibilité tierce)';
+  }
   if (/email or password incorrect|invalid credentials/i.test(error)) {
-    return 'identifiants locaux refusés par l’appareil (vérifiez le mot de passe TP-Link ou « Compatibilité tierce »)';
+    return 'identifiants locaux refusés par l’appareil (vérifiez le mot de passe TP-Link et activez « Compatibilité tierce » dans l’app Tapo → Moi → Services tiers)';
   }
   if (/klap protocol/i.test(error)) {
     return 'connexion locale KLAP refusée par cet appareil';

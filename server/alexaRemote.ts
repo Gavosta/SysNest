@@ -193,6 +193,65 @@ let loginStarting = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let cachedSmarthomeDirectory: { devices: AlexaSmarthomeDevice[]; expiresAt: number } | null = null;
+let cachedSmarthomeLive: { devices: AlexaSmarthomeDevice[]; expiresAt: number } | null = null;
+let inFlightSmarthomeLive: Promise<AlexaSmarthomeDevice[]> | null = null;
+let cachedEchoDevices: { devices: Array<{ serialNumber: string; name: string; model: string; online: boolean; controllable: boolean }>; expiresAt: number } | null = null;
+let alexaRateLimitUntil = 0;
+
+function parseRetryAfterMs(retryAfter: unknown): number {
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(90_000, Math.max(10_000, retryAfter * 1000));
+  }
+  if (typeof retryAfter === 'string' && retryAfter.trim()) {
+    const asSeconds = Number(retryAfter.trim());
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      return Math.min(90_000, Math.max(10_000, asSeconds * 1000));
+    }
+    const asDate = Date.parse(retryAfter.trim());
+    if (Number.isFinite(asDate) && asDate > Date.now()) {
+      return Math.min(90_000, Math.max(10_000, asDate - Date.now()));
+    }
+  }
+  return 20_000;
+}
+
+function recordAlexaRateLimit(retryAfter?: unknown): Error {
+  const waitMs = parseRetryAfterMs(retryAfter);
+  alexaRateLimitUntil = Math.max(alexaRateLimitUntil, Date.now() + waitMs);
+  const secs = Math.max(5, Math.ceil((alexaRateLimitUntil - Date.now()) / 1000));
+  return new Error(`Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
+}
+
+function getActiveAlexaRateLimitError(): Error | null {
+  if (Date.now() >= alexaRateLimitUntil) return null;
+  const secs = Math.max(1, Math.ceil((alexaRateLimitUntil - Date.now()) / 1000));
+  return new Error(`Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez ~${secs} s avant de réessayer.`);
+}
+
+function isAlexaRateLimitedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /429|limite temporairement|throttl|rate exceeded|too many requests/i.test(msg);
+}
+
+function updateCachedSmarthomeState(entityIds: string[], patch: AlexaCommandPatch): void {
+  const idSet = new Set(entityIds.map((id) => id.trim()).filter(Boolean));
+  if (idSet.size === 0) return;
+  const apply = (list: AlexaSmarthomeDevice[] | null) => {
+    if (!list) return;
+    for (const dev of list) {
+      if (!idSet.has(dev.entityId) && !idSet.has(dev.applianceId) && !idSet.has(dev.endpointId)) continue;
+      if (typeof patch.isOn === 'boolean') dev.isOn = patch.isOn;
+      else if (typeof patch.brightness === 'number' || typeof patch.colorTemp === 'number' || patch.colorHex) dev.isOn = true;
+      if (typeof patch.brightness === 'number') dev.brightness = patch.brightness;
+      if (typeof patch.colorTemp === 'number') dev.colorTemp = patch.colorTemp;
+      if (typeof patch.colorHex === 'string' && patch.colorHex) dev.colorHex = patch.colorHex;
+      if (typeof patch.hue === 'number') dev.hue = patch.hue;
+      if (typeof patch.saturation === 'number') dev.saturation = patch.saturation;
+    }
+  };
+  apply(cachedSmarthomeLive?.devices ?? null);
+  apply(cachedSmarthomeDirectory?.devices ?? null);
+}
 
 function withAlexaTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -500,6 +559,12 @@ export async function getAlexaDevices(): Promise<Array<{
   online: boolean;
   controllable: boolean;
 }>> {
+  if (cachedEchoDevices && cachedEchoDevices.expiresAt > Date.now()) {
+    return cachedEchoDevices.devices;
+  }
+  if (getActiveAlexaRateLimitError() && cachedEchoDevices) {
+    return cachedEchoDevices.devices;
+  }
   const remote = await initializeRemote();
   const devices = Object.values(remote.serialNumbers)
     .filter((device) => {
@@ -526,6 +591,7 @@ export async function getAlexaDevices(): Promise<Array<{
   if (devices.length === 0 && Object.keys(remote.serialNumbers).length === 0) {
     throw new Error('Amazon est connecté, mais n’a retourné aucun appareil. Vérifiez la région de votre compte Alexa et actualisez.');
   }
+  cachedEchoDevices = { devices, expiresAt: Date.now() + 2 * 60_000 };
   return devices;
 }
 
@@ -702,26 +768,44 @@ export async function getAlexaSmarthomeGroups(): Promise<AlexaSmarthomeGroup[]> 
 }
 
 export async function getAlexaSmarthomeDevices(
-  options: { includeLiveState?: boolean } = {}
+  options: { includeLiveState?: boolean; forceRefresh?: boolean } = {}
 ): Promise<AlexaSmarthomeDevice[]> {
   const includeLiveState = options.includeLiveState !== false;
-  if (!includeLiveState && cachedSmarthomeDirectory && cachedSmarthomeDirectory.expiresAt > Date.now()) {
+  const forceRefresh = options.forceRefresh === true;
+  const now = Date.now();
+
+  if (!includeLiveState && !forceRefresh && cachedSmarthomeDirectory && cachedSmarthomeDirectory.expiresAt > now) {
     return cachedSmarthomeDirectory.devices;
   }
+  if (includeLiveState && !forceRefresh && cachedSmarthomeLive && cachedSmarthomeLive.expiresAt > now) {
+    return cachedSmarthomeLive.devices;
+  }
 
-  const remote = await initializeRemote();
+  // While Amazon is rate-limiting us, serve cached data instead of extending the HTTP 429 window.
+  if (getActiveAlexaRateLimitError()) {
+    if (cachedSmarthomeLive) return cachedSmarthomeLive.devices;
+    if (cachedSmarthomeDirectory) return cachedSmarthomeDirectory.devices;
+    throw getActiveAlexaRateLimitError()!;
+  }
 
-  let endpoints: AlexaSmarthomeEndpointV2[] = [];
-  const groupsPromise = withAlexaTimeout(
-    new Promise<AlexaSmarthomeGroup[]>((resolve) => {
-      remote.getSmarthomeGroups((err, res) => {
-        if (err) resolve([]);
-        else resolve(parseAlexaSmarthomeGroupsPayload(res));
-      });
-    }),
-    4_000,
-    'timeout'
-  ).catch(() => [] as AlexaSmarthomeGroup[]);
+  if (includeLiveState && !forceRefresh && inFlightSmarthomeLive) {
+    return inFlightSmarthomeLive;
+  }
+
+  const loadDevices = async (): Promise<AlexaSmarthomeDevice[]> => {
+    const remote = await initializeRemote();
+
+    let endpoints: AlexaSmarthomeEndpointV2[] = [];
+    const groupsPromise = withAlexaTimeout(
+      new Promise<AlexaSmarthomeGroup[]>((resolve) => {
+        remote.getSmarthomeGroups((err, res) => {
+          if (err) resolve([]);
+          else resolve(parseAlexaSmarthomeGroupsPayload(res));
+        });
+      }),
+      4_000,
+      'timeout'
+    ).catch(() => [] as AlexaSmarthomeGroup[]);
 
   try {
     endpoints = await withAlexaTimeout(
@@ -942,9 +1026,23 @@ export async function getAlexaSmarthomeDevices(
     }
   }
 
-  const sorted = mapped.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
-  cachedSmarthomeDirectory = { devices: sorted, expiresAt: Date.now() + 2 * 60_000 };
-  return sorted;
+    const sorted = mapped.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+    cachedSmarthomeDirectory = { devices: sorted, expiresAt: Date.now() + 5 * 60_000 };
+    if (includeLiveState) {
+      cachedSmarthomeLive = { devices: sorted, expiresAt: Date.now() + 2 * 60_000 };
+    }
+    return sorted;
+  };
+
+  if (includeLiveState && !forceRefresh) {
+    const promise = loadDevices().finally(() => {
+      if (inFlightSmarthomeLive === promise) inFlightSmarthomeLive = null;
+    });
+    inFlightSmarthomeLive = promise;
+    return promise;
+  }
+
+  return loadDevices();
 }
 
 function nearestAlexaColorName(hue: number, saturation: number): string {
@@ -961,13 +1059,11 @@ function nearestAlexaColorName(hue: number, saturation: number): string {
 }
 
 function normalizeAlexaRequestError(err: unknown): Error {
-  const statusCode =
-    err && typeof err === 'object' && 'statusCode' in err
-      ? Number((err as { statusCode?: unknown }).statusCode)
-      : NaN;
+  const errObj = err && typeof err === 'object' ? (err as { statusCode?: unknown; retryAfter?: unknown }) : {};
+  const statusCode = Number(errObj.statusCode);
   const rawMessage = err instanceof Error ? err.message : String(err || '');
   if (statusCode === 429 || /throttl|rate exceeded|too many requests/i.test(rawMessage)) {
-    return new Error('Amazon Alexa limite temporairement les requêtes (HTTP 429). Patientez quelques secondes.');
+    return recordAlexaRateLimit(errObj.retryAfter);
   }
   if (statusCode === 401 || statusCode === 403 || /401|403|unauth|cookie invalid|csrf/i.test(rawMessage)) {
     return new Error(`Session Amazon Alexa expirée (${Number.isFinite(statusCode) ? `HTTP ${statusCode}` : 'auth'}). Reconnectez votre compte Alexa.`);
@@ -993,6 +1089,11 @@ async function runPhoenixAction(
 ): Promise<void> {
   const targets = (Array.isArray(entityIds) ? entityIds : [entityIds]).map((id) => id.trim()).filter(Boolean);
   if (targets.length === 0) return;
+
+  const activeRateLimit = getActiveAlexaRateLimitError();
+  if (activeRateLimit) {
+    throw activeRateLimit;
+  }
 
   type PhoenixResponse = {
     controlResponses?: Array<Record<string, unknown>>;
@@ -1138,6 +1239,7 @@ export async function controlAlexaSmarthomeDevice(
 
   try {
     await execute(false);
+    updateCachedSmarthomeState([entityId], patch);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(msg);
@@ -1145,6 +1247,7 @@ export async function controlAlexaSmarthomeDevice(
       throw err;
     }
     await execute(true);
+    updateCachedSmarthomeState([entityId], patch);
   }
 }
 
@@ -1155,6 +1258,10 @@ export async function controlAlexaSmarthomeGroup(
 ): Promise<{ method: 'group' | 'members'; controlledCount: number }> {
   if (!groupId.trim()) {
     throw new Error('Identifiant de groupe Alexa manquant.');
+  }
+  const activeRateLimit = getActiveAlexaRateLimitError();
+  if (activeRateLimit) {
+    throw activeRateLimit;
   }
   const runOnce = async (forceReinit: boolean): Promise<{ method: 'group' | 'members'; controlledCount: number }> => {
     if (forceReinit) {
@@ -1168,11 +1275,20 @@ export async function controlAlexaSmarthomeGroup(
 
     try {
       await executePhoenixPatch(remote, groupId, patch, 'GROUP', 6_000);
+      updateCachedSmarthomeState(fallbackMemberEntityIds, patch);
       return {
         method: 'group',
         controlledCount: Math.max(1, fallbackMemberEntityIds.length),
       };
     } catch (groupErr) {
+      // Never amplify HTTP 429 rate-limits or expired-auth errors with fallback API calls.
+      if (isAlexaRateLimitedError(groupErr)) {
+        throw groupErr;
+      }
+      const groupErrMsg = groupErr instanceof Error ? groupErr.message : '';
+      if (/unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(groupErrMsg)) {
+        throw groupErr;
+      }
       let memberIds = Array.from(new Set(fallbackMemberEntityIds.map((id) => id.trim()).filter(Boolean)));
       if (memberIds.length === 0) {
         try {
@@ -1206,6 +1322,7 @@ export async function controlAlexaSmarthomeGroup(
         // Send a single batched APPLIANCE PUT per action instead of N parallel requests
         // to avoid Amazon throttling and cascading timeouts.
         await executePhoenixPatch(remote, memberIds, patch, 'APPLIANCE', 10_000);
+        updateCachedSmarthomeState(memberIds, patch);
         return { method: 'members', controlledCount: memberIds.length };
       }
 
@@ -1216,6 +1333,9 @@ export async function controlAlexaSmarthomeGroup(
   try {
     return await runOnce(false);
   } catch (err) {
+    if (isAlexaRateLimitedError(err)) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : '';
     const isAuthOrSessionError = /unauth|401|403|csrf|cookie|session|expirée|connectez|not initialized/i.test(msg);
     if (!isAuthOrSessionError) {
@@ -1342,7 +1462,11 @@ export async function findAndControlAlexaDeviceByName(
 export function disconnectAlexa(): void {
   clearReconnectTimer();
   reconnectAttempt = 0;
+  alexaRateLimitUntil = 0;
   cachedSmarthomeDirectory = null;
+  cachedSmarthomeLive = null;
+  inFlightSmarthomeLive = null;
+  cachedEchoDevices = null;
   if (remoteClient) remoteClient.stop();
   remoteClient = null;
   remotePromise = null;

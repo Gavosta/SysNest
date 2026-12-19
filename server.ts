@@ -4004,7 +4004,7 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
             model: String(row.model || ''),
             tapoEmail: cfg?.tapo_email || '',
             tapoPassword: cfg?.tapo_password || '',
-            skipAlexaFallback: alexaGroupHandled,
+            skipAlexaFallback: alexaGroupHandled || targetGroup.ecosystem === 'alexa',
             patch: devPatch,
           });
           ok = ctrl.applied;

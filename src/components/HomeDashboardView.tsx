@@ -726,7 +726,10 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   useEffect(() => {
     if (!enabledWidgetIds.has('alexa')) return;
     void loadAlexaDevices();
-    const timer = window.setInterval(() => void loadAlexaDevices(), 30_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void loadAlexaDevices();
+    }, 120_000);
     return () => window.clearInterval(timer);
   }, [enabledWidgetIds.has('alexa'), loadAlexaDevices]);
 
