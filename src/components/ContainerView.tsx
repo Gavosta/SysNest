@@ -520,7 +520,7 @@ export const ContainerView: React.FC<ContainerViewProps> = ({
                       containerName: 'sysnest-server',
                       category: 'infra',
                       httpsUrl: tailscaleBaseUrl,
-                      localPort: 3000,
+                      localPort: 3470,
                       notes: 'Portail principal SysNest via Tailscale Funnel',
                     })
                   }

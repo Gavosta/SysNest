@@ -5,7 +5,7 @@ const { spawn } = require('child_process');
 const http = require('http');
 const releaseVersion = require('./package.json').version;
 
-const PORT = process.env.HUB_PORT || '3000';
+const PORT = process.env.HUB_PORT || '3470';
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
 const HIDDEN_LAUNCH_ARG = '--hidden';
 const LOGIN_ITEM_NAME = 'SysNest';

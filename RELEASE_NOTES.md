@@ -38,10 +38,10 @@ Chaque nouvelle release publie automatiquement les deux exécutables prêts à l
 ### Étape 2 — Activer MagicDNS, HTTPS et Tailscale Funnel
 1. Ouvrez la console d'administration Tailscale (`https://login.tailscale.com/admin/dns`), puis activez **MagicDNS** et **HTTPS Certificates**.
 2. Vérifiez dans les **Access Controls (ACL)** que l'attribut `funnel` est autorisé pour votre machine Windows.
-3. Lancez **SysNest** sur Windows (port local `3000`), puis ouvrez PowerShell en administrateur et exécutez :
+3. Lancez **SysNest** sur Windows (port local `3470`, personnalisable via `HUB_PORT`), puis ouvrez PowerShell en administrateur et exécutez :
    ```powershell
    tailscale up
-   tailscale funnel --bg --https=443 http://127.0.0.1:3000
+   tailscale funnel --bg --https=443 http://127.0.0.1:3470
    tailscale funnel status
    ```
 

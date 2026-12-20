@@ -7090,7 +7090,7 @@ app.get('/api/tailscale', requireAuth, async (req, res) => {
   const forwarded = req.headers['x-forwarded-for'];
   const clientIp = (Array.isArray(forwarded) ? forwarded[0] : (forwarded?.split(',')[0] || req.socket.remoteAddress || '')).replace('::ffff:', '');
   const detectedTailscale = isRequestViaTailscale(req);
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`).split(',')[0].trim();
 
   const headerTs = extractTailscaleHostFromRequest(req);
   const forceCli = req.query.refresh === '1';
