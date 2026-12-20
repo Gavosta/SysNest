@@ -63,6 +63,19 @@ function normalizeTailscaleInputClient(raw: string): { hostname: string; port: n
   }
 }
 
+const WINDOWS_PORT_STORAGE_KEY = 'sysnest.windowsLocalPort';
+const DEFAULT_WINDOWS_LOCAL_PORT = 3470;
+
+function readStoredWindowsPort(): string {
+  try {
+    const raw = Number(localStorage.getItem(WINDOWS_PORT_STORAGE_KEY));
+    if (Number.isInteger(raw) && raw >= 1 && raw <= 65535) return String(raw);
+  } catch {
+    // Ignore storage errors
+  }
+  return String(DEFAULT_WINDOWS_LOCAL_PORT);
+}
+
 export const TailscaleView: React.FC<TailscaleViewProps> = ({
   token,
   currentUser,
@@ -73,6 +86,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
   const [config, setConfig] = useState<TailscaleConfig | null>(null);
   const [connection, setConnection] = useState<TailscaleConnectionInfo | null>(null);
   const [hostInput, setHostInput] = useState('');
+  const [localPortInput, setLocalPortInput] = useState<string>(() => readStoredWindowsPort());
   const [saving, setSaving] = useState(false);
   const [refreshingDetect, setRefreshingDetect] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -152,17 +166,36 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
     });
   }
 
+  const parsedLocalPort = Number(localPortInput.trim());
+  const safeLocalPort =
+    Number.isInteger(parsedLocalPort) && parsedLocalPort >= 1 && parsedLocalPort <= 65535
+      ? parsedLocalPort
+      : DEFAULT_WINDOWS_LOCAL_PORT;
+
+  function handleLocalPortChange(raw: string) {
+    setLocalPortInput(raw);
+    const parsed = Number(raw.trim());
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      try {
+        localStorage.setItem(WINDOWS_PORT_STORAGE_KEY, String(parsed));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }
+
   function downloadWindowsScript() {
     if (!config) return;
     const targetUrl = `https://${config.tailnetHostname}${config.funnelPort === 443 ? '' : `:${config.funnelPort}`}`;
     const script = [
       '# Script de demarrage SysNest + Tailscale Funnel sur Windows',
       '$ErrorActionPreference = "Stop"',
-      `Write-Host "Demarrage du serveur local SysNest (${config.windowsDataDir})..."`,
+      `$env:HUB_PORT = "${safeLocalPort}"`,
+      `Write-Host "Demarrage du serveur local SysNest (${config.windowsDataDir}) sur le port ${safeLocalPort}..."`,
       'Start-Process -NoNewWindow -FilePath "npm" -ArgumentList "run start"',
       'Start-Sleep -Seconds 3',
       'tailscale up',
-      `tailscale funnel --bg --https=${config.funnelPort} http://127.0.0.1:3000`,
+      `tailscale funnel --bg --https=${config.funnelPort} http://127.0.0.1:${safeLocalPort}`,
       'tailscale funnel status',
       `Write-Host "Acces distant actif sur : ${targetUrl}"`,
     ].join('\r\n');
@@ -181,7 +214,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
   }
 
   const publicUrl = `https://${config.tailnetHostname}${config.funnelPort === 443 ? '' : `:${config.funnelPort}`}`;
-  const funnelCmd = `tailscale funnel --bg --https=${config.funnelPort} http://127.0.0.1:3000`;
+  const funnelCmd = `tailscale funnel --bg --https=${config.funnelPort} http://127.0.0.1:${safeLocalPort}`;
   const safeRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(config.githubRepo)
     ? config.githubRepo
     : 'mon-compte/sysnest';
@@ -207,17 +240,17 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
     },
     {
       step: '02',
-      title: `Activer Tailscale Funnel (HTTPS ${config.funnelPort} vers port local 3000)`,
+      title: `Activer Tailscale Funnel (HTTPS ${config.funnelPort} vers port local ${safeLocalPort})`,
       summary:
         'Autorisez l’attribut Funnel dans vos ACL Tailscale puis redirigez le trafic HTTPS externe vers le serveur local SysNest qui tourne sur votre PC Windows.',
       details: [
-        'Démarrez SysNest sur Windows (port local 3000).',
+        `Démarrez SysNest sur Windows (port local ${safeLocalPort} via HUB_PORT=${safeLocalPort}).`,
         'Ouvrez PowerShell en administrateur et lancez la redirection Funnel.',
-        'Vérifiez que l’état affiche le routage actif vers 127.0.0.1:3000.',
+        `Vérifiez que l’état affiche le routage actif vers 127.0.0.1:${safeLocalPort}.`,
       ],
       command: funnelCmd,
       image: '/assets/aistudio/image_21c3759d_b0f78f72.jpg',
-      caption: 'Redirection sécurisée PowerShell vers le serveur local 3000',
+      caption: `Redirection sécurisée PowerShell vers le serveur local ${safeLocalPort}`,
     },
     {
       step: '03',
@@ -627,7 +660,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                       Port HTTPS Funnel
@@ -641,6 +674,20 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
                       <option value={8443}>8443</option>
                       <option value={10000}>10000</option>
                     </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Port local Windows
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={localPortInput}
+                      onChange={(e) => handleLocalPortChange(e.target.value)}
+                      onBlur={() => setLocalPortInput(String(safeLocalPort))}
+                      className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
