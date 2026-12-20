@@ -99,6 +99,13 @@ import {
   trySyncTapoCloudSmartAction,
 } from './server/tapoCloud.ts';
 import {
+  checkAllDevicesFirmware,
+  checkSingleDeviceFirmware,
+  getCachedFirmwareScan,
+  getDeviceFirmwareProgress,
+  installDeviceFirmware,
+} from './server/firmware.ts';
+import {
   buildAlexaTextCommandsForAction,
   evaluateSmartActionConditions,
   getMinuteBucketKey,
@@ -2061,6 +2068,79 @@ app.post('/api/activity-logs/bulk-delete', requireAuth, (req: AuthenticatedReque
 });
 
 // ==================== DEVICES & DOMOTICS (TAPO, TP-LINK, ALEXA, CAMERAS, WIFI) ====================
+app.get('/api/devices/firmware', requireAuth, (_req, res) => {
+  res.json(getCachedFirmwareScan());
+});
+
+app.post('/api/devices/firmware/check', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const rawDeviceId = req.body?.deviceId;
+    const deviceId = rawDeviceId !== undefined && rawDeviceId !== null ? Number(rawDeviceId) : null;
+    if (deviceId !== null && (!Number.isInteger(deviceId) || deviceId <= 0)) {
+      res.status(400).json({ error: 'Identifiant d’appareil invalide.' });
+      return;
+    }
+    const result = deviceId
+      ? await checkSingleDeviceFirmware(deviceId)
+      : await checkAllDevicesFirmware();
+    broadcastEvent('devices:firmware', result);
+    logActivity(
+      req.user!.username,
+      req.user!.clientPlatform,
+      'Firmware',
+      deviceId
+        ? `Vérification firmware lancée sur l’appareil #${deviceId}.`
+        : `Vérification firmware terminée (${result.updatesAvailable} mise(s) à jour disponible(s) sur ${result.totalDevices} appareil(s)).`
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Impossible de vérifier les mises à jour firmware.',
+    });
+  }
+});
+
+app.post('/api/devices/:id/firmware/install', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant d’appareil invalide.' });
+    return;
+  }
+  try {
+    const outcome = await installDeviceFirmware(id);
+    const scan = getCachedFirmwareScan();
+    broadcastEvent('devices:firmware', scan);
+    logActivity(
+      req.user!.username,
+      req.user!.clientPlatform,
+      'Firmware',
+      `Installation firmware lancée sur l’appareil #${id} : ${outcome.detail}`
+    );
+    res.json(outcome);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Impossible de lancer l’installation du firmware.',
+    });
+  }
+});
+
+app.get('/api/devices/:id/firmware/progress', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant d’appareil invalide.' });
+    return;
+  }
+  try {
+    const outcome = await getDeviceFirmwareProgress(id);
+    broadcastEvent('devices:firmware', getCachedFirmwareScan());
+    res.json(outcome);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Suivi de la mise à jour indisponible.',
+    });
+  }
+});
+
 app.get('/api/devices', requireAuth, (_req, res) => {
   res.json(getAllDevices());
 });

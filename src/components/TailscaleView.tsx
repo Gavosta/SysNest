@@ -15,7 +15,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import type { AuthUser, TailscaleConfig, TailscaleConnectionInfo } from '../types';
+import type { AuthUser, DesktopSettings, TailscaleConfig, TailscaleConnectionInfo } from '../types';
 
 interface TailscaleViewProps {
   token: string;
@@ -91,6 +91,39 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
   const [refreshingDetect, setRefreshingDetect] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const desktopBridge = typeof window !== 'undefined' ? window.sysnestDesktop : undefined;
+  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>({
+    openAtLogin: false,
+    minimizeToTray: true,
+    startMinimized: true,
+  });
+  const [desktopSaving, setDesktopSaving] = useState(false);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    let active = true;
+    void desktopBridge.getSettings().then((loaded) => {
+      if (active) setDesktopSettings(loaded);
+    }).catch(() => {});
+    const unsubscribe = desktopBridge.onSettingsChanged((next) => {
+      if (active) setDesktopSettings(next);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [desktopBridge]);
+
+  async function updateDesktopOption(patch: Partial<DesktopSettings>) {
+    if (!desktopBridge) return;
+    setDesktopSaving(true);
+    try {
+      const updated = await desktopBridge.updateSettings(patch);
+      setDesktopSettings(updated);
+    } finally {
+      setDesktopSaving(false);
+    }
+  }
 
   const loadTailscale = useCallback(
     async (forceRefresh = false) => {
@@ -796,6 +829,68 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
               </div>
             </section>
           </div>
+
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <Monitor className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Application Windows — Démarrage &amp; barre des tâches
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {desktopBridge
+                      ? 'Activez le lancement automatique avec Windows et la réduction dans la zone de notification.'
+                      : 'Options actives dans l’application Windows (SysNest.exe), aussi accessibles par clic droit sur l’icône près de l’horloge.'}
+                  </p>
+                </div>
+              </div>
+              {desktopBridge && (
+                <button
+                  type="button"
+                  onClick={() => void desktopBridge.hideToTray()}
+                  className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  Réduire maintenant
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <label className={`flex items-center justify-between py-1 text-xs ${desktopBridge ? 'text-slate-700 dark:text-slate-300 cursor-pointer' : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'}`}>
+                <span>Ouvrir SysNest automatiquement avec Windows</span>
+                <input
+                  type="checkbox"
+                  checked={desktopSettings.openAtLogin}
+                  disabled={!desktopBridge || desktopSaving}
+                  onChange={(e) => void updateDesktopOption({ openAtLogin: e.target.checked })}
+                  className="w-4 h-4 accent-sky-700 disabled:cursor-not-allowed cursor-pointer"
+                />
+              </label>
+
+              <label className={`flex items-center justify-between py-1 text-xs ${desktopBridge ? 'text-slate-700 dark:text-slate-300 cursor-pointer' : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'}`}>
+                <span>Minimiser dans la barre des tâches (zone de notification)</span>
+                <input
+                  type="checkbox"
+                  checked={desktopSettings.minimizeToTray}
+                  disabled={!desktopBridge || desktopSaving}
+                  onChange={(e) => void updateDesktopOption({ minimizeToTray: e.target.checked })}
+                  className="w-4 h-4 accent-sky-700 disabled:cursor-not-allowed cursor-pointer"
+                />
+              </label>
+
+              <label className={`flex items-center justify-between py-1 text-xs ${desktopBridge && desktopSettings.openAtLogin ? 'text-slate-700 dark:text-slate-300 cursor-pointer' : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'}`}>
+                <span>Démarrer réduit en arrière-plan à l’ouverture de Windows</span>
+                <input
+                  type="checkbox"
+                  checked={desktopSettings.startMinimized}
+                  disabled={!desktopBridge || !desktopSettings.openAtLogin || desktopSaving}
+                  onChange={(e) => void updateDesktopOption({ startMinimized: e.target.checked })}
+                  className="w-4 h-4 accent-sky-700 disabled:cursor-not-allowed cursor-pointer"
+                />
+              </label>
+            </div>
+          </section>
 
           {currentUser.role === 'admin' && onOpenUsers && (
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

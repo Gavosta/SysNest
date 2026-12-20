@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -7,9 +7,255 @@ const releaseVersion = require('./package.json').version;
 
 const PORT = process.env.HUB_PORT || '3000';
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
+const HIDDEN_LAUNCH_ARG = '--hidden';
+const LOGIN_ITEM_NAME = 'SysNest';
+
+let mainWindow = null;
+let tray = null;
+let isQuitting = false;
 let serverProcess = null;
 let serverExitInfo = null;
 let serverLogPath = '';
+let desktopSettings = {
+  openAtLogin: false,
+  minimizeToTray: true,
+  startMinimized: true,
+};
+
+function getSettingsPath() {
+  return path.join(app.getPath('userData'), 'desktop-settings.json');
+}
+
+function getWindowIconPath() {
+  return path.join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+}
+
+function loadDesktopSettings() {
+  const settingsPath = getSettingsPath();
+  let stored = {};
+  try {
+    if (fs.existsSync(settingsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        stored = parsed;
+      }
+    }
+  } catch {
+    stored = {};
+  }
+
+  let osOpenAtLogin = typeof stored.openAtLogin === 'boolean' ? stored.openAtLogin : false;
+  if (app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')) {
+    try {
+      const loginSettings = app.getLoginItemSettings(
+        process.platform === 'win32'
+          ? { path: process.execPath, name: LOGIN_ITEM_NAME }
+          : undefined
+      );
+      if (typeof loginSettings.openAtLogin === 'boolean' && typeof stored.openAtLogin !== 'boolean') {
+        osOpenAtLogin = loginSettings.openAtLogin;
+      }
+    } catch {
+      // Fallback to stored setting
+    }
+  }
+
+  desktopSettings = {
+    openAtLogin: osOpenAtLogin,
+    minimizeToTray: typeof stored.minimizeToTray === 'boolean' ? stored.minimizeToTray : true,
+    startMinimized: typeof stored.startMinimized === 'boolean' ? stored.startMinimized : true,
+  };
+  return desktopSettings;
+}
+
+function saveDesktopSettings() {
+  try {
+    const settingsPath = getSettingsPath();
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(settingsPath, JSON.stringify(desktopSettings, null, 2), 'utf8');
+  } catch {
+    // Ignore settings write failure
+  }
+}
+
+function applyLoginItemSettings() {
+  if (!app.isPackaged || (process.platform !== 'win32' && process.platform !== 'darwin')) {
+    return;
+  }
+  try {
+    const args = desktopSettings.startMinimized ? [HIDDEN_LAUNCH_ARG] : [];
+    app.setLoginItemSettings({
+      openAtLogin: desktopSettings.openAtLogin,
+      openAsHidden: desktopSettings.startMinimized,
+      path: process.execPath,
+      args,
+      ...(process.platform === 'win32' ? { name: LOGIN_ITEM_NAME } : {}),
+    });
+  } catch {
+    // Ignore OS startup registration errors in unsupported environments
+  }
+}
+
+function broadcastSettingsChanged() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('desktop:settings-changed', { ...desktopSettings });
+  }
+}
+
+function updateDesktopSettings(patch) {
+  if (!patch || typeof patch !== 'object') {
+    return { ...desktopSettings };
+  }
+  const next = { ...desktopSettings };
+  if (typeof patch.openAtLogin === 'boolean') next.openAtLogin = patch.openAtLogin;
+  if (typeof patch.minimizeToTray === 'boolean') next.minimizeToTray = patch.minimizeToTray;
+  if (typeof patch.startMinimized === 'boolean') next.startMinimized = patch.startMinimized;
+
+  const loginChanged =
+    next.openAtLogin !== desktopSettings.openAtLogin ||
+    next.startMinimized !== desktopSettings.startMinimized;
+
+  desktopSettings = next;
+  saveDesktopSettings();
+  if (loginChanged) {
+    applyLoginItemSettings();
+  }
+  updateTrayMenu();
+  broadcastSettingsChanged();
+  return { ...desktopSettings };
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    void createWindow({ showImmediately: true });
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
+}
+
+function hideMainWindowToTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Ouvrir SysNest',
+      click: () => showMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: 'Ouvrir avec Windows',
+      type: 'checkbox',
+      checked: desktopSettings.openAtLogin,
+      click: (menuItem) => {
+        updateDesktopSettings({ openAtLogin: menuItem.checked });
+      },
+    },
+    {
+      label: 'Minimiser dans la barre des tâches',
+      type: 'checkbox',
+      checked: desktopSettings.minimizeToTray,
+      click: (menuItem) => {
+        updateDesktopSettings({ minimizeToTray: menuItem.checked });
+      },
+    },
+    {
+      label: 'Démarrer réduit en arrière-plan',
+      type: 'checkbox',
+      checked: desktopSettings.startMinimized,
+      enabled: desktopSettings.openAtLogin,
+      click: (menuItem) => {
+        updateDesktopSettings({ startMinimized: menuItem.checked });
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quitter SysNest',
+      click: () => {
+        isQuitting = true;
+        stopLocalServer();
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  if (tray) return;
+  const iconPath = getWindowIconPath();
+  const icon = fs.existsSync(iconPath)
+    ? nativeImage.createFromPath(iconPath)
+    : nativeImage.createEmpty();
+  tray = new Tray(icon);
+  tray.setToolTip('SysNest — Serveur Domestique');
+  tray.on('click', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      mainWindow.focus();
+    } else {
+      showMainWindow();
+    }
+  });
+  tray.on('double-click', () => showMainWindow());
+  updateTrayMenu();
+}
+
+function stopLocalServer() {
+  if (serverProcess) {
+    try {
+      serverProcess.kill();
+    } catch {
+      // Ignore already-stopped process errors
+    }
+    serverProcess = null;
+  }
+}
+
+function isTrustedIpcSender(event) {
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  return senderUrl.startsWith(SERVER_URL);
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('desktop:get-settings', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      throw new Error('Origine IPC non autorisée.');
+    }
+    return { ...desktopSettings };
+  });
+
+  ipcMain.handle('desktop:update-settings', (event, patch) => {
+    if (!isTrustedIpcSender(event)) {
+      throw new Error('Origine IPC non autorisée.');
+    }
+    return updateDesktopSettings(patch);
+  });
+
+  ipcMain.handle('desktop:hide-to-tray', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      throw new Error('Origine IPC non autorisée.');
+    }
+    hideMainWindowToTray();
+  });
+
+  ipcMain.handle('desktop:quit', (event) => {
+    if (!isTrustedIpcSender(event)) {
+      throw new Error('Origine IPC non autorisée.');
+    }
+    isQuitting = true;
+    stopLocalServer();
+    app.quit();
+  });
+}
 
 function probeServerReady() {
   return new Promise((resolve) => {
@@ -151,25 +397,42 @@ function buildErrorHtml(message, details) {
 </html>`;
 }
 
-async function createWindow() {
+function shouldStartHidden() {
+  const launchedWithHiddenArg = process.argv.includes(HIDDEN_LAUNCH_ARG);
+  let openedAtLogin = false;
+  if (app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin')) {
+    try {
+      openedAtLogin = Boolean(app.getLoginItemSettings().wasOpenedAtLogin);
+    } catch {
+      openedAtLogin = false;
+    }
+  }
+  return launchedWithHiddenArg || (openedAtLogin && desktopSettings.startMinimized);
+}
+
+async function createWindow(options = {}) {
   if (!(await probeServerReady())) {
     startLocalServer();
   }
 
-  const windowIcon = path.join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+  const startHidden = options.showImmediately ? false : shouldStartHidden();
+  const windowIcon = getWindowIconPath();
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 960,
     minHeight: 640,
+    show: !startHidden,
     backgroundColor: '#0b1120',
     title: 'SysNest — Serveur Domestique Windows',
     ...(fs.existsSync(windowIcon) ? { icon: windowIcon } : {}),
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
     },
   });
+  mainWindow = win;
 
   if (process.platform === 'win32' && fs.existsSync(windowIcon)) {
     win.setIcon(windowIcon);
@@ -178,6 +441,26 @@ async function createWindow() {
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
     return { action: 'deny' };
+  });
+
+  win.on('minimize', (event) => {
+    if (desktopSettings.minimizeToTray && tray) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  win.on('close', (event) => {
+    if (!isQuitting && desktopSettings.minimizeToTray && tray) {
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
   });
 
   let showingDiagnostic = false;
@@ -205,24 +488,46 @@ async function createWindow() {
   }
 }
 
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.sysnest.desktop');
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.sysnest.desktop');
+  }
+
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
+
+  app.whenReady().then(() => {
+    loadDesktopSettings();
+    applyLoginItemSettings();
+    registerIpcHandlers();
+    createTray();
+    void createWindow();
+  });
+
+  app.on('activate', () => {
+    showMainWindow();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+    stopLocalServer();
+  });
+
+  app.on('window-all-closed', () => {
+    if (!isQuitting && desktopSettings.minimizeToTray && tray) {
+      return;
+    }
+    stopLocalServer();
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
 }
-app.whenReady().then(createWindow);
-
-app.on('before-quit', () => {
-  if (serverProcess) {
-    serverProcess.kill();
-    serverProcess = null;
-  }
-});
-
-app.on('window-all-closed', () => {
-  if (serverProcess) {
-    serverProcess.kill();
-    serverProcess = null;
-  }
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});

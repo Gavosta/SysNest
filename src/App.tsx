@@ -18,6 +18,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Sparkles,
+  ArrowDownToLine,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -31,6 +32,7 @@ import { ContainerView } from './components/ContainerView';
 import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
 import { PhoneView } from './components/PhoneView';
+import { FirmwareUpdatesView } from './components/FirmwareUpdatesView';
 import { ApiError, apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
 import type {
@@ -50,6 +52,7 @@ import type {
   DeviceCategory,
   DeviceGroupSummary,
   DiscoveryState,
+  FirmwareScanResult,
   GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
@@ -130,6 +133,7 @@ type TabId =
   | 'domotics'
   | 'smart'
   | 'cameras'
+  | 'firmware'
   | 'streaming'
   | 'containers'
   | 'tailscale'
@@ -147,6 +151,7 @@ const NAV_ITEMS: Array<{
   { id: 'domotics', label: 'Maison & Wi-Fi', shortLabel: 'Maison', section: 'Espace maison', icon: Cpu },
   { id: 'smart', label: 'Intelligent', shortLabel: 'Intelligent', section: 'Espace maison', icon: Sparkles },
   { id: 'cameras', label: 'Caméras', shortLabel: 'Caméras', section: 'Espace maison', icon: Camera },
+  { id: 'firmware', label: 'Mises à jour firmware', shortLabel: 'Firmware', section: 'Espace maison', icon: ArrowDownToLine },
   { id: 'phone', label: 'Téléphone', shortLabel: 'Téléphone', section: 'Espace maison', icon: Smartphone },
   { id: 'analytics', label: 'État du système', shortLabel: 'Système', section: 'Serveur', icon: LayoutDashboard },
   { id: 'containers', label: 'Services HTTPS', shortLabel: 'Services', section: 'Serveur', icon: Box },
@@ -201,6 +206,7 @@ export default function App() {
   const [phoneRelayConnected, setPhoneRelayConnected] = useState(false);
   const [phoneSendResult, setPhoneSendResult] = useState<{ id: string; ok: boolean; error: string } | null>(null);
   const [phoneAppLaunchResult, setPhoneAppLaunchResult] = useState<PhoneAppLaunchResult | null>(null);
+  const [firmwareScan, setFirmwareScan] = useState<FirmwareScanResult | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -293,6 +299,11 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     let active = true;
+    apiFetch<FirmwareScanResult>('/api/devices/firmware', token)
+      .then((res) => {
+        if (active) setFirmwareScan(res);
+      })
+      .catch(() => {});
     apiFetch<{ user: AuthUser }>('/api/auth/me', token)
       .then((res) => {
         if (!active) return;
@@ -391,6 +402,10 @@ export default function App() {
               return loadOverview(token);
             })
             .catch(() => {});
+          break;
+        }
+        case 'devices:firmware': {
+          setFirmwareScan(evt.payload as FirmwareScanResult);
           break;
         }
         case 'camera:recording': {
@@ -1150,7 +1165,12 @@ export default function App() {
                 >
                   {active && <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-gradient-to-b from-cyan-300 to-violet-400" />}
                   <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-sky-500 dark:text-cyan-300' : 'text-slate-400 group-hover:text-sky-500 dark:text-slate-500'}`} />
-                  {!minimalTaskbar && <span>{item.label}</span>}
+                  {!minimalTaskbar && <span className="truncate">{item.label}</span>}
+                  {!minimalTaskbar && item.id === 'firmware' && (firmwareScan?.updatesAvailable || 0) > 0 && (
+                    <span className="ml-auto rounded-md bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                      {firmwareScan?.updatesAvailable}
+                    </span>
+                  )}
                 </button>
               </React.Fragment>
             );
@@ -1304,6 +1324,8 @@ export default function App() {
               analytics={analytics}
               devices={devices}
               deviceGroups={deviceGroups}
+              smartActions={smartActions}
+              firmwareUpdatesCount={firmwareScan?.updatesAvailable || 0}
               integrations={integrations}
               logs={logs}
               containers={containers}
@@ -1401,6 +1423,16 @@ export default function App() {
               onScanNetwork={handleScanNetwork}
               onSyncTapo={handleSyncTapo}
               onSaveIntegrations={handleSaveIntegrations}
+            />
+          )}
+          {activeTab === 'firmware' && (
+            <FirmwareUpdatesView
+              token={token}
+              isAdmin={user.role === 'admin'}
+              devicesCount={devices.length}
+              liveScan={firmwareScan}
+              onScanUpdated={setFirmwareScan}
+              onOpenDomotics={() => setActiveTab('domotics')}
             />
           )}
           {activeTab === 'streaming' && (

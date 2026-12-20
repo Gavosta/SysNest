@@ -28,6 +28,8 @@ export type TapoCloudDevice = {
   deviceModel?: string;
   deviceType?: string;
   status?: number;
+  fwVer?: string;
+  hwVer?: string;
   familyId?: string;
   roomId?: string;
   roomName?: string;
@@ -1160,6 +1162,389 @@ export async function trySyncTapoCloudSmartAction(options: {
       detail: `Tapo Cloud : ${err instanceof Error ? err.message : 'synchronisation indisponible'}.`,
     };
   }
+}
+
+export interface TapoFirmwareProbeResult {
+  supported: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseDate: string;
+  releaseNote: string;
+  canInstall: boolean;
+  detail: string;
+  model?: string;
+}
+
+export interface TapoFirmwareProgressResult {
+  status: 'idle' | 'downloading' | 'upgrading' | 'complete' | 'error';
+  progressPercent: number | null;
+  detail: string;
+}
+
+function parsePassthroughResult(responseData: unknown): Record<string, unknown> {
+  let data = responseData;
+  if (typeof data === 'string') {
+    data = JSON.parse(data) as unknown;
+  }
+  if (!isRecord(data)) return {};
+  return data;
+}
+
+function extractResultPayload(parsed: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(parsed.result) ? parsed.result : parsed;
+}
+
+function normalizeVersionText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, 80);
+}
+
+function versionsDifferForUpgrade(currentVer: string, latestVer: string): boolean {
+  const cur = currentVer.trim().replace(/^v/i, '');
+  const lat = latestVer.trim().replace(/^v/i, '');
+  if (!lat) return false;
+  if (!cur) return true;
+  if (cur.toLowerCase() === lat.toLowerCase()) return false;
+  const curBase = cur.split(/\s+/)[0];
+  const latBase = lat.split(/\s+/)[0];
+  return curBase.toLowerCase() !== latBase.toLowerCase();
+}
+
+async function sendCloudDeviceRpc(
+  options: {
+    email: string;
+    password: string;
+    category: DeviceCategory;
+    externalId: string;
+    macAddress: string;
+    ipAddress: string;
+    deviceName: string;
+    model: string;
+  },
+  command: Record<string, unknown>
+): Promise<{ device: TapoCloudDevice; data: Record<string, unknown> }> {
+  let session = await loginAndFetchCloudSession(options.email, options.password);
+  let device = findMatchingCloudDevice(session.devices, options);
+  if (!device && session.fromCache) {
+    session = await loginAndFetchCloudSession(options.email, options.password, true);
+    device = findMatchingCloudDevice(session.devices, options);
+  }
+  if (!device) {
+    throw new Error('Appareil absent du compte TP-Link Tapo.');
+  }
+
+  const execute = async (url: string, targetDeviceId: string, token: string) => {
+    const response = await postCloudRequest(
+      url,
+      {
+        method: 'passthrough',
+        params: {
+          deviceId: targetDeviceId,
+          requestData: JSON.stringify(command),
+        },
+      },
+      token
+    );
+    const result = response.result;
+    if (!result || !('responseData' in result)) {
+      throw new Error('Réponse TP-Link incomplète.');
+    }
+    checkDeviceResponse(result.responseData);
+    return parsePassthroughResult(result.responseData);
+  };
+
+  try {
+    const data = await execute(device.appServerUrl, device.deviceId, session.token);
+    return { device, data };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const isTokenError = /(-20651|-20652|token)/i.test(msg);
+    const isOfflineError = /(-20571|device is offline)/i.test(msg);
+    if (isTokenError || (isOfflineError && session.fromCache)) {
+      invalidateCachedCloudSession(options.email, options.password);
+      session = await loginAndFetchCloudSession(options.email, options.password, true);
+      device = findMatchingCloudDevice(session.devices, options) ?? device;
+      const data = await execute(device.appServerUrl, device.deviceId, session.token);
+      return { device, data };
+    }
+    if (isOfflineError && device.appServerUrl.replace(/\/+$/, '') !== session.cloudUrl.replace(/\/+$/, '')) {
+      const data = await execute(session.cloudUrl, device.deviceId, session.token);
+      return { device, data };
+    }
+    throw err;
+  }
+}
+
+export async function checkTapoCloudFirmware(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+}): Promise<TapoFirmwareProbeResult> {
+  const session = await loginAndFetchCloudSession(options.email, options.password);
+  let device = findMatchingCloudDevice(session.devices, options);
+  if (!device && session.fromCache) {
+    const refreshed = await loginAndFetchCloudSession(options.email, options.password, true);
+    device = findMatchingCloudDevice(refreshed.devices, options);
+  }
+  if (!device) {
+    throw new Error('Appareil absent du compte TP-Link Tapo.');
+  }
+
+  let currentVersion = normalizeVersionText(device.fwVer);
+  const detectedHint = device.deviceType || device.deviceModel || options.model;
+  const isCamera = options.category === 'camera' || String(device.deviceType || '').toUpperCase().includes('CAM');
+  const preferTapo = isTapoProtocolDevice(detectedHint);
+
+  if (isCamera) {
+    try {
+      const infoResp = await sendCloudDeviceRpc(options, {
+        method: 'get',
+        device_info: { name: ['basic_info'] },
+      });
+      const resObj = extractResultPayload(infoResp.data);
+      const devInfo = isRecord(resObj.device_info) ? resObj.device_info : {};
+      const basic = isRecord(devInfo.basic_info) ? devInfo.basic_info : {};
+      const swVer = normalizeVersionText(basic.sw_version || basic.fw_ver);
+      if (swVer) currentVersion = swVer;
+    } catch {
+      // Keep fwVer from cloud list
+    }
+
+    const cameraChecks: Record<string, unknown>[] = [
+      { method: 'get', cloud_config: { name: ['check_fw_version', 'upgrade_info'] } },
+      { method: 'getFirmwareUpdateStatus', params: { firmware: {} } },
+    ];
+    for (const cmd of cameraChecks) {
+      try {
+        const fwResp = await sendCloudDeviceRpc(options, cmd);
+        const resObj = extractResultPayload(fwResp.data);
+        const cloudCfg = isRecord(resObj.cloud_config) ? resObj.cloud_config : {};
+        const upgradeInfo = isRecord(cloudCfg.upgrade_info)
+          ? cloudCfg.upgrade_info
+          : isRecord(resObj.firmware)
+            ? resObj.firmware
+            : resObj;
+        const latestVersion = normalizeVersionText(
+          upgradeInfo.version || upgradeInfo.fw_ver || upgradeInfo.latest_version || upgradeInfo.new_version
+        );
+        const releaseNote = typeof upgradeInfo.release_log === 'string'
+          ? upgradeInfo.release_log.trim().slice(0, 600)
+          : typeof upgradeInfo.release_note === 'string'
+            ? upgradeInfo.release_note.trim().slice(0, 600)
+            : '';
+        const releaseDate = normalizeVersionText(upgradeInfo.release_date);
+        const flagNeed = upgradeInfo.need_to_upgrade === true || upgradeInfo.need_to_upgrade === 1 || upgradeInfo.has_new_version === true;
+        const updateAvailable = flagNeed || versionsDifferForUpgrade(currentVersion, latestVersion);
+        return {
+          supported: true,
+          currentVersion,
+          latestVersion: latestVersion || currentVersion,
+          updateAvailable,
+          releaseDate,
+          releaseNote,
+          canInstall: updateAvailable,
+          model: device.deviceModel || device.deviceName,
+          detail: updateAvailable
+            ? `Nouveau firmware caméra disponible (${latestVersion || 'nouvelle version'}).`
+            : 'Firmware caméra à jour.',
+        };
+      } catch {
+        // Try next camera RPC format
+      }
+    }
+
+    return {
+      supported: false,
+      currentVersion,
+      latestVersion: currentVersion,
+      updateAvailable: false,
+      releaseDate: '',
+      releaseNote: '',
+      canInstall: false,
+      model: device.deviceModel || device.deviceName,
+      detail: currentVersion
+        ? `Version actuelle lue (${currentVersion}). Vérification de mise à jour non exposée par cette caméra.`
+        : 'Vérification de mise à jour non exposée par cette caméra Tapo.',
+    };
+  }
+
+  if (preferTapo) {
+    if (!currentVersion) {
+      try {
+        const infoResp = await sendCloudDeviceRpc(options, { method: 'get_device_info' });
+        const infoRes = extractResultPayload(infoResp.data);
+        currentVersion = normalizeVersionText(infoRes.fw_ver);
+      } catch {
+        // Keep empty if unavailable
+      }
+    }
+
+    const fwResp = await sendCloudDeviceRpc(options, { method: 'get_latest_fw' });
+    const fwRes = extractResultPayload(fwResp.data);
+    const latestVersion = normalizeVersionText(fwRes.fw_ver);
+    const releaseDate = normalizeVersionText(fwRes.release_date);
+    const releaseNote = typeof fwRes.release_note === 'string'
+      ? fwRes.release_note.trim().slice(0, 600)
+      : '';
+    const needFlag = fwRes.need_to_upgrade === true || fwRes.need_to_upgrade === 1;
+    const updateAvailable = needFlag || versionsDifferForUpgrade(currentVersion, latestVersion);
+
+    return {
+      supported: true,
+      currentVersion,
+      latestVersion: latestVersion || currentVersion,
+      updateAvailable,
+      releaseDate,
+      releaseNote,
+      canInstall: updateAvailable,
+      model: device.deviceModel || device.deviceName,
+      detail: updateAvailable
+        ? `Mise à jour disponible (${currentVersion || '?'} → ${latestVersion}).`
+        : 'Firmware à jour.',
+    };
+  }
+
+  if (!currentVersion) {
+    try {
+      const sysResp = await sendCloudDeviceRpc(options, { system: { get_sysinfo: {} } });
+      const sys = isRecord(sysResp.data.system) ? sysResp.data.system : {};
+      const info = isRecord(sys.get_sysinfo) ? sys.get_sysinfo : {};
+      currentVersion = normalizeVersionText(info.sw_ver);
+    } catch {
+      // Ignore optional sysinfo error
+    }
+  }
+
+  return {
+    supported: false,
+    currentVersion,
+    latestVersion: currentVersion,
+    updateAvailable: false,
+    releaseDate: '',
+    releaseNote: '',
+    canInstall: false,
+    model: device.deviceModel || device.deviceName,
+    detail: currentVersion
+      ? `Version actuelle : ${currentVersion}. Les mises à jour TP-Link Kasa s’installent depuis l’application Kasa/Tapo.`
+      : 'Les mises à jour TP-Link Kasa s’installent depuis l’application Kasa/Tapo.',
+  };
+}
+
+export async function installTapoCloudFirmware(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const isCamera = options.category === 'camera';
+  if (isCamera) {
+    const candidates: Record<string, unknown>[] = [
+      { method: 'do', cloud_config: { firmware_download: {} } },
+      { method: 'startFirmwareUpgrade', params: { cloud_config: {} } },
+    ];
+    let lastErr: unknown;
+    for (const cmd of candidates) {
+      try {
+        await sendCloudDeviceRpc(options, cmd);
+        return {
+          ok: true,
+          detail: 'Installation du firmware lancée sur la caméra Tapo. Elle redémarrera automatiquement.',
+        };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Impossible de déclencher la mise à jour de la caméra Tapo.');
+  }
+
+  await sendCloudDeviceRpc(options, { method: 'fw_download' });
+  return {
+    ok: true,
+    detail: 'Téléchargement et installation du firmware lancés via Tapo Cloud.',
+  };
+}
+
+export async function getTapoCloudFirmwareProgress(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+}): Promise<TapoFirmwareProgressResult> {
+  if (options.category === 'camera') {
+    const resp = await sendCloudDeviceRpc(options, {
+      method: 'get',
+      cloud_config: { name: ['upgrade_status'] },
+    });
+    const resObj = extractResultPayload(resp.data);
+    const cloudCfg = isRecord(resObj.cloud_config) ? resObj.cloud_config : {};
+    const st = isRecord(cloudCfg.upgrade_status) ? cloudCfg.upgrade_status : resObj;
+    const rawProgress = Number(st.download_progress ?? st.progress ?? NaN);
+    const progressPercent = Number.isFinite(rawProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+      : null;
+    const rawStatus = String(st.status ?? st.state ?? '').toLowerCase();
+    if (/fail|error/.test(rawStatus)) {
+      return { status: 'error', progressPercent, detail: 'Échec de la mise à jour caméra.' };
+    }
+    if (/complete|success|finish|idle|0/.test(rawStatus) && (progressPercent === 100 || rawStatus === 'complete' || rawStatus === 'success')) {
+      return { status: 'complete', progressPercent: 100, detail: 'Mise à jour caméra terminée.' };
+    }
+    return {
+      status: rawStatus.includes('upgrad') ? 'upgrading' : 'downloading',
+      progressPercent,
+      detail: progressPercent !== null
+        ? `Mise à jour caméra en cours (${progressPercent} %)`
+        : 'Mise à jour caméra en cours…',
+    };
+  }
+
+  const resp = await sendCloudDeviceRpc(options, { method: 'get_fw_download_state' });
+  const resObj = extractResultPayload(resp.data);
+  const rawStatus = Number(resObj.status ?? 0);
+  const rawProgress = Number(resObj.download_progress ?? NaN);
+  const progressPercent = Number.isFinite(rawProgress)
+    ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+    : null;
+
+  if (rawStatus < 0) {
+    return { status: 'error', progressPercent, detail: `Échec de la mise à jour firmware (code ${rawStatus}).` };
+  }
+  if (rawStatus === 1) {
+    return {
+      status: 'downloading',
+      progressPercent,
+      detail: progressPercent !== null
+        ? `Téléchargement du firmware (${progressPercent} %)`
+        : 'Téléchargement du firmware en cours…',
+    };
+  }
+  if (rawStatus === 2) {
+    return {
+      status: 'upgrading',
+      progressPercent: progressPercent ?? 90,
+      detail: 'Installation du firmware et redémarrage en cours…',
+    };
+  }
+  if (rawStatus === 3) {
+    return { status: 'complete', progressPercent: 100, detail: 'Firmware installé avec succès.' };
+  }
+  return { status: 'idle', progressPercent, detail: 'Aucune mise à jour en cours.' };
 }
 
 

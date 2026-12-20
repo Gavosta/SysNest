@@ -661,3 +661,85 @@ export interface TailscaleConnectionInfo {
   hostnameMismatch: boolean;
 }
 
+export interface DesktopSettings {
+  openAtLogin: boolean;
+  minimizeToTray: boolean;
+  startMinimized: boolean;
+}
+
+export interface SysNestDesktopBridge {
+  isDesktop: true;
+  getSettings: () => Promise<DesktopSettings>;
+  updateSettings: (patch: Partial<DesktopSettings>) => Promise<DesktopSettings>;
+  hideToTray: () => Promise<void>;
+  quitApp: () => Promise<void>;
+  onSettingsChanged: (listener: (settings: DesktopSettings) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    sysnestDesktop?: SysNestDesktopBridge;
+  }
+}
+
+export type FirmwareStatus =
+  | 'up_to_date'
+  | 'update_available'
+  | 'updating'
+  | 'updated'
+  | 'unsupported'
+  | 'unreachable'
+  | 'error';
+
+export type FirmwareSource =
+  | 'tapo_cloud'
+  | 'tapo_local'
+  | 'tapo_camera'
+  | 'home_assistant'
+  | 'alexa'
+  | 'none';
+
+export interface DeviceFirmwareInfo {
+  deviceId: number;
+  deviceName: string;
+  brand: DeviceBrand;
+  category: DeviceCategory;
+  room: string;
+  model: string;
+  ipAddress: string;
+  macAddress: string;
+  deviceStatus: DeviceStatus;
+  status: FirmwareStatus;
+  currentVersion: string;
+  latestVersion: string;
+  releaseDate: string;
+  releaseNote: string;
+  canInstall: boolean;
+  progressPercent: number | null;
+  source: FirmwareSource;
+  detail: string;
+  haEntityId?: string;
+  checkedAt: string;
+}
+
+export interface FirmwareScanResult {
+  checkedAt: string | null;
+  totalDevices: number;
+  updatesAvailable: number;
+  upToDate: number;
+  updating: number;
+  unsupported: number;
+  errors: number;
+  items: DeviceFirmwareInfo[];
+}
+
+export interface FirmwareInstallResult {
+  ok: boolean;
+  deviceId: number;
+  status: FirmwareStatus;
+  progressPercent: number | null;
+  detail: string;
+  item?: DeviceFirmwareInfo;
+  updatedAt: string;
+}
+

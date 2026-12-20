@@ -33,6 +33,7 @@ interface TapoLocalDeviceClient {
   setHSL: (hue: number, sat: number, lum: number) => Promise<void>;
   getDeviceInfo: () => Promise<Record<string, unknown>>;
   getEnergyUsage: () => Promise<Record<string, unknown>>;
+  rawSend?: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
   close?: () => void;
 }
 
@@ -175,6 +176,7 @@ function createKlapClient(
     },
     getDeviceInfo: async () => send({ method: 'get_device_info' }),
     getEnergyUsage: async () => send({ method: 'get_energy_usage' }),
+    rawSend: send,
     close: () => { agent?.destroy(); },
   };
 }
@@ -2068,6 +2070,269 @@ export async function controlTapoLocalCameraPrivacy(
     if (code !== 0) {
       throw new Error(`La caméra Tapo a refusé le changement de mode privé (code ${code}).`);
     }
+  }
+}
+
+export interface LocalTapoFirmwareCheckResult {
+  supported: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseDate: string;
+  releaseNote: string;
+  canInstall: boolean;
+  detail: string;
+  model?: string;
+  source: 'tapo_local' | 'tapo_camera';
+}
+
+export async function checkTapoLocalFirmware(opts: {
+  ipAddress: string;
+  category: DeviceCategory;
+  tapoEmail: string;
+  tapoPassword: string;
+}): Promise<LocalTapoFirmwareCheckResult> {
+  if (!isUsableLanIpv4(opts.ipAddress)) {
+    throw new Error('Adresse IP locale indisponible.');
+  }
+  if (!opts.tapoPassword) {
+    throw new Error('Identifiants TP-Link Tapo requis pour vérifier ce firmware localement.');
+  }
+
+  if (opts.category === 'camera') {
+    const session = await loginTapoCameraHttps(opts.ipAddress, opts.tapoPassword);
+    let currentVersion = '';
+    let model = '';
+    try {
+      const infoResp = await sendTapoCameraCommand(opts.ipAddress, session, {
+        method: 'get',
+        device_info: { name: ['basic_info'] },
+      });
+      const resObj = isRecord(infoResp.result) ? infoResp.result : infoResp;
+      const devInfo = isRecord(resObj.device_info) ? resObj.device_info : {};
+      const basic = isRecord(devInfo.basic_info) ? devInfo.basic_info : {};
+      if (typeof basic.sw_version === 'string') currentVersion = basic.sw_version.trim();
+      if (typeof basic.device_model === 'string') model = basic.device_model.trim();
+    } catch {
+      // Optional device info query
+    }
+
+    const fwResp = await sendTapoCameraCommand(opts.ipAddress, session, {
+      method: 'get',
+      cloud_config: { name: ['check_fw_version', 'upgrade_info'] },
+    }).catch(() => ({} as Record<string, unknown>));
+    const resObj = isRecord(fwResp.result) ? fwResp.result : fwResp;
+    const cloudCfg = isRecord(resObj.cloud_config) ? resObj.cloud_config : {};
+    const upgradeInfo = isRecord(cloudCfg.upgrade_info) ? cloudCfg.upgrade_info : {};
+    const latestVersion = typeof upgradeInfo.version === 'string'
+      ? upgradeInfo.version.trim()
+      : typeof upgradeInfo.fw_ver === 'string'
+        ? upgradeInfo.fw_ver.trim()
+        : '';
+    const releaseDate = typeof upgradeInfo.release_date === 'string' ? upgradeInfo.release_date.trim() : '';
+    const releaseNote = typeof upgradeInfo.release_log === 'string'
+      ? upgradeInfo.release_log.trim().slice(0, 600)
+      : '';
+    const needFlag = upgradeInfo.need_to_upgrade === true || upgradeInfo.need_to_upgrade === 1;
+    const updateAvailable = Boolean(
+      needFlag || (latestVersion && currentVersion && latestVersion.split(/\s+/)[0] !== currentVersion.split(/\s+/)[0])
+    );
+
+    if (!latestVersion && !needFlag && Number(fwResp.error_code ?? 0) !== 0) {
+      return {
+        supported: false,
+        currentVersion,
+        latestVersion: currentVersion,
+        updateAvailable: false,
+        releaseDate: '',
+        releaseNote: '',
+        canInstall: false,
+        model,
+        source: 'tapo_camera',
+        detail: currentVersion
+          ? `Version actuelle lue en local (${currentVersion}). Vérification distante non exposée.`
+          : 'La caméra n’a pas exposé son statut de mise à jour en local.',
+      };
+    }
+
+    return {
+      supported: true,
+      currentVersion,
+      latestVersion: latestVersion || currentVersion,
+      updateAvailable,
+      releaseDate,
+      releaseNote,
+      canInstall: updateAvailable,
+      model,
+      source: 'tapo_camera',
+      detail: updateAvailable
+        ? `Nouveau firmware caméra disponible (${latestVersion || 'nouvelle version'}).`
+        : 'Firmware caméra à jour.',
+    };
+  }
+
+  const client = await loginTapoLocalStrict(opts.tapoEmail, opts.tapoPassword, opts.ipAddress);
+  try {
+    const info = await client.getDeviceInfo();
+    const currentVersion = typeof info.fw_ver === 'string' ? info.fw_ver.trim() : '';
+    const model = typeof info.model === 'string' ? info.model.trim() : '';
+    if (!client.rawSend) {
+      return {
+        supported: false,
+        currentVersion,
+        latestVersion: currentVersion,
+        updateAvailable: false,
+        releaseDate: '',
+        releaseNote: '',
+        canInstall: false,
+        model,
+        source: 'tapo_local',
+        detail: currentVersion
+          ? `Version actuelle : ${currentVersion}. Transport KLAP requis pour vérifier la dernière version.`
+          : 'Transport KLAP requis pour vérifier la dernière version.',
+      };
+    }
+    const fw = await client.rawSend({ method: 'get_latest_fw' });
+    const latestVersion = typeof fw.fw_ver === 'string' ? fw.fw_ver.trim() : '';
+    const releaseDate = typeof fw.release_date === 'string' ? fw.release_date.trim() : '';
+    const releaseNote = typeof fw.release_note === 'string' ? fw.release_note.trim().slice(0, 600) : '';
+    const needFlag = fw.need_to_upgrade === true || fw.need_to_upgrade === 1;
+    const updateAvailable = Boolean(
+      needFlag || (latestVersion && currentVersion && latestVersion.split(/\s+/)[0] !== currentVersion.split(/\s+/)[0])
+    );
+
+    return {
+      supported: true,
+      currentVersion,
+      latestVersion: latestVersion || currentVersion,
+      updateAvailable,
+      releaseDate,
+      releaseNote,
+      canInstall: updateAvailable,
+      model,
+      source: 'tapo_local',
+      detail: updateAvailable
+        ? `Mise à jour disponible (${currentVersion || '?'} → ${latestVersion}).`
+        : 'Firmware à jour.',
+    };
+  } finally {
+    client.close?.();
+  }
+}
+
+export async function installTapoLocalFirmware(opts: {
+  ipAddress: string;
+  category: DeviceCategory;
+  tapoEmail: string;
+  tapoPassword: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  if (!isUsableLanIpv4(opts.ipAddress) || !opts.tapoPassword) {
+    throw new Error('Adresse IP locale et mot de passe Tapo requis.');
+  }
+
+  if (opts.category === 'camera') {
+    const session = await loginTapoCameraHttps(opts.ipAddress, opts.tapoPassword);
+    const resp = await sendTapoCameraCommand(opts.ipAddress, session, {
+      method: 'do',
+      cloud_config: { firmware_download: {} },
+    });
+    if (Number(resp.error_code ?? 0) !== 0) {
+      throw new Error(`La caméra Tapo a refusé la mise à jour (code ${Number(resp.error_code)}).`);
+    }
+    return {
+      ok: true,
+      detail: 'Téléchargement et installation du firmware lancés sur la caméra Tapo.',
+    };
+  }
+
+  const client = await loginTapoLocalStrict(opts.tapoEmail, opts.tapoPassword, opts.ipAddress);
+  try {
+    if (!client.rawSend) {
+      throw new Error('Ce protocole local ne permet pas de lancer fw_download.');
+    }
+    await client.rawSend({ method: 'fw_download' });
+    return {
+      ok: true,
+      detail: 'Téléchargement et installation du firmware lancés en local sur l’appareil Tapo.',
+    };
+  } finally {
+    client.close?.();
+  }
+}
+
+export async function getTapoLocalFirmwareProgress(opts: {
+  ipAddress: string;
+  category: DeviceCategory;
+  tapoEmail: string;
+  tapoPassword: string;
+}): Promise<{
+  status: 'idle' | 'downloading' | 'upgrading' | 'complete' | 'error';
+  progressPercent: number | null;
+  detail: string;
+}> {
+  if (opts.category === 'camera') {
+    const session = await loginTapoCameraHttps(opts.ipAddress, opts.tapoPassword);
+    const resp = await sendTapoCameraCommand(opts.ipAddress, session, {
+      method: 'get',
+      cloud_config: { name: ['upgrade_status'] },
+    });
+    const resObj = isRecord(resp.result) ? resp.result : resp;
+    const cloudCfg = isRecord(resObj.cloud_config) ? resObj.cloud_config : {};
+    const st = isRecord(cloudCfg.upgrade_status) ? cloudCfg.upgrade_status : {};
+    const rawProgress = Number(st.download_progress ?? st.progress ?? NaN);
+    const progressPercent = Number.isFinite(rawProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+      : null;
+    const rawStatus = String(st.status ?? st.state ?? '').toLowerCase();
+    if (/fail|error/.test(rawStatus)) {
+      return { status: 'error', progressPercent, detail: 'Échec de la mise à jour caméra.' };
+    }
+    if (/complete|success/.test(rawStatus) || progressPercent === 100) {
+      return { status: 'complete', progressPercent: 100, detail: 'Mise à jour caméra terminée.' };
+    }
+    return {
+      status: rawStatus.includes('upgrad') ? 'upgrading' : 'downloading',
+      progressPercent,
+      detail: progressPercent !== null
+        ? `Mise à jour caméra en cours (${progressPercent} %)`
+        : 'Mise à jour caméra en cours…',
+    };
+  }
+
+  const client = await loginTapoLocalStrict(opts.tapoEmail, opts.tapoPassword, opts.ipAddress);
+  try {
+    if (!client.rawSend) {
+      return { status: 'idle', progressPercent: null, detail: 'Suivi local indisponible.' };
+    }
+    const res = await client.rawSend({ method: 'get_fw_download_state' });
+    const rawStatus = Number(res.status ?? 0);
+    const rawProgress = Number(res.download_progress ?? NaN);
+    const progressPercent = Number.isFinite(rawProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+      : null;
+    if (rawStatus < 0) {
+      return { status: 'error', progressPercent, detail: `Échec firmware (code ${rawStatus}).` };
+    }
+    if (rawStatus === 1) {
+      return {
+        status: 'downloading',
+        progressPercent,
+        detail: progressPercent !== null ? `Téléchargement (${progressPercent} %)` : 'Téléchargement en cours…',
+      };
+    }
+    if (rawStatus === 2) {
+      return {
+        status: 'upgrading',
+        progressPercent: progressPercent ?? 90,
+        detail: 'Installation et redémarrage en cours…',
+      };
+    }
+    if (rawStatus === 3) {
+      return { status: 'complete', progressPercent: 100, detail: 'Firmware installé avec succès.' };
+    }
+    return { status: 'idle', progressPercent, detail: 'Aucune mise à jour en cours.' };
+  } finally {
+    client.close?.();
   }
 }
 

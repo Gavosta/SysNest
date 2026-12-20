@@ -42,6 +42,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatBytes, formatUptime } from '../lib/api';
 import { TelevisionsWidget } from './TelevisionsWidget';
+import { TapoHomeBoard } from './TapoHomeBoard';
 import {
   createHomeWidget,
   createHomeWidgetInstanceId,
@@ -64,12 +65,13 @@ import type {
   HomeDevice,
   IntegrationsStatus,
   PlayOnMonitoring,
+  SmartAction,
   StreamBridgeIntegrationStatus,
   StreamBridgeUsage,
   WifiTrafficSummary,
 } from '../types';
 
-type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users' | 'phone';
+type DestinationTab = 'analytics' | 'domotics' | 'cameras' | 'streaming' | 'containers' | 'tailscale' | 'users' | 'phone' | 'smart' | 'firmware';
 
 interface HomeDashboardViewProps {
   token: string;
@@ -78,6 +80,8 @@ interface HomeDashboardViewProps {
   analytics: DashboardAnalytics | null;
   devices: HomeDevice[];
   deviceGroups?: DeviceGroupSummary[];
+  smartActions?: SmartAction[];
+  firmwareUpdatesCount?: number;
   integrations: IntegrationsStatus | null;
   logs: ActivityLog[];
   containers: ContainerMonitor[];
@@ -598,6 +602,8 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   analytics,
   devices,
   deviceGroups = [],
+  smartActions = [],
+  firmwareUpdatesCount = 0,
   integrations,
   logs,
   containers,
@@ -608,6 +614,23 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   onControlDeviceGroup,
   onNavigate,
 }) => {
+  const modeStorageKey = `sysnest.home.mode.v1.${userId}`;
+  const [dashboardMode, setDashboardMode] = useState<'maison' | 'widgets'>(() => {
+    try {
+      const saved = window.localStorage.getItem(modeStorageKey);
+      return saved === 'widgets' ? 'widgets' : 'maison';
+    } catch {
+      return 'maison';
+    }
+  });
+  const setDashboardModePersist = useCallback((mode: 'maison' | 'widgets') => {
+    setDashboardMode(mode);
+    try {
+      window.localStorage.setItem(modeStorageKey, mode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [modeStorageKey]);
   const storageKey = `sysnest.home.widgets.v2.${userId}`;
   const [widgets, setWidgets] = useState<HomeWidgetInstance[]>(() => readHomeWidgetLayout(userId, isAdmin));
   const [widgetToAdd, setWidgetToAdd] = useState('');
@@ -950,6 +973,7 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
       .map((camera) => camera.id)
   );
   const shouldRefreshCameraSnapshots =
+    dashboardMode === 'widgets' &&
     enabledWidgetIds.has('cameras') &&
     cameras.slice(0, 4).some((camera) => !camera.privacyMode && !dashboardMjpegCameraIds.has(camera.id));
 
@@ -1031,6 +1055,23 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
     );
   });
 
+  if (dashboardMode === 'maison') {
+    return (
+      <TapoHomeBoard
+        token={token}
+        userId={userId}
+        devices={devices}
+        deviceGroups={deviceGroups}
+        smartActions={smartActions}
+        firmwareUpdatesCount={firmwareUpdatesCount}
+        onUpdateDevice={onUpdateDevice}
+        onControlDeviceGroup={onControlDeviceGroup}
+        onNavigate={onNavigate}
+        onSwitchToWidgets={() => setDashboardModePersist('widgets')}
+      />
+    );
+  }
+
   return (
     <div className="space-y-5">
       <section className="relative overflow-hidden rounded-3xl border border-slate-200 bg-white/80 p-4 shadow-xl backdrop-blur-xl dark:border-white/10 dark:bg-gradient-to-br dark:from-[#17243a]/95 dark:via-[#111b2d]/95 dark:to-[#101727]/95 sm:p-6">
@@ -1072,6 +1113,14 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                 </button>
               </>
             )}
+            <button
+              type="button"
+              onClick={() => setDashboardModePersist('maison')}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white/70 px-3.5 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-white dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10"
+            >
+              <Home className="h-3.5 w-3.5" />
+              Ma maison
+            </button>
             <button type="button" onClick={() => setCustomizing((value) => !value)} aria-pressed={customizing} className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${customizing ? 'border-violet-400/40 bg-violet-500/15 text-violet-700 dark:text-violet-200' : 'border-slate-300 bg-white/70 text-slate-700 hover:bg-white dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10'}`}>
               {customizing ? <X className="h-3.5 w-3.5" /> : <Settings2 className="h-3.5 w-3.5" />}
               {customizing ? 'Terminer' : 'Personnaliser'}
