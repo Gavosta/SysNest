@@ -463,19 +463,28 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
       setBrightnessDraft(Math.max(1, Math.min(100, activeDevice.brightness || 80)));
       setColorTempDraft(Math.max(2500, Math.min(6500, activeDevice.colorTemp || 3500)));
       if (activeDevice.colorHex) {
+        setColorMode('color');
         setHueDraft(hexToHue(activeDevice.colorHex));
+      } else {
+        setColorMode('white');
       }
     } else if (activeGroup) {
-      const firstBulb = activeGroupMembers.find((d) => d.category === 'bulb') || activeGroupMembers[0];
-      if (firstBulb) {
-        setBrightnessDraft(Math.max(1, Math.min(100, firstBulb.brightness || 80)));
-        setColorTempDraft(Math.max(2500, Math.min(6500, firstBulb.colorTemp || 3500)));
-        if (firstBulb.colorHex) {
-          setHueDraft(hexToHue(firstBulb.colorHex));
+      const targetBulb =
+        activeGroupMembers.find((d) => d.category === 'bulb' && d.isOn) ||
+        activeGroupMembers.find((d) => d.category === 'bulb') ||
+        activeGroupMembers[0];
+      if (targetBulb) {
+        setBrightnessDraft(Math.max(1, Math.min(100, targetBulb.brightness || 80)));
+        setColorTempDraft(Math.max(2500, Math.min(6500, targetBulb.colorTemp || 3500)));
+        if (targetBulb.colorHex) {
+          setColorMode('color');
+          setHueDraft(hexToHue(targetBulb.colorHex));
+        } else {
+          setColorMode('white');
         }
       }
     }
-  }, [detailTarget, activeDevice?.id, activeGroup?.id]);
+  }, [detailTarget, activeDevice?.id, activeDevice?.brightness, activeDevice?.colorTemp, activeDevice?.colorHex, activeGroup?.id]);
 
   const releaseCameraStreams = useCallback(() => {
     const tabSid = streamSidRef.current;
@@ -1145,6 +1154,14 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 {activeGroupMembers.map((member) => {
                   const offline = member.status === 'offline';
+                  const isBulb = member.category === 'bulb';
+                  const dotColor = member.colorHex
+                    ? member.colorHex
+                    : member.isOn && !offline
+                      ? member.colorTemp && member.colorTemp < 3600
+                        ? '#fde68a'
+                        : '#e0f2fe'
+                      : 'transparent';
                   return (
                     <div
                       key={member.id}
@@ -1152,11 +1169,24 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
                       className="flex cursor-pointer flex-col justify-between gap-3 rounded-2xl bg-slate-50 p-3.5 transition hover:bg-slate-100 dark:bg-slate-800/60 dark:hover:bg-slate-800"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        {member.category === 'plug' ? (
-                          <PlugGlyph active={member.isOn} offline={offline} />
-                        ) : (
-                          <GroupLightsGlyph active={member.isOn && !offline} count={3} />
-                        )}
+                        <div className="flex items-center gap-2">
+                          {member.category === 'plug' ? (
+                            <PlugGlyph active={member.isOn} offline={offline} />
+                          ) : (
+                            <GroupLightsGlyph active={member.isOn && !offline} count={3} />
+                          )}
+                          {isBulb && !offline && (
+                            <div className="flex flex-col items-start gap-0.5">
+                              <span
+                                className="h-2.5 w-2.5 rounded-full border border-slate-300/60 dark:border-white/20"
+                                style={{ backgroundColor: dotColor }}
+                              />
+                              <span className="font-mono text-[11px] font-medium tabular-nums text-slate-600 dark:text-slate-300">
+                                {Math.max(1, Math.min(100, member.brightness || 100))}%
+                              </span>
+                            </div>
+                          )}
+                        </div>
                         {offline ? (
                           <span className="text-[11px] font-semibold text-amber-500">Hors ligne</span>
                         ) : (

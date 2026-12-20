@@ -13,6 +13,7 @@ import type { DeviceBrand, DeviceCategory, DeviceSource } from '../src/types.ts'
 import {
   controlTapoCloudCameraPrivacy,
   controlTapoCloudDevice,
+  getTapoCloudDeviceState,
   hsvToHex,
   listTapoCloudDevices,
   listTapoCloudWithRoomsAndGroups,
@@ -330,6 +331,7 @@ export interface DiscoveredHardware {
   protocol?: string;
   confidence?: 'high' | 'medium' | 'low';
   ports?: number[];
+  hasLiveState?: boolean;
 }
 
 export interface LocalSubnetInfo {
@@ -2484,8 +2486,9 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
     let privacyMode = false;
     let signalDbm = -48;
     let resolvedIp = localIp || 'Tapo Cloud';
+    let hasLiveState = false;
 
-    // Try reading live local KLAP telemetry if reachable on LAN
+    // 1. Try reading live local KLAP telemetry if reachable on LAN
     if (!isCamera && !isSensor && localIp && !isCloudSandbox) {
       try {
         const localDev = await Promise.race([
@@ -2494,10 +2497,11 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
         ]);
         const info = await localDev.getDeviceInfo() as unknown as Record<string, unknown>;
         isOn = Boolean(info.device_on);
+        hasLiveState = true;
         signalDbm = Number(info.rssi || -48);
         resolvedIp = typeof info.ip === 'string' && info.ip ? info.ip : localIp;
         if (typeof info.brightness === 'number') {
-          brightness = Number(info.brightness);
+          brightness = Math.max(1, Math.min(100, Math.round(Number(info.brightness))));
         }
         if (typeof info.color_temp === 'number' && info.color_temp >= 2200) {
           colorTemp = Number(info.color_temp);
@@ -2522,16 +2526,55 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
       }
     }
 
+    // 2. Fallback: read real live power/brightness/color from Tapo Cloud passthrough
+    const category: DeviceCategory = isCamera ? 'camera' : isBulb ? 'bulb' : isSensor ? 'sensor' : 'plug';
+    if (!hasLiveState && !isCamera && !isSensor && d.status === 1) {
+      try {
+        const cloudState = await Promise.race([
+          getTapoCloudDeviceState({
+            email,
+            password,
+            category,
+            externalId: d.deviceId,
+            macAddress: mac,
+            ipAddress: localIp,
+            deviceName: d.alias || model,
+            model,
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
+        ]);
+        if (cloudState) {
+          hasLiveState = true;
+          isOn = cloudState.isOn;
+          if (typeof cloudState.brightness === 'number') brightness = cloudState.brightness;
+          if (typeof cloudState.colorTemp === 'number') colorTemp = cloudState.colorTemp;
+          if (cloudState.colorHex) {
+            colorHex = cloudState.colorHex;
+            hue = cloudState.hue ?? null;
+            saturation = cloudState.saturation ?? null;
+          } else if (typeof cloudState.colorTemp === 'number') {
+            colorHex = '';
+            hue = null;
+            saturation = null;
+          }
+          if (typeof cloudState.signalDbm === 'number') signalDbm = cloudState.signalDbm;
+          if (cloudState.ip) resolvedIp = cloudState.ip;
+        }
+      } catch {
+        // Leave existing DB state intact when cloud passthrough isn't available
+      }
+    }
+
     if (isCamera && localIp && !isCloudSandbox) {
       const localPrivacy = await readTapoLocalCameraPrivacy(localIp, password);
       if (typeof localPrivacy === 'boolean') {
         privacyMode = localPrivacy;
+        hasLiveState = true;
         if (localPrivacy) isOn = false;
       }
     }
 
     const brand: DeviceBrand = isCamera ? 'camera' : 'tapo';
-    const category: DeviceCategory = isCamera ? 'camera' : isBulb ? 'bulb' : isSensor ? 'sensor' : 'plug';
 
     const alias = typeof d.alias === 'string' ? decodeTapoAlias(d.alias.trim()) : '';
     const syncedRoom = cloudSnapshot.roomsByDeviceId[d.deviceId] || d.roomName?.trim() || 'Compte Tapo';
@@ -2561,6 +2604,7 @@ export async function syncTapoCloudDevices(email: string, password: string): Pro
       source: 'tapo_cloud',
       externalId: d.deviceId,
       model,
+      hasLiveState,
     });
   }
 

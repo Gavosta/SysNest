@@ -1547,4 +1547,94 @@ export async function getTapoCloudFirmwareProgress(options: {
   return { status: 'idle', progressPercent, detail: 'Aucune mise à jour en cours.' };
 }
 
+export interface TapoCloudLiveState {
+  isOn: boolean;
+  brightness?: number;
+  colorTemp?: number;
+  hue?: number | null;
+  saturation?: number | null;
+  colorHex?: string;
+  signalDbm?: number;
+  ip?: string;
+}
 
+export async function getTapoCloudDeviceState(options: {
+  email: string;
+  password: string;
+  category: DeviceCategory;
+  externalId: string;
+  macAddress: string;
+  ipAddress: string;
+  deviceName: string;
+  model: string;
+}): Promise<TapoCloudLiveState | null> {
+  if (options.category === 'camera' || options.category === 'sensor' || options.category === 'router') {
+    return null;
+  }
+  const preferTapo = isTapoProtocolDevice(options.model);
+  const commands: Array<{ isTapo: boolean; cmd: Record<string, unknown> }> = preferTapo
+    ? [
+        { isTapo: true, cmd: { method: 'get_device_info' } },
+        { isTapo: false, cmd: { system: { get_sysinfo: {} } } },
+      ]
+    : [
+        { isTapo: false, cmd: { system: { get_sysinfo: {} } } },
+        { isTapo: true, cmd: { method: 'get_device_info' } },
+      ];
+
+  for (const entry of commands) {
+    try {
+      const resp = await sendCloudDeviceRpc(options, entry.cmd);
+      const raw = extractResultPayload(resp.data);
+      const info = entry.isTapo
+        ? raw
+        : isRecord(raw.system) && isRecord(raw.system.get_sysinfo)
+          ? raw.system.get_sysinfo
+          : isRecord(raw.get_sysinfo)
+            ? raw.get_sysinfo
+            : raw;
+
+      const lightState = isRecord(info.light_state) ? info.light_state : null;
+      const isOn =
+        typeof info.device_on === 'boolean'
+          ? info.device_on
+          : typeof info.relay_state === 'number'
+            ? info.relay_state === 1
+            : lightState && typeof lightState.on_off === 'number'
+              ? lightState.on_off === 1
+              : undefined;
+
+      if (typeof isOn !== 'boolean') continue;
+
+      const src = lightState ?? info;
+      const rawBrightness = Number(src.brightness ?? NaN);
+      const brightness = Number.isFinite(rawBrightness)
+        ? Math.max(1, Math.min(100, Math.round(rawBrightness)))
+        : undefined;
+
+      const rawColorTemp = Number(src.color_temp ?? NaN);
+      const hasColorTemp = Number.isFinite(rawColorTemp) && rawColorTemp >= 2200 && rawColorTemp <= 7000;
+      const colorTemp = hasColorTemp ? Math.round(rawColorTemp) : undefined;
+
+      const rawHue = Number(src.hue ?? NaN);
+      const rawSat = Number(src.saturation ?? NaN);
+      const inColorMode =
+        Number.isFinite(rawHue) &&
+        Number.isFinite(rawSat) &&
+        (!Number.isFinite(rawColorTemp) || rawColorTemp === 0);
+
+      const hue = inColorMode ? ((Math.round(rawHue) % 360) + 360) % 360 : null;
+      const saturation = inColorMode ? Math.max(0, Math.min(100, Math.round(rawSat))) : null;
+      const colorHex = inColorMode && hue !== null && saturation !== null ? hsvToHex(hue, saturation, 100) : '';
+
+      const rawRssi = Number(info.rssi ?? NaN);
+      const signalDbm = Number.isFinite(rawRssi) && rawRssi < 0 ? Math.round(rawRssi) : undefined;
+      const ip = typeof info.ip === 'string' && info.ip.trim() ? info.ip.trim() : undefined;
+
+      return { isOn, brightness, colorTemp, hue, saturation, colorHex, signalDbm, ip };
+    } catch {
+      // Try next protocol variant
+    }
+  }
+  return null;
+}

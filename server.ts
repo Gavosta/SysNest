@@ -760,16 +760,19 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
         const mergedGroups = nextGroups.length > 0
           ? JSON.stringify(Array.from(new Set(nextGroups)))
           : String(existing.groups_json || '[]');
+        const keepExistingState = dev.hasLiveState === false;
         db.prepare(`
           UPDATE devices
           SET name = ?, brand = ?, category = ?, room = ?,
               ip_address = CASE WHEN ? IN ('', 'Tapo Cloud') THEN ip_address ELSE ? END,
               mac_address = ?, status = 'online',
-              is_on = ?, power_watts = ?, brightness = ?,
-              color_temp = COALESCE(?, color_temp),
-              color_hex = CASE WHEN ? != '' THEN ? ELSE color_hex END,
-              hue = COALESCE(?, hue),
-              saturation = COALESCE(?, saturation),
+              is_on = CASE WHEN ? = 1 THEN is_on ELSE ? END,
+              power_watts = CASE WHEN ? = 1 THEN power_watts ELSE ? END,
+              brightness = CASE WHEN ? = 1 THEN brightness ELSE ? END,
+              color_temp = CASE WHEN ? = 1 THEN color_temp ELSE COALESCE(?, color_temp) END,
+              color_hex = CASE WHEN ? = 1 THEN color_hex ELSE ? END,
+              hue = CASE WHEN ? = 1 THEN hue ELSE ? END,
+              saturation = CASE WHEN ? = 1 THEN saturation ELSE ? END,
               privacy_mode = COALESCE(?, privacy_mode),
               groups_json = ?,
               signal_dbm = ?, wifi_band = ?,
@@ -786,13 +789,19 @@ function upsertDiscoveredHardware(items: DiscoveredHardware[]): { addedCount: nu
           dev.ipAddress,
           dev.ipAddress,
           normMac,
+          keepExistingState ? 1 : 0,
           dev.isOn ? 1 : 0,
+          keepExistingState ? 1 : 0,
           dev.powerWatts,
+          keepExistingState ? 1 : 0,
           dev.brightness,
+          keepExistingState ? 1 : 0,
           typeof dev.colorTemp === 'number' ? dev.colorTemp : null,
+          keepExistingState ? 1 : 0,
           dev.colorHex || '',
-          dev.colorHex || '',
+          keepExistingState ? 1 : 0,
           typeof dev.hue === 'number' ? dev.hue : null,
+          keepExistingState ? 1 : 0,
           typeof dev.saturation === 'number' ? dev.saturation : null,
           typeof dev.privacyMode === 'boolean' ? (dev.privacyMode ? 1 : 0) : null,
           mergedGroups,
@@ -4378,13 +4387,19 @@ app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRe
 
     const camerasFound = syncRes.devices.filter((d) => d.brand === 'camera').length;
     const tapoFound = syncRes.devices.filter((d) => d.brand === 'tapo').length;
+    const liveStatesSynced = syncRes.devices.filter((d) => d.hasLiveState).length;
+    const routinesCheck = await listTapoCloudSmartActions(email, password).catch(() => ({
+      supported: false,
+      items: [],
+      detail: 'TP-Link Cloud n’expose pas les routines/raccourcis privés de l’application Tapo.',
+    }));
 
     broadcastEvent('devices:reload', { tapoSynced: syncRes.devices.length, groupsSynced: syncRes.groups.length });
     logActivity(
       req.user!.username,
       req.user!.clientPlatform,
       'Domotique',
-      `Synchronisation TP-Link Tapo réussie : ${syncRes.devices.length} appareil(s), ${syncRes.groups.length} groupe(s)/pièce(s) (${tapoFound} prises/ampoules/capteurs, ${camerasFound} caméras).`
+      `Synchronisation TP-Link Tapo réussie : ${syncRes.devices.length} appareil(s) (${liveStatesSynced} état(s) en direct), ${syncRes.groups.length} groupe(s)/pièce(s) (${tapoFound} prises/ampoules/capteurs, ${camerasFound} caméras).`
     );
 
     res.json({
@@ -4392,9 +4407,13 @@ app.post('/api/integrations/tapo/sync', requireAuth, async (req: AuthenticatedRe
       syncedCount: syncRes.devices.length,
       addedCount,
       updatedCount,
+      liveStatesSynced,
       tapoFound,
       camerasFound,
       groupsCount: syncRes.groups.length,
+      smartActionsSupported: routinesCheck.supported,
+      smartActionsCount: routinesCheck.items.length,
+      smartActionsDetail: routinesCheck.detail,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Échec de connexion au compte TP-Link Tapo.';
