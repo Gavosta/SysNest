@@ -283,7 +283,20 @@ async function probeSingleDeviceFirmware(
     };
   }
 
-  // 3. Tapo / TP-Link devices & Tapo cameras
+  // 2b. Routers / ISP gateways (managed via router web interface, not Tapo Cloud)
+  if (row.category === 'router') {
+    const gatewayHint = isUsableLanIpv4(row.ip_address)
+      ? `http://${row.ip_address}`
+      : 'l’interface web du routeur';
+    return {
+      ...base,
+      status: 'unsupported',
+      source: 'none',
+      detail: `Passerelle / routeur réseau : vérifiez les mises à jour directement depuis ${gatewayHint}.`,
+    };
+  }
+
+  // 3. Tapo / TP-Link smart home devices & Tapo cameras
   const isTapoLike =
     row.brand === 'tapo' ||
     row.brand === 'tplink' ||
@@ -357,7 +370,17 @@ async function probeSingleDeviceFirmware(
         detail: cloud.detail,
       };
     } catch (cloudErr) {
-      const cloudMsg = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
+      const cloudMsg = (cloudErr instanceof Error ? cloudErr.message : String(cloudErr)).trim();
+      const cleanedMsg = (cloudMsg || localError || 'erreur inconnue').replace(/\.+$/, '');
+      const isAbsentFromCloud = /absent du compte/i.test(cloudMsg);
+      if (isAbsentFromCloud && row.source !== 'tapo_cloud') {
+        return {
+          ...base,
+          status: 'unsupported',
+          source: 'none',
+          detail: 'Appareil détecté sur le réseau local mais non associé à votre compte TP-Link Tapo (mise à jour via le fabricant).',
+        };
+      }
       const isOffline = /(-20571|offline|timeout|délai|econnrefused|ehostunreach)/i.test(`${localError} ${cloudMsg}`);
       return {
         ...base,
@@ -365,7 +388,7 @@ async function probeSingleDeviceFirmware(
         source: 'tapo_cloud',
         detail: isOffline
           ? 'Appareil injoignable pour le moment (vérifiez qu’il est sous tension et connecté au Wi-Fi).'
-          : `Impossible de vérifier le firmware : ${cloudMsg || localError || 'erreur inconnue'}.`,
+          : `Impossible de vérifier le firmware : ${cleanedMsg}.`,
       };
     }
   }
@@ -478,6 +501,10 @@ export async function installDeviceFirmware(deviceId: number): Promise<FirmwareI
       item,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  if (row.category === 'router') {
+    throw new Error('La mise à jour du routeur doit être effectuée depuis son interface web.');
   }
 
   const tapoCreds = getTapoCredentials();
@@ -593,6 +620,10 @@ export async function getDeviceFirmwareProgress(deviceId: number): Promise<Firmw
       item,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  if (row.category === 'router') {
+    throw new Error('Progression non disponible pour un routeur réseau.');
   }
 
   const tapoCreds = getTapoCredentials();
