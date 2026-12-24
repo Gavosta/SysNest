@@ -173,6 +173,12 @@ jobs:
     name: Compiler Application macOS
     needs: prepare-release-meta
     runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      npm_config_fetch_retries: '3'
+      npm_config_fetch_retry_mintimeout: '5000'
+      npm_config_fetch_timeout: '60000'
+      ELECTRON_GET_USE_PROXY: 'false'
     steps:
       - name: Récupérer le dépôt
         uses: actions/checkout@v6
@@ -185,9 +191,10 @@ jobs:
 
       - name: Installer les dépendances et builder l'application
         run: |
-          set -e
+          set -euo pipefail
+          TAG="${{ needs.prepare-release-meta.outputs.tag }}"
           npm install --legacy-peer-deps --no-audit --no-fund
-          node -e "const fs=require('fs');const p='desktop-windows/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version='${{ needs.prepare-release-meta.outputs.tag }}'.replace(/^v/,'');fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');"
+          node -e "const fs=require('fs');const p='desktop-windows/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version=process.argv[1].replace(/^v/,'');fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');" "$TAG"
           npm run build
 
           mkdir -p desktop-windows/app-server
@@ -198,19 +205,25 @@ jobs:
           printf '%s' '{"name":"sysnest-server","private":true,"dependencies":{"better-sqlite3":"^13.2.0","ffmpeg-static":"^5.3.0","alexa-remote2":"^8.2.1","alexa-cookie2":"^5.0.7"}}' > desktop-windows/app-server/package.json
 
           cd desktop-windows/app-server
-          npm install --omit=dev --no-audit --no-fund
+          npm_config_arch=x64 npm install --omit=dev --no-audit --no-fund
           ELECTRON_VER=$(node -e "const j=require('../package.json'); console.log(String(j.devDependencies.electron || '35.0.0').replace(/^[^0-9]*/, ''))")
-          npx --yes @electron/rebuild --force --only=better-sqlite3 --version="$ELECTRON_VER" --module-dir="$(pwd)"
+          npx --yes @electron/rebuild --force --only=better-sqlite3 --version="$ELECTRON_VER" --arch=x64 --module-dir="$(pwd)"
 
       - name: Empaqueter Electron pour macOS
         working-directory: desktop-windows
         run: |
-          set -e
+          set -euo pipefail
+          TAG="${{ needs.prepare-release-meta.outputs.tag }}"
           npm install --legacy-peer-deps --no-audit --no-fund
+          rm -rf dist-mac release-out
           npm run package:mac
           mkdir -p release-out
           cd dist-mac
-          zip -r "../release-out/SysNest-${{ needs.prepare-release-meta.outputs.tag }}-macOS.zip" "SysNest-darwin-x64"
+          if [ ! -d "SysNest-darwin-x64" ]; then
+            echo "Dossier SysNest-darwin-x64 introuvable dans dist-mac" >&2
+            exit 1
+          fi
+          ditto -c -k --sequesterRsrc --keepParent "SysNest-darwin-x64" "../release-out/SysNest-${TAG}-macOS.zip"
 
       - name: Exporter l'artefact macOS
         uses: actions/upload-artifact@v7
@@ -221,6 +234,10 @@ jobs:
   publish-github-release:
     name: Publier la Release GitHub
     needs: [prepare-release-meta, build-android-apk, build-windows-app, build-macos-client]
+    if: >-
+      always() &&
+      needs.prepare-release-meta.result == 'success' &&
+      (needs.build-android-apk.result == 'success' || needs.build-windows-app.result == 'success' || needs.build-macos-client.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Récupérer le dépôt
@@ -272,7 +289,17 @@ jobs:
         run: |
           set -euo pipefail
           cd dist-release
-          sha256sum ./* > SHA256SUMS.txt
+          files=()
+          for f in ./*; do
+            if [ -f "$f" ] && [ "$f" != "./SHA256SUMS.txt" ]; then
+              files+=("$f")
+            fi
+          done
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "Aucun artefact téléchargé pour cette release." >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
 
       - name: Publier la Release GitHub avec notes détaillées
         uses: softprops/action-gh-release@v3
