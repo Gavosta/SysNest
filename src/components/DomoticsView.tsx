@@ -19,10 +19,18 @@ import {
   Pencil,
   FolderPlus,
   Camera,
+  Copy,
+  Check,
+  Wifi,
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import { PasswordInput } from './PasswordInput';
-import { WifiDiscoveryPanel, type DiscoveryScanResult } from './WifiDiscoveryPanel';
+import {
+  WifiDiscoveryPanel,
+  matchesCategoryFilter,
+  type CategoryFilter,
+  type DiscoveryScanResult,
+} from './WifiDiscoveryPanel';
 import type {
   AlexaRemoteCommand,
   AlexaRemoteDevice,
@@ -183,7 +191,23 @@ interface DomoticsViewProps {
   onToggleAutoScan?: (enabled: boolean) => Promise<DiscoveryState>;
 }
 
-type FilterTab = 'all' | 'tapo' | 'network' | 'alexa';
+type FilterTab = 'all' | 'tapo' | 'network' | 'ips' | 'alexa';
+
+function compareIpv4(a: string, b: string): number {
+  const partsA = a.split('.').map((p) => Number.parseInt(p, 10));
+  const partsB = b.split('.').map((p) => Number.parseInt(p, 10));
+  const validA = partsA.length === 4 && partsA.every((n) => Number.isFinite(n));
+  const validB = partsB.length === 4 && partsB.every((n) => Number.isFinite(n));
+  if (validA && validB) {
+    for (let i = 0; i < 4; i++) {
+      if (partsA[i] !== partsB[i]) return partsA[i] - partsB[i];
+    }
+    return 0;
+  }
+  if (validA) return -1;
+  if (validB) return 1;
+  return a.localeCompare(b, 'fr');
+}
 
 const COLOR_SWATCHES: Array<{ hex: string; label: string }> = [
   { hex: '#ef4444', label: 'Rouge' },
@@ -201,6 +225,37 @@ const WHITE_TEMP_PRESETS: Array<{ temp: number; label: string }> = [
   { temp: 4000, label: 'Neutre' },
   { temp: 6500, label: 'Froid' },
 ];
+
+const CATEGORY_SECTION_META: Record<
+  Exclude<CategoryFilter, 'all'>,
+  { title: string; subtitle: string; empty: string }
+> = {
+  bulb: {
+    title: 'Lumières',
+    subtitle: 'Ampoules et éclairages connectés',
+    empty: 'Aucune lumière trouvée.',
+  },
+  plug: {
+    title: 'Prises',
+    subtitle: 'Prises et interrupteurs connectés',
+    empty: 'Aucune prise trouvée.',
+  },
+  sensor: {
+    title: 'Capteurs',
+    subtitle: 'Capteurs connectés',
+    empty: 'Aucun capteur trouvé.',
+  },
+  camera: {
+    title: 'Caméras',
+    subtitle: 'Caméras connectées',
+    empty: 'Aucune caméra trouvée.',
+  },
+  other: {
+    title: 'Autres Wi-Fi',
+    subtitle: 'Routeurs, enceintes Echo et clients Wi-Fi',
+    empty: 'Aucun autre appareil Wi-Fi trouvé.',
+  },
+};
 
 function formatSourceLabel(source: DeviceSource, model: string, brand?: DeviceBrand): string {
   const base =
@@ -263,6 +318,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onToggleAutoScan,
 }) => {
   const [filter, setFilter] = useState<FilterTab>('all');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [search, setSearch] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<number[]>([]);
@@ -271,6 +327,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [editingDeviceId, setEditingDeviceId] = useState<number | null>(null);
   const [editingDeviceName, setEditingDeviceName] = useState('');
   const [renameError, setRenameError] = useState('');
+  const [editingDescId, setEditingDescId] = useState<number | null>(null);
+  const [editingDescValue, setEditingDescValue] = useState('');
+  const [savingDescId, setSavingDescId] = useState<number | null>(null);
+  const [copiedIpId, setCopiedIpId] = useState<number | null>(null);
+  const [ipSortBy, setIpSortBy] = useState<'ip' | 'name' | 'description'>('ip');
 
   // Discovery & Tapo sync state
   const [scanning, setScanning] = useState(false);
@@ -341,6 +402,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [editIp, setEditIp] = useState('');
   const [editMac, setEditMac] = useState('');
   const [editBand, setEditBand] = useState('2.4 GHz');
+  const [editDescription, setEditDescription] = useState('');
   const [editStreamUrl, setEditStreamUrl] = useState('');
   const [editSnapshotUrl, setEditSnapshotUrl] = useState('');
   const [editAuthUser, setEditAuthUser] = useState('');
@@ -472,9 +534,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     [deviceGroups, selectedGroupId]
   );
 
+  const isCategoryFiltered = categoryFilter !== 'all';
+
   const query = search.trim().toLowerCase();
   const matchesSearch = (d: HomeDevice) => {
-    if (activeGroup && !activeGroup.deviceIds.includes(d.id) && d.room !== activeGroup.name && !d.groups.includes(activeGroup.name)) {
+    if (!isCategoryFiltered && activeGroup && !activeGroup.deviceIds.includes(d.id) && d.room !== activeGroup.name && !d.groups.includes(activeGroup.name)) {
       return false;
     }
     return (
@@ -483,6 +547,8 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       d.room.toLowerCase().includes(query) ||
       d.groups.some((g) => g.toLowerCase().includes(query)) ||
       d.ipAddress.toLowerCase().includes(query) ||
+      d.macAddress.toLowerCase().includes(query) ||
+      (d.description || '').toLowerCase().includes(query) ||
       d.model.toLowerCase().includes(query)
     );
   };
@@ -494,6 +560,10 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
           (d.category === 'plug' || d.category === 'bulb' || d.category === 'sensor'))) &&
       matchesSearch(d)
   );
+  const categoryDevices = devices.filter(
+    (d) => matchesCategoryFilter(d.category, categoryFilter) && matchesSearch(d)
+  );
+  const displayedAccessories = isCategoryFiltered ? categoryDevices : tapoDevices;
   const networkDevices = devices.filter(
     (d) =>
       (d.brand === 'tplink' ||
@@ -503,9 +573,27 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         d.brand === 'camera') &&
       matchesSearch(d)
   );
+  const wifiIpDevices = useMemo(() => {
+    const list = [...networkDevices];
+    list.sort((a, b) => {
+      if (ipSortBy === 'name') return a.name.localeCompare(b.name, 'fr');
+      if (ipSortBy === 'description') {
+        const descA = (a.description || '').trim();
+        const descB = (b.description || '').trim();
+        if (!descA && descB) return 1;
+        if (descA && !descB) return -1;
+        return descA.localeCompare(descB, 'fr') || compareIpv4(a.ipAddress, b.ipAddress);
+      }
+      return compareIpv4(a.ipAddress, b.ipAddress) || a.name.localeCompare(b.name, 'fr');
+    });
+    return list;
+  }, [networkDevices, ipSortBy]);
   const alexaDevices = devices.filter((d) => d.brand === 'alexa' && matchesSearch(d));
 
   const visibleSelectableIds = useMemo(() => {
+    if (isCategoryFiltered) {
+      return categoryDevices.map((d) => d.id);
+    }
     const ids = new Set<number>();
     if (filter === 'all' || filter === 'tapo') {
       tapoDevices.forEach((d) => ids.add(d.id));
@@ -513,11 +601,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     if (filter === 'all' || filter === 'alexa') {
       alexaDevices.forEach((d) => ids.add(d.id));
     }
-    if (filter === 'all' || filter === 'network') {
+    if (filter === 'all' || filter === 'network' || filter === 'ips') {
       networkDevices.forEach((d) => ids.add(d.id));
     }
     return Array.from(ids);
-  }, [filter, tapoDevices, alexaDevices, networkDevices]);
+  }, [isCategoryFiltered, categoryDevices, filter, tapoDevices, alexaDevices, networkDevices]);
 
   function toggleDeviceSelected(id: number) {
     setSelectedDeviceIds((prev) =>
@@ -1022,6 +1110,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setEditIp(device.ipAddress);
     setEditMac(device.macAddress);
     setEditBand(device.wifiBand || '2.4 GHz');
+    setEditDescription(device.description || '');
     setEditStreamUrl(device.streamUrl || '');
     setEditSnapshotUrl(device.snapshotUrl || '');
     setEditAuthUser(device.authUser || '');
@@ -1054,6 +1143,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         ipAddress: editIp.trim(),
         macAddress: editMac.trim(),
         wifiBand: editBand,
+        description: editDescription.trim(),
         streamUrl: editStreamUrl.trim(),
         snapshotUrl: editSnapshotUrl.trim(),
         authUser: editAuthUser.trim(),
@@ -1137,6 +1227,35 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       }
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : 'Impossible de renommer cet appareil.');
+    }
+  }
+
+  async function handleSaveDeviceDescription(id: number) {
+    setSavingDescId(id);
+    setSyncMessage(null);
+    try {
+      await onUpdateDevice(id, { description: editingDescValue.trim() });
+      setEditingDescId(null);
+      setEditingDescValue('');
+    } catch (err) {
+      setSyncMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible d’enregistrer la description.',
+      });
+    } finally {
+      setSavingDescId((curr) => (curr === id ? null : curr));
+    }
+  }
+
+  async function handleCopyIp(id: number, ip: string) {
+    try {
+      await navigator.clipboard.writeText(ip);
+      setCopiedIpId(id);
+      window.setTimeout(() => {
+        setCopiedIpId((curr) => (curr === id ? null : curr));
+      }, 1600);
+    } catch {
+      // Clipboard unavailable
     }
   }
 
@@ -1247,15 +1366,19 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               { id: 'all', label: 'Vue complète' },
               { id: 'tapo', label: 'Accessoires Tapo' },
               { id: 'network', label: 'TP-Link & Wi-Fi' },
+              { id: 'ips', label: 'IP Wi-Fi' },
               { id: 'alexa', label: 'Alexa & Routines' },
             ] as const
           ).map((t) => (
             <button
               key={t.id}
               type="button"
-              onClick={() => setFilter(t.id)}
+              onClick={() => {
+                setFilter(t.id);
+                setCategoryFilter('all');
+              }}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                filter === t.id
+                filter === t.id && !isCategoryFiltered
                   ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
@@ -1368,7 +1491,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       />
 
       {/* Automatic Wi-Fi Device Detection Queue */}
-      {(filter === 'all' || filter === 'tapo' || filter === 'network') &&
+      {(isCategoryFiltered || filter === 'all' || filter === 'tapo' || filter === 'network') &&
         onDiscoveryScan &&
         onDiscoveryRefresh &&
         onAddDiscovered &&
@@ -1385,11 +1508,16 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             onRestore={onRestoreDiscovered}
             onClear={onClearDiscovered}
             onToggleAutoScan={onToggleAutoScan}
+            categoryFilter={categoryFilter}
+            onCategoryFilterChange={(next) => {
+              setCategoryFilter(next);
+              if (next !== 'all') setSelectedGroupId(null);
+            }}
           />
         )}
 
       {/* Synchronized Groups & Rooms Panel (Tapo · Alexa · Home Assistant · Local) */}
-      {(filter === 'all' || filter === 'tapo' || filter === 'alexa' || filter === 'network') && (
+      {!isCategoryFiltered && (filter === 'all' || filter === 'tapo' || filter === 'alexa' || filter === 'network') && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -1642,33 +1770,41 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       )}
 
       {/* Tapo / TP-Link / Alexa Smart Home Accessories Section */}
-      {(filter === 'all' || filter === 'tapo') && (
+      {(isCategoryFiltered || filter === 'all' || filter === 'tapo') && (
         <section className="space-y-4">
           <div className="flex items-baseline justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Lumières, Prises &amp; Accessoires (Tapo · TP-Link · Alexa)
+                {categoryFilter === 'all'
+                  ? 'Lumières, Prises & Accessoires (Tapo · TP-Link · Alexa)'
+                  : CATEGORY_SECTION_META[categoryFilter].title}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Prises P100/P110/Kasa · Ampoules L530/KL130 · Appareils connectés via Tapo, TP-Link ou Alexa
+                {categoryFilter === 'all'
+                  ? 'Prises P100/P110/Kasa · Ampoules L530/KL130 · Appareils connectés via Tapo, TP-Link ou Alexa'
+                  : CATEGORY_SECTION_META[categoryFilter].subtitle}
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {tapoDevices.filter((d) => d.isOn).length} / {tapoDevices.length} actifs
+              {displayedAccessories.filter((d) => d.isOn).length} / {displayedAccessories.length} actifs
             </span>
           </div>
 
-          {tapoDevices.length === 0 ? (
+          {displayedAccessories.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Aucun accessoire connecté. Lancez un scan Wi-Fi local, connectez votre compte TP-Link Tapo ou découvrez vos lumières Alexa ci-dessous.
+              {categoryFilter === 'all'
+                ? 'Aucun accessoire connecté. Lancez un scan Wi-Fi local, connectez votre compte TP-Link Tapo ou découvrez vos lumières Alexa ci-dessous.'
+                : CATEGORY_SECTION_META[categoryFilter].empty}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {tapoDevices.map((d) => {
+              {displayedAccessories.map((d) => {
                 const isChecked = selectedDeviceIds.includes(d.id);
                 const isControlling = controllingDeviceId === d.id;
                 const displayBrightness = sliderDrafts[d.id]?.brightness ?? d.brightness;
                 const displayColorTemp = sliderDrafts[d.id]?.colorTemp ?? d.colorTemp;
+                const canTogglePower =
+                  d.category === 'bulb' || d.category === 'plug' || d.category === 'sensor';
                 return (
                   <div
                     key={d.id}
@@ -1693,6 +1829,12 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                               <Lightbulb className={`w-4 h-4 shrink-0 ${d.isOn ? 'text-amber-500' : 'text-slate-400'}`} />
                             ) : d.category === 'sensor' ? (
                               <Radio className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+                            ) : d.category === 'camera' ? (
+                              <Camera className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
+                            ) : d.category === 'router' ? (
+                              <Router className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                            ) : d.category === 'echo' ? (
+                              <Speaker className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" />
                             ) : (
                               <Plug className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
                             )}
@@ -1708,7 +1850,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                           <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 truncate">
                             {formatSourceLabel(d.source, d.model, d.brand)}
                           </div>
-                          {d.groups.length > 0 && (
+                          {!isCategoryFiltered && d.groups.length > 0 && (
                             <div className="mt-1.5 flex flex-wrap gap-1">
                               {d.groups.slice(0, 3).map((grp) => (
                                 <span
@@ -1723,20 +1865,22 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={isControlling}
-                        onClick={() => void handleDeviceControl(d.id, { isOn: !d.isOn })}
-                        aria-label={`Basculer ${d.name}`}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                          d.isOn
-                            ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
-                            : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        <Power className="w-3.5 h-3.5" />
-                        {isControlling ? 'Envoi…' : d.isOn ? 'Allumé' : 'Éteint'}
-                      </button>
+                      {canTogglePower && (
+                        <button
+                          type="button"
+                          disabled={isControlling}
+                          onClick={() => void handleDeviceControl(d.id, { isOn: !d.isOn })}
+                          aria-label={`Basculer ${d.name}`}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                            d.isOn
+                              ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                          {isControlling ? 'Envoi…' : d.isOn ? 'Allumé' : 'Éteint'}
+                        </button>
+                      )}
                     </div>
 
                   {d.category === 'bulb' && (
@@ -1922,7 +2066,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
       )}
 
       {/* Alexa Connected & Routines */}
-      {(filter === 'all' || filter === 'alexa') && (
+      {!isCategoryFiltered && (filter === 'all' || filter === 'alexa') && (
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
@@ -2335,8 +2479,204 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
         </section>
       )}
 
+      {/* Dedicated Wi-Fi IP & Descriptions Space */}
+      {!isCategoryFiltered && (filter === 'all' || filter === 'network' || filter === 'ips') && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Wifi className="w-4 h-4 text-sky-600 dark:text-cyan-400 shrink-0" />
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  IP Wi-Fi &amp; Descriptions
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Répertoire dédié des adresses IP locales avec description personnalisée pour chaque appareil.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {wifiIpDevices.length} appareil(s)
+              </span>
+              <select
+                value={ipSortBy}
+                onChange={(e) => setIpSortBy(e.target.value as 'ip' | 'name' | 'description')}
+                aria-label="Trier les adresses IP Wi-Fi"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                <option value="ip">Trier par IP</option>
+                <option value="name">Trier par nom</option>
+                <option value="description">Trier par description</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 pr-4">Adresse IP</th>
+                  <th className="py-2.5 pr-4">Appareil</th>
+                  <th className="py-2.5 pr-4 min-w-[240px]">Description</th>
+                  <th className="py-2.5 pr-4">Pièce</th>
+                  <th className="py-2.5 text-right">État</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                {wifiIpDevices.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                      Aucun appareil Wi-Fi enregistré. Lancez une détection ou ajoutez un appareil manuellement.
+                    </td>
+                  </tr>
+                ) : (
+                  wifiIpDevices.map((dev) => {
+                    const isEditingDesc = editingDescId === dev.id;
+                    const isSavingDesc = savingDescId === dev.id;
+                    const isCopied = copiedIpId === dev.id;
+                    return (
+                      <tr
+                        key={`ip-${dev.id}`}
+                        className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                      >
+                        <td className="py-3 pr-4 whitespace-nowrap align-top">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                              {dev.ipAddress || '—'}
+                            </span>
+                            {dev.ipAddress && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyIp(dev.id, dev.ipAddress)}
+                                aria-label={`Copier l'IP ${dev.ipAddress}`}
+                                title="Copier l'adresse IP"
+                                className="p-1 text-slate-400 hover:text-sky-600 dark:hover:text-cyan-400 cursor-pointer"
+                              >
+                                {isCopied ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                            {dev.macAddress || 'MAC inconnue'} · {dev.wifiBand || 'Wi-Fi'}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-4 align-top whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            {dev.category === 'bulb' ? (
+                              <Lightbulb className={`w-3.5 h-3.5 shrink-0 ${dev.isOn ? 'text-amber-500' : 'text-slate-400'}`} />
+                            ) : dev.category === 'sensor' ? (
+                              <Radio className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                            ) : dev.category === 'camera' ? (
+                              <Camera className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                            ) : dev.category === 'router' ? (
+                              <Router className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            ) : dev.category === 'echo' ? (
+                              <Speaker className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                            ) : (
+                              <Plug className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            )}
+                            <span className="font-medium text-slate-900 dark:text-slate-100">
+                              {dev.name}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">
+                            {formatSourceLabel(dev.source, dev.model, dev.brand)}
+                          </div>
+                        </td>
+                        <td className="py-3 pr-4 align-top">
+                          {isEditingDesc ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                autoFocus
+                                type="text"
+                                maxLength={240}
+                                value={editingDescValue}
+                                aria-label={`Description pour ${dev.name}`}
+                                placeholder="Ex: Prise congélateur sous-sol, IP fixe…"
+                                onChange={(e) => setEditingDescValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void handleSaveDeviceDescription(dev.id);
+                                  if (e.key === 'Escape') {
+                                    setEditingDescId(null);
+                                    setEditingDescValue('');
+                                  }
+                                }}
+                                className="flex-1 min-w-[180px] rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-600"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingDesc}
+                                onClick={() => void handleSaveDeviceDescription(dev.id)}
+                                className="rounded-md bg-sky-700 hover:bg-sky-800 px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                              >
+                                {isSavingDesc ? '…' : 'Enregistrer'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDescId(null);
+                                  setEditingDescValue('');
+                                }}
+                                className="px-2 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                Annuler
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDescId(dev.id);
+                                setEditingDescValue(dev.description || '');
+                              }}
+                              className="group inline-flex w-full items-start justify-between gap-2 text-left cursor-pointer"
+                              title="Cliquez pour modifier la description"
+                            >
+                              <span
+                                className={
+                                  dev.description
+                                    ? 'text-slate-700 dark:text-slate-300'
+                                    : 'italic text-slate-400 dark:text-slate-500'
+                                }
+                              >
+                                {dev.description || 'Ajouter une description…'}
+                              </span>
+                              <Pencil className="w-3.5 h-3.5 shrink-0 mt-0.5 text-slate-300 group-hover:text-sky-600 dark:text-slate-600 dark:group-hover:text-cyan-400" />
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-3 pr-4 align-top text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                          {dev.room || '—'}
+                        </td>
+                        <td className="py-3 align-top text-right whitespace-nowrap">
+                          <span
+                            className={
+                              dev.status === 'online'
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : dev.status === 'standby'
+                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                  : 'text-red-700 dark:text-red-400 font-medium'
+                            }
+                          >
+                            {dev.status === 'online' ? 'Connecté' : dev.status === 'standby' ? 'Restreint' : 'Hors ligne'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Wi-Fi devices */}
-      {(filter === 'all' || filter === 'network') && (
+      {!isCategoryFiltered && (filter === 'all' || filter === 'network') && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-2">
@@ -3139,6 +3479,16 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                   <option value="Ethernet">Ethernet</option>
                   <option value="Cloud Alexa">Cloud Alexa</option>
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Description</label>
+                <input
+                  value={editDescription}
+                  maxLength={240}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  placeholder="Ex: Emplacement exact, usage, IP fixe réservée…"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
               </div>
 
               {(editBrand === 'camera' || editCategory === 'camera') && (

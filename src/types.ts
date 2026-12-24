@@ -58,6 +58,7 @@ export interface HomeDevice {
   groups: string[];
   authUser: string;
   hasAuthPass: boolean;
+  description?: string;
   updatedAt: string;
   syncDetail?: string;
   syncNotes?: string[];

@@ -48,9 +48,19 @@ interface WifiDiscoveryPanelProps {
   onRestore: (id: number) => Promise<DiscoveryState>;
   onClear: (scope: 'ignored' | 'pending') => Promise<DiscoveryState>;
   onToggleAutoScan: (enabled: boolean) => Promise<DiscoveryState>;
+  categoryFilter?: CategoryFilter;
+  onCategoryFilterChange?: (filter: CategoryFilter) => void;
 }
 
-type CategoryFilter = 'all' | 'bulb' | 'plug' | 'sensor' | 'camera' | 'other';
+export type CategoryFilter = 'all' | 'bulb' | 'plug' | 'sensor' | 'camera' | 'other';
+
+export function matchesCategoryFilter(category: DeviceCategory, filter: CategoryFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'other') {
+    return category === 'client' || category === 'router' || category === 'echo';
+  }
+  return category === filter;
+}
 
 const CATEGORY_LABELS: Record<DeviceCategory, string> = {
   bulb: 'Lumière',
@@ -117,12 +127,19 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
   onRestore,
   onClear,
   onToggleAutoScan,
+  categoryFilter: controlledCategoryFilter,
+  onCategoryFilterChange,
 }) => {
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [showIgnored, setShowIgnored] = useState(false);
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [internalCategoryFilter, setInternalCategoryFilter] = useState<CategoryFilter>('all');
+  const categoryFilter = controlledCategoryFilter ?? internalCategoryFilter;
+  const setCategoryFilter = (next: CategoryFilter) => {
+    setInternalCategoryFilter(next);
+    onCategoryFilterChange?.(next);
+  };
   const [feedback, setFeedback] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<Record<number, { name: string; brand: DeviceBrand; category: DeviceCategory; room: string }>>({});
@@ -140,9 +157,7 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
   const filteredCandidates = useMemo(() => {
     return candidates.filter((c) => {
       if (!showIgnored && c.status !== 'pending') return false;
-      if (categoryFilter === 'all') return true;
-      if (categoryFilter === 'other') return c.suggestedCategory === 'client' || c.suggestedCategory === 'router' || c.suggestedCategory === 'echo';
-      return c.suggestedCategory === categoryFilter;
+      return matchesCategoryFilter(c.suggestedCategory, categoryFilter);
     });
   }, [candidates, categoryFilter, showIgnored]);
 

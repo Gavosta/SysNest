@@ -148,6 +148,7 @@ db.exec(`
     groups_json TEXT NOT NULL DEFAULT '[]',
     auth_user TEXT NOT NULL DEFAULT '',
     auth_pass TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -459,6 +460,9 @@ try {
   }
   if (!existingNames.has('groups_json')) {
     db.exec("ALTER TABLE devices ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!existingNames.has('description')) {
+    db.exec("ALTER TABLE devices ADD COLUMN description TEXT NOT NULL DEFAULT ''");
   }
 
   const routineCols = db.prepare('PRAGMA table_info(alexa_routines)').all() as Array<{ name: string }>;

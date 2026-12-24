@@ -555,6 +555,7 @@ function mapDeviceRow(r: Record<string, unknown>): HomeDevice {
     groups: parseGroupsJson(r.groups_json),
     authUser: String(r.auth_user || ''),
     hasAuthPass: Boolean(r.auth_pass),
+    description: String(r.description || ''),
     updatedAt: String(r.updated_at),
   };
 }
@@ -2357,6 +2358,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
   const snapshotUrl = typeof req.body?.snapshotUrl === 'string' ? req.body.snapshotUrl.trim().slice(0, 250) : String(existing.snapshot_url || '');
   const authUser = typeof req.body?.authUser === 'string' ? req.body.authUser.trim().slice(0, 80) : String(existing.auth_user || '');
   const authPass = typeof req.body?.authPass === 'string' && req.body.authPass !== '' ? req.body.authPass.slice(0, 128) : String(existing.auth_pass || '');
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 240) : String(existing.description || '');
 
   if (!isSafeHttpOrRtspUrl(streamUrl) || (snapshotUrl && !snapshotUrl.startsWith('/src/') && !isSafeHttpOrRtspUrl(snapshotUrl))) {
     res.status(400).json({ error: 'URL de flux invalide.' });
@@ -2534,6 +2536,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     SET name = ?, name_override = CASE WHEN ? THEN ? ELSE name_override END,
         brand = ?, category = ?, room = ?, ip_address = ?, mac_address = ?, wifi_band = ?,
         external_id = ?, model = ?, stream_url = ?, snapshot_url = ?, auth_user = ?, auth_pass = ?,
+        description = ?,
         is_on = ?, brightness = ?, color_temp = ?, color_hex = ?, hue = ?, saturation = ?,
         motion_enabled = ?, privacy_mode = ?, night_mode = ?,
         ptz_pan = ?, ptz_tilt = ?, qos_priority = ?, status = ?, power_watts = ?, groups_json = ?, updated_at = datetime('now')
@@ -2554,6 +2557,7 @@ app.patch('/api/devices/:id', requireAuth, async (req: AuthenticatedRequest, res
     snapshotUrl,
     authUser,
     authPass,
+    description,
     isOn,
     brightness,
     colorTemp,
