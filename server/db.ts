@@ -237,6 +237,7 @@ db.exec(`
     ecosystem TEXT NOT NULL CHECK(ecosystem IN ('tapo', 'alexa', 'home_assistant', 'local')),
     member_ids_json TEXT NOT NULL DEFAULT '[]',
     alexa_entity_ids_json TEXT NOT NULL DEFAULT '[]',
+    sync_config_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -472,6 +473,11 @@ try {
   }
   if (!routineNames.has('external_id')) {
     db.exec("ALTER TABLE alexa_routines ADD COLUMN external_id TEXT NOT NULL DEFAULT ''");
+  }
+
+  const groupCols = db.prepare('PRAGMA table_info(device_groups)').all() as Array<{ name: string }>;
+  if (!groupCols.some((c) => c.name === 'sync_config_json')) {
+    db.exec("ALTER TABLE device_groups ADD COLUMN sync_config_json TEXT NOT NULL DEFAULT '{}'");
   }
 } catch {
   // Ignore migration errors

@@ -142,6 +142,7 @@ import type {
   DeviceGroupSummary,
   DeviceSource,
   DeviceStatus,
+  GroupSyncConfig,
   DiscoveredDeviceCandidate,
   DiscoveryState,
   HomeDevice,
@@ -652,6 +653,77 @@ function syncDeviceMembershipAcrossGroups(deviceId: number, desiredNames: string
   }
 }
 
+function removeDevicesFromStoredGroups(deviceIds: number[], externalIds: string[] = []): void {
+  if (deviceIds.length === 0 && externalIds.length === 0) return;
+  const removedIdSet = new Set(deviceIds);
+  const removedExternalSet = new Set(externalIds.filter(Boolean));
+  const storedGroups = db.prepare('SELECT id, member_ids_json, alexa_entity_ids_json FROM device_groups').all() as Array<{
+    id: string;
+    member_ids_json: string;
+    alexa_entity_ids_json: string;
+  }>;
+  const updateStmt = db.prepare(
+    "UPDATE device_groups SET member_ids_json = ?, alexa_entity_ids_json = ?, updated_at = datetime('now') WHERE id = ?"
+  );
+  for (const grp of storedGroups) {
+    const members = parseJsonNumberArray(grp.member_ids_json);
+    const nextMembers = members.filter((m) => !removedIdSet.has(m));
+    const alexaIds = parseJsonStringArray(grp.alexa_entity_ids_json);
+    const nextAlexaIds = alexaIds.filter((eid) => !removedExternalSet.has(eid));
+    if (nextMembers.length !== members.length || nextAlexaIds.length !== alexaIds.length) {
+      updateStmt.run(JSON.stringify(nextMembers), JSON.stringify(nextAlexaIds), grp.id);
+    }
+  }
+}
+
+function sanitizeGroupSyncConfig(input: unknown): GroupSyncConfig | null {
+  if (!input || typeof input !== 'object') return null;
+  const obj = input as Record<string, unknown>;
+  const rawBrightness = obj.brightness;
+  const brightness =
+    typeof rawBrightness === 'number' && Number.isFinite(rawBrightness)
+      ? Math.max(1, Math.min(100, Math.round(rawBrightness)))
+      : null;
+  const rawColorMode = obj.colorMode;
+  const colorMode: GroupSyncConfig['colorMode'] =
+    rawColorMode === 'temp' || rawColorMode === 'color' ? rawColorMode : 'none';
+  const rawColorTemp = obj.colorTemp;
+  const colorTemp =
+    typeof rawColorTemp === 'number' && Number.isFinite(rawColorTemp)
+      ? Math.max(2200, Math.min(6500, Math.round(rawColorTemp)))
+      : null;
+  const rawHex = typeof obj.colorHex === 'string' ? obj.colorHex.trim() : '';
+  const colorHex = /^#[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex.toLowerCase() : null;
+  const scheduleEnabled = Boolean(obj.scheduleEnabled);
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const onTime = typeof obj.onTime === 'string' && timeRe.test(obj.onTime.trim()) ? obj.onTime.trim() : '';
+  const offTime = typeof obj.offTime === 'string' && timeRe.test(obj.offTime.trim()) ? obj.offTime.trim() : '';
+  const rawDays = Array.isArray(obj.days) ? obj.days : [0, 1, 2, 3, 4, 5, 6];
+  const days = Array.from(
+    new Set(rawDays.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+  ).sort((a, b) => a - b);
+
+  return {
+    brightness,
+    colorMode,
+    colorTemp,
+    colorHex,
+    scheduleEnabled,
+    onTime,
+    offTime,
+    days: days.length > 0 ? days : [0, 1, 2, 3, 4, 5, 6],
+  };
+}
+
+function parseGroupSyncConfig(raw: unknown): GroupSyncConfig | null {
+  if (typeof raw !== 'string' || !raw.trim() || raw.trim() === '{}') return null;
+  try {
+    return sanitizeGroupSyncConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
 function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
   const devices = getAllDevices();
   const deviceById = new Map(devices.map((d) => [d.id, d]));
@@ -666,6 +738,7 @@ function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
     const ecosystem = (row.ecosystem as DeviceGroupSummary['ecosystem']) || 'local';
     const memberIds = parseJsonNumberArray(row.member_ids_json);
     const alexaEntityIds = parseJsonStringArray(row.alexa_entity_ids_json);
+    const syncConfig = parseGroupSyncConfig(row.sync_config_json);
 
     // For synced cloud groups, also attach matching devices that list this room/group.
     // For custom local groups, respect member_ids_json strictly so removals persist.
@@ -696,6 +769,7 @@ function buildDeviceGroupsSummary(): DeviceGroupSummary[] {
       controllableCount,
       deviceIds: members.map((m) => m.id),
       alexaEntityIds,
+      syncConfig,
       updatedAt: String(row.updated_at || new Date().toISOString()),
     });
   }
@@ -2673,7 +2747,7 @@ app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => 
     res.status(400).json({ error: 'Identifiant d’appareil invalide.' });
     return;
   }
-  const existing = db.prepare('SELECT name FROM devices WHERE id = ?').get(id) as { name: string } | undefined;
+  const existing = db.prepare('SELECT name, external_id FROM devices WHERE id = ?').get(id) as { name: string; external_id: string } | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Appareil introuvable.' });
     return;
@@ -2681,9 +2755,12 @@ app.delete('/api/devices/:id', requireAuth, (req: AuthenticatedRequest, res) => 
   abortCameraStreams(id);
   forceStopCameraRecording(id);
   db.prepare('DELETE FROM devices WHERE id = ?').run(id);
+  removeDevicesFromStoredGroups([id], existing.external_id ? [existing.external_id] : []);
+  const groups = buildDeviceGroupsSummary();
   broadcastEvent('device:deleted', { id });
+  broadcastEvent('groups:updated', groups);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `Appareil retiré : ${existing.name}.`);
-  res.json({ ok: true });
+  res.json({ ok: true, groups });
 });
 
 app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2693,8 +2770,9 @@ app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, re
     return;
   }
   const placeholders = ids.map(() => '?').join(', ');
-  const targets = db.prepare(`SELECT id FROM devices WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: number }>;
+  const targets = db.prepare(`SELECT id, external_id FROM devices WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: number; external_id: string }>;
   const targetIds = targets.map((t) => t.id);
+  const targetExternalIds = targets.map((t) => String(t.external_id || '')).filter(Boolean);
   if (targetIds.length === 0) {
     res.status(404).json({ error: 'Aucun appareil correspondant trouvé.' });
     return;
@@ -2705,9 +2783,12 @@ app.post('/api/devices/bulk-delete', requireAuth, (req: AuthenticatedRequest, re
   }
   const delPlaceholders = targetIds.map(() => '?').join(', ');
   db.prepare(`DELETE FROM devices WHERE id IN (${delPlaceholders})`).run(...targetIds);
+  removeDevicesFromStoredGroups(targetIds, targetExternalIds);
+  const groups = buildDeviceGroupsSummary();
   broadcastEvent('devices:reload', { deletedIds: targetIds });
+  broadcastEvent('groups:updated', groups);
   logActivity(req.user!.username, req.user!.clientPlatform, 'Domotique', `${targetIds.length} appareil(s) retiré(s).`);
-  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds });
+  res.json({ ok: true, deleted: targetIds.length, deletedIds: targetIds, groups });
 });
 
 app.post('/api/cameras/:id/snapshot', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -4302,10 +4383,53 @@ app.post('/api/discovery/:id/restore', requireAuth, (req: AuthenticatedRequest, 
 });
 
 app.delete('/api/discovery/clear', requireAuth, (req: AuthenticatedRequest, res) => {
-  const scope = req.query.scope === 'pending' ? 'pending' : 'ignored';
-  db.prepare('DELETE FROM discovered_devices WHERE status = ?').run(scope);
-  const state = getDiscoveryState(false);
-  broadcastEvent('discovery:updated', state);
+  const scopeParam = typeof req.query.scope === 'string' ? req.query.scope : 'ignored';
+  const scope: 'ignored' | 'pending' | 'all' =
+    scopeParam === 'pending' || scopeParam === 'all' ? scopeParam : 'ignored';
+  const categoryParam = typeof req.query.category === 'string' ? req.query.category : 'all';
+  const includeIgnored = req.query.includeIgnored === '1';
+
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (scope === 'all') {
+    conditions.push("status IN ('pending', 'ignored')");
+  } else {
+    conditions.push('status = ?');
+    params.push(scope);
+  }
+
+  if (categoryParam === 'other') {
+    conditions.push("suggested_category IN ('client', 'router', 'echo')");
+  } else if (
+    categoryParam === 'bulb' ||
+    categoryParam === 'plug' ||
+    categoryParam === 'sensor' ||
+    categoryParam === 'camera'
+  ) {
+    conditions.push('suggested_category = ?');
+    params.push(categoryParam);
+  }
+
+  db.prepare(`DELETE FROM discovered_devices WHERE ${conditions.join(' AND ')}`).run(...params);
+  const state = getDiscoveryState(includeIgnored);
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
+  res.json(state);
+});
+
+app.delete('/api/discovery/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Identifiant invalide.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM discovered_devices WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Appareil détecté introuvable.' });
+    return;
+  }
+  const state = getDiscoveryState(req.query.includeIgnored === '1');
+  broadcastEvent('discovery:updated', getDiscoveryState(false));
   res.json(state);
 });
 
@@ -4495,13 +4619,17 @@ app.post('/api/device-groups', requireAuth, async (req: AuthenticatedRequest, re
       ? `${ecosystem}:${externalId}`
       : `local:${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
+  const syncConfig = sanitizeGroupSyncConfig(req.body?.syncConfig);
+  const applyNow = Boolean(req.body?.applyNow);
+
   db.prepare(`
-    INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+    INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, sync_config_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       member_ids_json = excluded.member_ids_json,
       alexa_entity_ids_json = excluded.alexa_entity_ids_json,
+      sync_config_json = excluded.sync_config_json,
       updated_at = datetime('now')
   `).run(
     groupId,
@@ -4509,7 +4637,8 @@ app.post('/api/device-groups', requireAuth, async (req: AuthenticatedRequest, re
     name,
     ecosystem,
     JSON.stringify(memberIds),
-    JSON.stringify(alexaEntityIds)
+    JSON.stringify(alexaEntityIds),
+    JSON.stringify(syncConfig || {})
   );
 
   // Reflect new group label on member devices
@@ -4525,8 +4654,20 @@ app.post('/api/device-groups', requireAuth, async (req: AuthenticatedRequest, re
     }
   }
 
-  const groups = buildDeviceGroupsSummary();
-  const createdGroup = groups.find((g) => g.id === groupId) || null;
+  let groups = buildDeviceGroupsSummary();
+  let createdGroup = groups.find((g) => g.id === groupId) || null;
+  if (applyNow && createdGroup && syncConfig) {
+    const patchBody: { isOn?: boolean; brightness?: number; colorTemp?: number; colorHex?: string } = {};
+    if (typeof syncConfig.brightness === 'number') patchBody.brightness = syncConfig.brightness;
+    if (syncConfig.colorMode === 'temp' && typeof syncConfig.colorTemp === 'number') patchBody.colorTemp = syncConfig.colorTemp;
+    if (syncConfig.colorMode === 'color' && syncConfig.colorHex) patchBody.colorHex = syncConfig.colorHex;
+    if (Object.keys(patchBody).length > 0) {
+      await executeDeviceGroupControl(createdGroup, { isOn: true, ...patchBody }).catch(() => {});
+      groups = buildDeviceGroupsSummary();
+      createdGroup = groups.find((g) => g.id === groupId) || null;
+    }
+  }
+
   broadcastEvent('groups:updated', groups);
   logActivity(
     req.user!.username,
@@ -4647,17 +4788,35 @@ app.patch('/api/device-groups/:id', requireAuth, async (req: AuthenticatedReques
     syncResults.push({ ecosystem: 'tapo', synced: tapoRes.synced, detail: tapoRes.detail });
   }
 
+  const hasSyncConfigPatch = Object.prototype.hasOwnProperty.call(req.body || {}, 'syncConfig');
+  const existingSyncConfig = storedRow ? parseGroupSyncConfig(storedRow.sync_config_json) : null;
+  const nextSyncConfig = hasSyncConfigPatch ? sanitizeGroupSyncConfig(req.body?.syncConfig) : existingSyncConfig;
+  const applyNow = Boolean(req.body?.applyNow);
+
   if (storedRow) {
     db.prepare(`
       UPDATE device_groups
-      SET name = ?, member_ids_json = ?, alexa_entity_ids_json = ?, updated_at = datetime('now')
+      SET name = ?, member_ids_json = ?, alexa_entity_ids_json = ?, sync_config_json = ?, updated_at = datetime('now')
       WHERE id = ?
-    `).run(nextName, JSON.stringify(nextMemberIds), JSON.stringify(nextAlexaEntityIds), groupId);
+    `).run(
+      nextName,
+      JSON.stringify(nextMemberIds),
+      JSON.stringify(nextAlexaEntityIds),
+      JSON.stringify(nextSyncConfig || {}),
+      groupId
+    );
   } else {
     db.prepare(`
-      INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, updated_at)
-      VALUES (?, ?, ?, 'local', ?, ?, datetime('now'))
-    `).run(groupId, '', nextName, JSON.stringify(nextMemberIds), JSON.stringify(nextAlexaEntityIds));
+      INSERT INTO device_groups (id, external_id, name, ecosystem, member_ids_json, alexa_entity_ids_json, sync_config_json, updated_at)
+      VALUES (?, ?, ?, 'local', ?, ?, ?, datetime('now'))
+    `).run(
+      groupId,
+      '',
+      nextName,
+      JSON.stringify(nextMemberIds),
+      JSON.stringify(nextAlexaEntityIds),
+      JSON.stringify(nextSyncConfig || {})
+    );
   }
 
   // Update member devices' groups_json & room (if renamed from a virtual room group)
@@ -4672,9 +4831,12 @@ app.patch('/api/device-groups/:id', requireAuth, async (req: AuthenticatedReques
     if (isNowMember && !nextGroups.some((g) => g.toLocaleLowerCase() === newLower)) {
       nextGroups = [...nextGroups, nextName];
     }
-    const nextRoom = !storedRow && isNowMember && dev.room.toLocaleLowerCase() === oldLower && oldLower !== newLower
-      ? nextName
-      : dev.room;
+    const nextRoom =
+      !isNowMember && dev.room.trim().toLocaleLowerCase() === oldLower
+        ? ''
+        : !storedRow && isNowMember && dev.room.trim().toLocaleLowerCase() === oldLower && oldLower !== newLower
+          ? nextName
+          : dev.room;
 
     if (
       nextRoom !== dev.room ||
@@ -4690,8 +4852,20 @@ app.patch('/api/device-groups/:id', requireAuth, async (req: AuthenticatedReques
     }
   }
 
-  const groups = buildDeviceGroupsSummary();
-  const updatedGroup = groups.find((g) => g.id === groupId) || null;
+  let groups = buildDeviceGroupsSummary();
+  let updatedGroup = groups.find((g) => g.id === groupId) || null;
+  if (applyNow && updatedGroup && nextSyncConfig) {
+    const patchBody: { isOn?: boolean; brightness?: number; colorTemp?: number; colorHex?: string } = {};
+    if (typeof nextSyncConfig.brightness === 'number') patchBody.brightness = nextSyncConfig.brightness;
+    if (nextSyncConfig.colorMode === 'temp' && typeof nextSyncConfig.colorTemp === 'number') patchBody.colorTemp = nextSyncConfig.colorTemp;
+    if (nextSyncConfig.colorMode === 'color' && nextSyncConfig.colorHex) patchBody.colorHex = nextSyncConfig.colorHex;
+    if (Object.keys(patchBody).length > 0) {
+      await executeDeviceGroupControl(updatedGroup, { isOn: true, ...patchBody }).catch(() => {});
+      groups = buildDeviceGroupsSummary();
+      updatedGroup = groups.find((g) => g.id === groupId) || null;
+    }
+  }
+
   broadcastEvent('groups:updated', groups);
   logActivity(
     req.user!.username,
@@ -4747,9 +4921,13 @@ app.delete('/api/device-groups/:id', requireAuth, async (req: AuthenticatedReque
   if (deletedName) {
     const targetLower = deletedName.toLocaleLowerCase();
     for (const dev of getAllDevices()) {
-      if (dev.groups.some((g) => g.toLocaleLowerCase() === targetLower)) {
-        const nextGroups = dev.groups.filter((g) => g.toLocaleLowerCase() !== targetLower);
-        db.prepare("UPDATE devices SET groups_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+      const hasGroup = dev.groups.some((g) => g.trim().toLocaleLowerCase() === targetLower);
+      const matchesRoom = dev.room.trim().toLocaleLowerCase() === targetLower;
+      if (hasGroup || matchesRoom) {
+        const nextGroups = dev.groups.filter((g) => g.trim().toLocaleLowerCase() !== targetLower);
+        const nextRoom = matchesRoom ? '' : dev.room;
+        db.prepare("UPDATE devices SET room = ?, groups_json = ?, updated_at = datetime('now') WHERE id = ?").run(
+          nextRoom,
           JSON.stringify(nextGroups),
           dev.id
         );
@@ -5011,29 +5189,29 @@ app.post('/api/device-groups/sync', requireAuth, async (req: AuthenticatedReques
   });
 });
 
-app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId.trim() : '';
-  const groupName = typeof req.body?.groupName === 'string' ? req.body.groupName.trim() : '';
-  const allGroups = buildDeviceGroupsSummary();
-  const targetGroup = allGroups.find((g) => (groupId && g.id === groupId) || (groupName && g.name.toLocaleLowerCase() === groupName.toLocaleLowerCase()));
-
-  if (!targetGroup) {
-    res.status(404).json({ error: 'Groupe ou pièce introuvable.' });
-    return;
+async function executeDeviceGroupControl(
+  targetGroup: DeviceGroupSummary,
+  body: {
+    isOn?: boolean;
+    brightness?: number;
+    colorTemp?: number;
+    colorHex?: string;
+    hue?: number;
+    saturation?: number;
   }
-
-  const hasBrightness = typeof req.body?.brightness === 'number' && Number.isFinite(req.body.brightness);
-  const hasColorTemp = typeof req.body?.colorTemp === 'number' && Number.isFinite(req.body.colorTemp);
+): Promise<{ controlledCount: number; failedCount: number; errors: string[] }> {
+  const hasBrightness = typeof body.brightness === 'number' && Number.isFinite(body.brightness);
+  const hasColorTemp = typeof body.colorTemp === 'number' && Number.isFinite(body.colorTemp);
   const colorPatch = resolveColorHsv({
-    colorHex: typeof req.body?.colorHex === 'string' ? req.body.colorHex : undefined,
-    hue: typeof req.body?.hue === 'number' ? req.body.hue : undefined,
-    saturation: typeof req.body?.saturation === 'number' ? req.body.saturation : undefined,
+    colorHex: typeof body.colorHex === 'string' ? body.colorHex : undefined,
+    hue: typeof body.hue === 'number' ? body.hue : undefined,
+    saturation: typeof body.saturation === 'number' ? body.saturation : undefined,
   });
 
   const patch: AlexaCommandPatch = {
-    isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
-    brightness: hasBrightness ? Math.max(1, Math.min(100, Math.round(req.body.brightness))) : undefined,
-    colorTemp: hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(req.body.colorTemp))) : undefined,
+    isOn: typeof body.isOn === 'boolean' ? body.isOn : undefined,
+    brightness: hasBrightness ? Math.max(1, Math.min(100, Math.round(body.brightness!))) : undefined,
+    colorTemp: hasColorTemp ? Math.max(2200, Math.min(6500, Math.round(body.colorTemp!))) : undefined,
     colorHex: colorPatch?.hex,
     hue: colorPatch?.hue,
     saturation: colorPatch?.saturation,
@@ -5045,8 +5223,7 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
     typeof patch.colorTemp !== 'number' &&
     !colorPatch
   ) {
-    res.status(400).json({ error: 'Aucune commande de groupe fournie.' });
-    return;
+    throw new Error('Aucune commande de groupe fournie.');
   }
 
   const cfg = db.prepare('SELECT tapo_email, tapo_password FROM integrations_config WHERE id = 1').get() as {
@@ -5157,8 +5334,37 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
     errors.unshift(alexaGroupError);
   }
 
-  if (controlledCount === 0 && (failedCount > 0 || errors.length > 0)) {
-    res.status(502).json({ error: errors[0] || 'Aucun appareil du groupe n’a répondu.' });
+  return { controlledCount, failedCount, errors };
+}
+
+app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId.trim() : '';
+  const groupName = typeof req.body?.groupName === 'string' ? req.body.groupName.trim() : '';
+  const allGroups = buildDeviceGroupsSummary();
+  const targetGroup = allGroups.find((g) => (groupId && g.id === groupId) || (groupName && g.name.toLocaleLowerCase() === groupName.toLocaleLowerCase()));
+
+  if (!targetGroup) {
+    res.status(404).json({ error: 'Groupe ou pièce introuvable.' });
+    return;
+  }
+
+  let result: { controlledCount: number; failedCount: number; errors: string[] };
+  try {
+    result = await executeDeviceGroupControl(targetGroup, {
+      isOn: typeof req.body?.isOn === 'boolean' ? req.body.isOn : undefined,
+      brightness: typeof req.body?.brightness === 'number' ? req.body.brightness : undefined,
+      colorTemp: typeof req.body?.colorTemp === 'number' ? req.body.colorTemp : undefined,
+      colorHex: typeof req.body?.colorHex === 'string' ? req.body.colorHex : undefined,
+      hue: typeof req.body?.hue === 'number' ? req.body.hue : undefined,
+      saturation: typeof req.body?.saturation === 'number' ? req.body.saturation : undefined,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Aucune commande de groupe fournie.' });
+    return;
+  }
+
+  if (result.controlledCount === 0 && (result.failedCount > 0 || result.errors.length > 0)) {
+    res.status(502).json({ error: result.errors[0] || 'Aucun appareil du groupe n’a répondu.' });
     return;
   }
 
@@ -5166,9 +5372,9 @@ app.post('/api/device-groups/control', requireAuth, async (req: AuthenticatedReq
     req.user!.username,
     req.user!.clientPlatform,
     'Domotique',
-    `Commande de groupe « ${targetGroup.name} » appliquée (${controlledCount} appareil(s)).`
+    `Commande de groupe « ${targetGroup.name} » appliquée (${result.controlledCount} appareil(s)).`
   );
-  res.json({ ok: true, controlledCount, failedCount, errors, groups: buildDeviceGroupsSummary() });
+  res.json({ ok: true, ...result, groups: buildDeviceGroupsSummary() });
 });
 
 // ==================== ALEXA ROUTINES ====================
@@ -5802,6 +6008,33 @@ function startSmartActionsScheduler(): void {
         if (!isSmartActionScheduledNow(action, now)) continue;
         if (!evaluateSmartActionConditions(action.conditions, devicesById, now)) continue;
         void runSmartActionById(action.id, 'schedule', 'Planificateur').catch(() => {});
+      }
+
+      const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const currentDay = now.getDay();
+      for (const grp of buildDeviceGroupsSummary()) {
+        const sc = grp.syncConfig;
+        if (!sc?.scheduleEnabled) continue;
+        if (sc.days.length > 0 && !sc.days.includes(currentDay)) continue;
+        if (sc.onTime && sc.onTime === currentHHMM) {
+          const patch: { isOn: boolean; brightness?: number; colorTemp?: number; colorHex?: string } = { isOn: true };
+          if (typeof sc.brightness === 'number') patch.brightness = sc.brightness;
+          if (sc.colorMode === 'temp' && typeof sc.colorTemp === 'number') patch.colorTemp = sc.colorTemp;
+          if (sc.colorMode === 'color' && sc.colorHex) patch.colorHex = sc.colorHex;
+          void executeDeviceGroupControl(grp, patch)
+            .then((r) => {
+              broadcastEvent('groups:updated', buildDeviceGroupsSummary());
+              logActivity('Planificateur', 'Serveur', 'Domotique', `Horaire groupe « ${grp.name} » (allumage ${sc.onTime}) — ${r.controlledCount} appareil(s).`);
+            })
+            .catch(() => {});
+        } else if (sc.offTime && sc.offTime === currentHHMM) {
+          void executeDeviceGroupControl(grp, { isOn: false })
+            .then((r) => {
+              broadcastEvent('groups:updated', buildDeviceGroupsSummary());
+              logActivity('Planificateur', 'Serveur', 'Domotique', `Horaire groupe « ${grp.name} » (extinction ${sc.offTime}) — ${r.controlledCount} appareil(s).`);
+            })
+            .catch(() => {});
+        }
       }
     } catch {
       // Keep scheduler resilient

@@ -25,7 +25,7 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { HomeDashboardView } from './components/HomeDashboardView';
 import { DomoticsView } from './components/DomoticsView';
 import { SmartActionsView, type SmartActionDraftPayload } from './components/SmartActionsView';
-import type { DiscoveryScanResult } from './components/WifiDiscoveryPanel';
+import type { CategoryFilter, DiscoveryScanResult } from './components/WifiDiscoveryPanel';
 import { CamerasView } from './components/CamerasView';
 import { StreamingView } from './components/StreamingView';
 import { ContainerView } from './components/ContainerView';
@@ -53,6 +53,7 @@ import type {
   DeviceGroupSummary,
   DiscoveryState,
   FirmwareScanResult,
+  GroupSyncConfig,
   GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
@@ -601,20 +602,29 @@ export default function App() {
 
   const handleDeleteDevice = async (id: number) => {
     if (!token) return;
-    await apiFetch(`/api/devices/${id}`, token, { method: 'DELETE', timeoutMs: 20_000 });
+    const res = await apiFetch<{ ok: boolean; groups?: DeviceGroupSummary[] }>(`/api/devices/${id}`, token, {
+      method: 'DELETE',
+      timeoutMs: 20_000,
+    });
     setDevices((prev) => prev.filter((d) => d.id !== id));
+    if (Array.isArray(res.groups)) {
+      setDeviceGroups(res.groups);
+    }
   };
 
   const handleBulkDeleteDevices = async (ids: number[]) => {
     if (!token || ids.length === 0) return;
     const targetIds = Array.from(new Set(ids));
-    await apiFetch('/api/devices/bulk-delete', token, {
+    const res = await apiFetch<{ ok: boolean; groups?: DeviceGroupSummary[] }>('/api/devices/bulk-delete', token, {
       method: 'POST',
       body: JSON.stringify({ ids: targetIds }),
       timeoutMs: 20_000,
     });
     const removed = new Set(targetIds);
     setDevices((prev) => prev.filter((d) => !removed.has(d.id)));
+    if (Array.isArray(res.groups)) {
+      setDeviceGroups(res.groups);
+    }
     loadOverview(token).catch(() => {});
   };
 
@@ -851,9 +861,30 @@ export default function App() {
     return state;
   }, [token]);
 
-  const handleClearDiscovered = useCallback(async (scope: 'ignored' | 'pending') => {
+  const handleDeleteDiscovered = useCallback(async (id: number, includeIgnored: boolean) => {
     if (!token) throw new Error('Non authentifié');
-    const state = await apiFetch<DiscoveryState>(`/api/discovery/clear?scope=${scope}`, token, {
+    const state = await apiFetch<DiscoveryState>(
+      `/api/discovery/${id}${includeIgnored ? '?includeIgnored=1' : ''}`,
+      token,
+      { method: 'DELETE' }
+    );
+    setDiscovery(state);
+    return state;
+  }, [token]);
+
+  const handleClearDiscovered = useCallback(async (
+    scope: 'ignored' | 'pending' | 'all',
+    options?: { category?: CategoryFilter; includeIgnored?: boolean }
+  ) => {
+    if (!token) throw new Error('Non authentifié');
+    const params = new URLSearchParams({ scope });
+    if (options?.category && options.category !== 'all') {
+      params.set('category', options.category);
+    }
+    if (options?.includeIgnored) {
+      params.set('includeIgnored', '1');
+    }
+    const state = await apiFetch<DiscoveryState>(`/api/discovery/clear?${params.toString()}`, token, {
       method: 'DELETE',
     });
     setDiscovery(state);
@@ -902,6 +933,8 @@ export default function App() {
     name: string;
     memberIds: number[];
     syncEcosystems?: boolean;
+    syncConfig?: GroupSyncConfig;
+    applyNow?: boolean;
   }) => {
     if (!token) throw new Error('Non authentifié');
     const res = await apiFetch<{
@@ -914,6 +947,7 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
   }, [token]);
 
@@ -924,6 +958,8 @@ export default function App() {
       memberIds?: number[];
       addMemberIds?: number[];
       removeMemberIds?: number[];
+      syncConfig?: GroupSyncConfig;
+      applyNow?: boolean;
     }
   ) => {
     if (!token) throw new Error('Non authentifié');
@@ -937,6 +973,7 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
   }, [token]);
 
@@ -951,6 +988,7 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
   }, [token]);
 
@@ -1275,29 +1313,7 @@ export default function App() {
             </div>
           </div>
 
-          {!minimalTaskbar && (
-            <div className="hidden items-center gap-2 rounded-full border border-slate-200 bg-slate-50/80 px-3 py-2 text-[10px] text-slate-500 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-400 md:flex">
-              <span className={`h-1.5 w-1.5 rounded-full ${wsStatus === 'connected' ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-amber-400'}`} />
-              {connectedClients.length} appareil(s) synchronisé(s)
-            </div>
-          )}
-
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setMinimalTaskbar((v) => !v)}
-              aria-pressed={minimalTaskbar}
-              title={minimalTaskbar ? 'Afficher la barre des tâches complète' : 'Activer la barre des tâches minimaliste'}
-              className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition ${
-                minimalTaskbar
-                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:border-cyan-400/30 dark:bg-cyan-400/10 dark:text-cyan-200 py-1.5'
-                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07] py-2'
-              }`}
-            >
-              {minimalTaskbar ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{minimalTaskbar ? 'Complet' : 'Minimaliste'}</span>
-            </button>
-
             <button
               type="button"
               disabled={refreshing}
@@ -1385,6 +1401,7 @@ export default function App() {
               onAddDiscovered={handleAddDiscovered}
               onDismissDiscovered={handleDismissDiscovered}
               onRestoreDiscovered={handleRestoreDiscovered}
+              onDeleteDiscovered={handleDeleteDiscovered}
               onClearDiscovered={handleClearDiscovered}
               onToggleAutoScan={handleToggleAutoScan}
             />

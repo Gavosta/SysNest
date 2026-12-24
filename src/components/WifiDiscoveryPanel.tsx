@@ -46,10 +46,15 @@ interface WifiDiscoveryPanelProps {
   ) => Promise<unknown>;
   onDismiss: (id: number, includeIgnored: boolean) => Promise<DiscoveryState>;
   onRestore: (id: number) => Promise<DiscoveryState>;
-  onClear: (scope: 'ignored' | 'pending') => Promise<DiscoveryState>;
+  onDelete?: (id: number, includeIgnored: boolean) => Promise<DiscoveryState>;
+  onClear: (
+    scope: 'ignored' | 'pending' | 'all',
+    options?: { category?: CategoryFilter; includeIgnored?: boolean }
+  ) => Promise<DiscoveryState>;
   onToggleAutoScan: (enabled: boolean) => Promise<DiscoveryState>;
   categoryFilter?: CategoryFilter;
   onCategoryFilterChange?: (filter: CategoryFilter) => void;
+  searchQuery?: string;
 }
 
 export type CategoryFilter = 'all' | 'bulb' | 'plug' | 'sensor' | 'camera' | 'other';
@@ -125,10 +130,12 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
   onAdd,
   onDismiss,
   onRestore,
+  onDelete,
   onClear,
   onToggleAutoScan,
   categoryFilter: controlledCategoryFilter,
   onCategoryFilterChange,
+  searchQuery = '',
 }) => {
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -138,8 +145,11 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
   const categoryFilter = controlledCategoryFilter ?? internalCategoryFilter;
   const setCategoryFilter = (next: CategoryFilter) => {
     setInternalCategoryFilter(next);
+    setConfirmClearTab(false);
     onCategoryFilterChange?.(next);
   };
+  const [clearingTab, setClearingTab] = useState(false);
+  const [confirmClearTab, setConfirmClearTab] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<Record<number, { name: string; brand: DeviceBrand; category: DeviceCategory; room: string }>>({});
@@ -154,12 +164,40 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
     [candidates]
   );
 
+  const normalizedSearchTokens = useMemo(
+    () =>
+      searchQuery
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean),
+    [searchQuery]
+  );
+
   const filteredCandidates = useMemo(() => {
     return candidates.filter((c) => {
       if (!showIgnored && c.status !== 'pending') return false;
-      return matchesCategoryFilter(c.suggestedCategory, categoryFilter);
+      if (!matchesCategoryFilter(c.suggestedCategory, categoryFilter)) return false;
+      if (normalizedSearchTokens.length === 0) return true;
+      const haystack = [
+        c.name,
+        c.vendor,
+        c.suggestedBrand,
+        BRAND_LABELS[c.suggestedBrand] || '',
+        c.suggestedCategory,
+        CATEGORY_LABELS[c.suggestedCategory] || '',
+        c.ipAddress,
+        c.macAddress,
+        c.model,
+        c.protocol,
+        c.externalId,
+        c.ports.join(' '),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return normalizedSearchTokens.every((token) => haystack.includes(token));
     });
-  }, [candidates, categoryFilter, showIgnored]);
+  }, [candidates, categoryFilter, normalizedSearchTokens, showIgnored]);
 
   const getDraft = (c: DiscoveredDeviceCandidate) => {
     return (
@@ -203,6 +241,7 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
   const handleToggleShowIgnored = async () => {
     const next = !showIgnored;
     setShowIgnored(next);
+    setConfirmClearTab(false);
     try {
       await onRefresh(next);
     } catch {
@@ -260,6 +299,42 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
     }
   };
 
+  const handleDelete = async (c: DiscoveredDeviceCandidate) => {
+    if (!onDelete) return;
+    setBusyId(c.id);
+    setFeedback(null);
+    try {
+      await onDelete(c.id, showIgnored);
+      setFeedback(`« ${c.name} » effacé.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Impossible d’effacer cet appareil.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearCurrentTab = async () => {
+    setClearingTab(true);
+    setFeedback(null);
+    try {
+      const scope = showIgnored ? 'all' : 'pending';
+      await onClear(scope, {
+        category: categoryFilter,
+        includeIgnored: showIgnored,
+      });
+      setConfirmClearTab(false);
+      setFeedback(
+        categoryFilter === 'all'
+          ? 'Tous les appareils détectés ont été effacés.'
+          : `Les appareils de l’onglet « ${activeTabLabel} » ont été effacés.`
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Impossible d’effacer les appareils.');
+    } finally {
+      setClearingTab(false);
+    }
+  };
+
   const filterOptions: Array<{ key: CategoryFilter; label: string }> = [
     { key: 'all', label: 'Tous' },
     { key: 'bulb', label: 'Lumières' },
@@ -268,6 +343,7 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
     { key: 'camera', label: 'Caméras' },
     { key: 'other', label: 'Autres Wi-Fi' },
   ];
+  const activeTabLabel = filterOptions.find((o) => o.key === categoryFilter)?.label ?? 'Tous';
 
   const isCloudSandbox = discovery?.isCloudSandbox ?? false;
 
@@ -378,16 +454,50 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
           {discovery?.lastScanAt && (
             <span>
               Dernière vérif. : {new Date(discovery.lastScanAt.replace(' ', 'T') + (discovery.lastScanAt.includes('Z') ? '' : 'Z')).toLocaleString('fr-CA', { dateStyle: 'short', timeStyle: 'short' })}
             </span>
           )}
+          {filteredCandidates.length > 0 && (
+            confirmClearTab ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={clearingTab}
+                  onClick={handleClearCurrentTab}
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {clearingTab ? 'Effacement…' : `Confirmer (${filteredCandidates.length})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingTab}
+                  onClick={() => setConfirmClearTab(false)}
+                  className="inline-flex items-center rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  Annuler
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClearTab(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300 dark:hover:bg-rose-500/10"
+              >
+                <Trash2 className="h-3 w-3" />
+                {categoryFilter === 'all'
+                  ? `Tout effacer (${filteredCandidates.length})`
+                  : `Effacer ${activeTabLabel} (${filteredCandidates.length})`}
+              </button>
+            )
+          )}
           {showIgnored && ignoredCount > 0 && (
             <button
               type="button"
-              onClick={() => onClear('ignored')}
+              onClick={() => onClear('ignored', { includeIgnored: showIgnored })}
               className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300 dark:hover:bg-rose-500/10"
             >
               <Trash2 className="h-3 w-3" />
@@ -498,7 +608,19 @@ export const WifiDiscoveryPanel: React.FC<WifiDiscoveryPanelProps> = ({
                   </select>
                 </div>
 
-                <div className="mt-3 flex items-center justify-end gap-2">
+                <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                  {onDelete && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleDelete(c)}
+                      title="Effacer cet appareil détecté"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-slate-900 dark:text-rose-300 dark:hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Effacer
+                    </button>
+                  )}
                   {isIgnored ? (
                     <button
                       type="button"

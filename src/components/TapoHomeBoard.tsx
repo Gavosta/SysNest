@@ -292,6 +292,9 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
   const [organizingFavorites, setOrganizingFavorites] = useState(false);
   const [draggingFavKey, setDraggingFavKey] = useState<string | null>(null);
   const [dragOverFavKey, setDragOverFavKey] = useState<string | null>(null);
+  const [dragOverSide, setDragOverSide] = useState<'left' | 'right' | 'top' | 'bottom' | null>(null);
+  const touchDragKeyRef = useRef<string | null>(null);
+  const touchDropRef = useRef<{ key: string; position: 'before' | 'after' } | null>(null);
   const [presets, setPresets] = useState<PresetSwatch[]>(() => readPresets(userId));
 
   // Live camera feed lifecycle
@@ -362,19 +365,85 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
     [favoriteKeys, defaultFavoriteOrder, persistFavoriteOrder]
   );
 
+  const getDropPlacement = useCallback(
+    (rect: DOMRect, clientX: number, clientY: number): {
+      side: 'left' | 'right' | 'top' | 'bottom';
+      position: 'before' | 'after';
+    } => {
+      const dx = rect.width > 0 ? (clientX - (rect.left + rect.width / 2)) / rect.width : 0;
+      const dy = rect.height > 0 ? (clientY - (rect.top + rect.height / 2)) / rect.height : 0;
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        return dx < 0 ? { side: 'left', position: 'before' } : { side: 'right', position: 'after' };
+      }
+      return dy < 0 ? { side: 'top', position: 'before' } : { side: 'bottom', position: 'after' };
+    },
+    []
+  );
+
+  const clearFavoriteDrag = useCallback(() => {
+    setDraggingFavKey(null);
+    setDragOverFavKey(null);
+    setDragOverSide(null);
+    touchDragKeyRef.current = null;
+    touchDropRef.current = null;
+  }, []);
+
   const moveFavoriteToTarget = useCallback(
-    (sourceKey: string, targetKey: string) => {
+    (sourceKey: string, targetKey: string, position?: 'before' | 'after') => {
       if (sourceKey === targetKey) return;
       const current = [...(favoriteKeys ?? defaultFavoriteOrder)];
       const fromIndex = current.indexOf(sourceKey);
       const toIndex = current.indexOf(targetKey);
       if (fromIndex === -1 || toIndex === -1) return;
       const [moved] = current.splice(fromIndex, 1);
-      current.splice(toIndex, 0, moved);
+      if (position === 'before' || position === 'after') {
+        const nextTargetIndex = current.indexOf(targetKey);
+        const insertIndex = position === 'after' ? nextTargetIndex + 1 : nextTargetIndex;
+        current.splice(insertIndex, 0, moved);
+      } else {
+        current.splice(toIndex, 0, moved);
+      }
       persistFavoriteOrder(current);
     },
     [favoriteKeys, defaultFavoriteOrder, persistFavoriteOrder]
   );
+
+  useEffect(() => {
+    if (!organizingFavorites) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      const sourceKey = touchDragKeyRef.current;
+      if (!sourceKey) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const card = el?.closest<HTMLElement>('[data-fav-key]');
+      const targetKey = card?.dataset.favKey ?? null;
+      if (!card || !targetKey || targetKey === sourceKey) {
+        touchDropRef.current = null;
+        setDragOverFavKey(null);
+        setDragOverSide(null);
+        return;
+      }
+      const { side, position } = getDropPlacement(card.getBoundingClientRect(), e.clientX, e.clientY);
+      touchDropRef.current = { key: targetKey, position };
+      setDragOverFavKey(targetKey);
+      setDragOverSide(side);
+    };
+    const handlePointerUp = () => {
+      const sourceKey = touchDragKeyRef.current;
+      const drop = touchDropRef.current;
+      if (sourceKey && drop) {
+        moveFavoriteToTarget(sourceKey, drop.key, drop.position);
+      }
+      if (sourceKey) clearFavoriteDrag();
+    };
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [organizingFavorites, getDropPlacement, moveFavoriteToTarget, clearFavoriteDrag]);
 
   const shiftFavorite = useCallback(
     (key: string, delta: -1 | 1, visibleKeys: string[]) => {
@@ -1297,7 +1366,19 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="flex flex-wrap items-center justify-between gap-1.5 rounded-2xl bg-slate-900/85 px-2 py-1 text-white shadow-sm backdrop-blur-md"
       >
-        <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-300">
+        <span
+          onPointerDown={(e) => {
+            if (e.pointerType === 'mouse') return;
+            e.preventDefault();
+            e.stopPropagation();
+            touchDragKeyRef.current = key;
+            touchDropRef.current = null;
+            setDraggingFavKey(key);
+            setDragOverFavKey(null);
+            setDragOverSide(null);
+          }}
+          className="inline-flex touch-none select-none items-center gap-1 text-[10px] font-medium text-slate-300"
+        >
           <GripVertical className="h-3.5 w-3.5 cursor-grab active:cursor-grabbing" />
           <span className="hidden sm:inline">Déplacer</span>
         </span>
@@ -1348,6 +1429,64 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
     );
   }
 
+  function renderDropIndicator(side: 'left' | 'right' | 'top' | 'bottom' | null) {
+    if (!side) return null;
+    if (side === 'left') {
+      return <span aria-hidden="true" className="pointer-events-none absolute inset-y-2 left-0.5 z-20 w-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />;
+    }
+    if (side === 'right') {
+      return <span aria-hidden="true" className="pointer-events-none absolute inset-y-2 right-0.5 z-20 w-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />;
+    }
+    if (side === 'top') {
+      return <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 top-0.5 z-20 h-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />;
+    }
+    return <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 bottom-0.5 z-20 h-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />;
+  }
+
+  function buildFavoriteDragProps(key: string, isOrganizing: boolean) {
+    if (!isOrganizing) return {};
+    return {
+      'data-fav-key': key,
+      draggable: true,
+      onDragStart: (e: React.DragEvent) => {
+        setDraggingFavKey(key);
+        setDragOverFavKey(null);
+        setDragOverSide(null);
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', key);
+      },
+      onDragOver: (e: React.DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'move';
+        const source = draggingFavKey || touchDragKeyRef.current;
+        if (source === key) return;
+        const { side } = getDropPlacement(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+        if (dragOverFavKey !== key) setDragOverFavKey(key);
+        if (dragOverSide !== side) setDragOverSide(side);
+      },
+      onDragLeave: (e: React.DragEvent<HTMLElement>) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          if (dragOverFavKey === key) {
+            setDragOverFavKey(null);
+            setDragOverSide(null);
+          }
+        }
+      },
+      onDrop: (e: React.DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const source = draggingFavKey || e.dataTransfer.getData('text/plain');
+        if (source && source !== key) {
+          const { position } = getDropPlacement(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+          moveFavoriteToTarget(source, key, position);
+        }
+        clearFavoriteDrag();
+      },
+      onDragEnd: clearFavoriteDrag,
+    };
+  }
+
   function renderCameraCard(camera: HomeDevice, inFavoritesGrid: boolean) {
     const key = `device:${camera.id}`;
     const offline = camera.status === 'offline';
@@ -1361,33 +1500,7 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
     const span = favoriteSpans[key] ?? 2;
     const isOrganizing = inFavoritesGrid && organizingFavorites;
     const isDropTarget = isOrganizing && dragOverFavKey === key && draggingFavKey !== key;
-
-    const dragProps = isOrganizing
-      ? {
-          draggable: true,
-          onDragStart: (e: React.DragEvent) => {
-            setDraggingFavKey(key);
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', key);
-          },
-          onDragOver: (e: React.DragEvent) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (dragOverFavKey !== key) setDragOverFavKey(key);
-          },
-          onDrop: (e: React.DragEvent) => {
-            e.preventDefault();
-            const source = draggingFavKey || e.dataTransfer.getData('text/plain');
-            if (source) moveFavoriteToTarget(source, key);
-            setDraggingFavKey(null);
-            setDragOverFavKey(null);
-          },
-          onDragEnd: () => {
-            setDraggingFavKey(null);
-            setDragOverFavKey(null);
-          },
-        }
-      : {};
+    const dragProps = buildFavoriteDragProps(key, isOrganizing);
 
     return (
       <article
@@ -1401,11 +1514,12 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
             ? 'col-span-2 aspect-video md:row-span-2 md:aspect-auto md:h-full md:min-h-[270px]'
             : 'col-span-1 aspect-video'
         } ${
-          isOrganizing ? 'cursor-grab active:cursor-grabbing ring-1 ring-white/20' : 'cursor-pointer hover:-translate-y-0.5 hover:shadow-lg'
-        } ${isDropTarget ? 'ring-2 ring-sky-400 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
-          isOrganizing && draggingFavKey === key ? 'opacity-50' : ''
+          isOrganizing ? 'cursor-grab select-none active:cursor-grabbing ring-1 ring-white/20' : 'cursor-pointer hover:-translate-y-0.5 hover:shadow-lg'
+        } ${isDropTarget ? 'ring-2 ring-sky-400/80 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
+          isOrganizing && draggingFavKey === key ? 'opacity-45 scale-[0.98] ring-2 ring-sky-400/60' : ''
         }`}
       >
+        {isDropTarget && renderDropIndicator(dragOverSide)}
         {offline ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-slate-900 text-center">
             <CameraGlyph muted />
@@ -1591,33 +1705,7 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
     const span = favoriteSpans[key] ?? 1;
     const isOrganizing = inFavoritesGrid && organizingFavorites;
     const isDropTarget = isOrganizing && dragOverFavKey === key && draggingFavKey !== key;
-
-    const dragProps = isOrganizing
-      ? {
-          draggable: true,
-          onDragStart: (e: React.DragEvent) => {
-            setDraggingFavKey(key);
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', key);
-          },
-          onDragOver: (e: React.DragEvent) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (dragOverFavKey !== key) setDragOverFavKey(key);
-          },
-          onDrop: (e: React.DragEvent) => {
-            e.preventDefault();
-            const source = draggingFavKey || e.dataTransfer.getData('text/plain');
-            if (source) moveFavoriteToTarget(source, key);
-            setDraggingFavKey(null);
-            setDragOverFavKey(null);
-          },
-          onDragEnd: () => {
-            setDraggingFavKey(null);
-            setDragOverFavKey(null);
-          },
-        }
-      : {};
+    const dragProps = buildFavoriteDragProps(key, isOrganizing);
 
     if (tile.kind === 'group') {
       const { group } = tile;
@@ -1630,16 +1718,17 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
           onClick={() => {
             if (!isOrganizing) setDetailTarget({ kind: 'group', id: group.id });
           }}
-          className={`flex min-h-[128px] flex-col justify-between gap-2 rounded-3xl bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.05)] transition dark:bg-slate-900 ${
+          className={`relative flex min-h-[128px] flex-col justify-between gap-2 rounded-3xl bg-white p-4 shadow-[0_2px_14px_rgba(15,23,42,0.05)] transition dark:bg-slate-900 ${
             inFavoritesGrid && span === 2 ? 'col-span-2' : 'col-span-1'
           } ${
             isOrganizing
-              ? 'cursor-grab active:cursor-grabbing ring-1 ring-sky-400/40'
+              ? 'cursor-grab select-none active:cursor-grabbing ring-1 ring-sky-400/40'
               : 'cursor-pointer hover:-translate-y-0.5 hover:shadow-md'
-          } ${isDropTarget ? 'ring-2 ring-sky-500 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
-            isOrganizing && draggingFavKey === key ? 'opacity-50' : ''
+          } ${isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
+            isOrganizing && draggingFavKey === key ? 'opacity-45 scale-[0.98] ring-2 ring-sky-400/60' : ''
           }`}
         >
+          {isDropTarget && renderDropIndicator(dragOverSide)}
           {isOrganizing && renderFavoriteToolbar(key, group.name, 1)}
 
           <div className="flex items-start justify-between gap-2">
@@ -1720,16 +1809,17 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
         onClick={() => {
           if (!isOrganizing) setDetailTarget({ kind: 'device', id: device.id });
         }}
-        className={`flex min-h-[128px] flex-col justify-between gap-2 rounded-3xl p-4 shadow-[0_2px_14px_rgba(15,23,42,0.05)] transition ${
+        className={`relative flex min-h-[128px] flex-col justify-between gap-2 rounded-3xl p-4 shadow-[0_2px_14px_rgba(15,23,42,0.05)] transition ${
           offline ? 'bg-white/75 dark:bg-slate-900/60' : 'bg-white dark:bg-slate-900'
         } ${inFavoritesGrid && span === 2 ? 'col-span-2' : 'col-span-1'} ${
           isOrganizing
-            ? 'cursor-grab active:cursor-grabbing ring-1 ring-sky-400/40'
+            ? 'cursor-grab select-none active:cursor-grabbing ring-1 ring-sky-400/40'
             : 'cursor-pointer hover:-translate-y-0.5 hover:shadow-md'
-        } ${isDropTarget ? 'ring-2 ring-sky-500 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
-          isOrganizing && draggingFavKey === key ? 'opacity-50' : ''
+        } ${isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-2 ring-offset-slate-900 scale-[1.01]' : ''} ${
+          isOrganizing && draggingFavKey === key ? 'opacity-45 scale-[0.98] ring-2 ring-sky-400/60' : ''
         }`}
       >
+        {isDropTarget && renderDropIndicator(dragOverSide)}
         {isOrganizing && renderFavoriteToolbar(key, device.name, 1)}
 
         <div className="flex items-start justify-between gap-2">
@@ -1929,7 +2019,7 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
       {isFavoritesTab && organizingFavorites && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-sky-500/10 px-4 py-2.5 text-xs text-slate-700 dark:bg-sky-500/15 dark:text-sky-100">
           <span>
-            Glissez-déposez vos favoris pour les mélanger librement (caméras, groupes et appareils), utilisez ←/→, ajustez leur taille (1×/2×) ou retirez-les avec ×.
+            Glissez librement vos tuiles dans toutes les directions (gauche, droite, haut, bas) pour les réorganiser, ajustez leur taille (1×/2×) ou retirez-les avec ×.
           </span>
           <button
             type="button"
@@ -1968,7 +2058,19 @@ export const TapoHomeBoard: React.FC<TapoHomeBoardProps> = ({
           </button>
         </div>
       ) : isFavoritesTab ? (
-        <div className="grid grid-flow-dense grid-cols-2 gap-3.5 md:grid-cols-3 xl:grid-cols-4">
+        <div
+          className="grid grid-flow-dense grid-cols-2 gap-3.5 md:grid-cols-3 xl:grid-cols-4"
+          onDragOver={(e) => {
+            if (!organizingFavorites) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+          }}
+          onDrop={(e) => {
+            if (!organizingFavorites) return;
+            e.preventDefault();
+            clearFavoriteDrag();
+          }}
+        >
           {orderedFavoriteTiles.map((tile) => renderBoardTileCard(tile, true))}
         </div>
       ) : (

@@ -178,19 +178,39 @@ function readHomeWidgetLayout(userId: number, isAdmin: boolean): HomeWidgetInsta
   }
 }
 
+type WidgetDropSide = 'left' | 'right' | 'top' | 'bottom';
+
+function getWidgetDropPlacement(
+  rect: DOMRect,
+  clientX: number,
+  clientY: number
+): { side: WidgetDropSide; position: 'before' | 'after' } {
+  const dx = rect.width > 0 ? (clientX - (rect.left + rect.width / 2)) / rect.width : 0;
+  const dy = rect.height > 0 ? (clientY - (rect.top + rect.height / 2)) / rect.height : 0;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx < 0 ? { side: 'left', position: 'before' } : { side: 'right', position: 'after' };
+  }
+  return dy < 0 ? { side: 'top', position: 'before' } : { side: 'bottom', position: 'after' };
+}
+
 function WidgetCard({
   widget,
   title,
   index,
   count,
   editing,
+  isDragging,
+  dropSide,
   onMove,
   onUpdate,
   onDuplicate,
   onRemove,
   onDragStart,
+  onDragOverTarget,
+  onDragLeaveTarget,
   onDragEnd,
   onDrop,
+  onTouchDragStart,
   children,
 }: {
   widget: HomeWidgetInstance;
@@ -198,13 +218,18 @@ function WidgetCard({
   index: number;
   count: number;
   editing: boolean;
+  isDragging: boolean;
+  dropSide: WidgetDropSide | null;
   onMove: (id: string, offset: -1 | 1) => void;
   onUpdate: (widget: HomeWidgetInstance) => void;
   onDuplicate: (id: string) => void;
   onRemove: (id: string) => void;
   onDragStart: (id: string) => void;
+  onDragOverTarget: (id: string, side: WidgetDropSide) => void;
+  onDragLeaveTarget: (id: string) => void;
   onDragEnd: () => void;
-  onDrop: (id: string) => void;
+  onDrop: (sourceId: string | null, targetId: string, position: 'before' | 'after') => void;
+  onTouchDragStart: (id: string) => void;
   children: React.ReactNode;
 }) {
   const [customizing, setCustomizing] = useState(false);
@@ -222,30 +247,75 @@ function WidgetCard({
       : 'md:col-span-1 xl:col-span-1';
   return (
     <article
+      data-widget-id={widget.instanceId}
+      draggable={editing}
+      onDragStart={(event) => {
+        if (!editing) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('input, select, textarea')) {
+          event.preventDefault();
+          return;
+        }
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', widget.instanceId);
+        onDragStart(widget.instanceId);
+      }}
       onDragOver={(event) => {
-        if (editing) event.preventDefault();
+        if (!editing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = 'move';
+        const { side } = getWidgetDropPlacement(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY);
+        onDragOverTarget(widget.instanceId, side);
+      }}
+      onDragLeave={(event) => {
+        if (!editing) return;
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          onDragLeaveTarget(widget.instanceId);
+        }
       }}
       onDrop={(event) => {
         if (!editing) return;
         event.preventDefault();
-        onDrop(widget.instanceId);
+        event.stopPropagation();
+        const sourceId = event.dataTransfer.getData('text/plain') || null;
+        const { position } = getWidgetDropPlacement(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY);
+        onDrop(sourceId, widget.instanceId, position);
       }}
-      className={`group min-w-0 overflow-hidden rounded-2xl border bg-white/80 p-4 shadow-sm backdrop-blur-xl transition duration-200 hover:-translate-y-0.5 hover:shadow-lg dark:bg-gradient-to-br dark:from-slate-800/85 dark:to-slate-900/80 dark:shadow-[0_16px_40px_-24px_rgba(0,0,0,0.8)] ${accentClasses[widget.accent]} ${widthClass}`}
+      onDragEnd={() => {
+        if (editing) onDragEnd();
+      }}
+      className={`group relative min-w-0 overflow-hidden rounded-2xl border bg-white/80 p-4 shadow-sm backdrop-blur-xl transition duration-200 dark:bg-gradient-to-br dark:from-slate-800/85 dark:to-slate-900/80 dark:shadow-[0_16px_40px_-24px_rgba(0,0,0,0.8)] ${accentClasses[widget.accent]} ${widthClass} ${
+        editing ? 'cursor-grab select-none active:cursor-grabbing' : 'hover:-translate-y-0.5 hover:shadow-lg'
+      } ${isDragging ? 'opacity-45 scale-[0.98] ring-2 ring-sky-400/60' : ''} ${
+        dropSide ? 'ring-2 ring-sky-400/80 ring-offset-2 ring-offset-slate-900' : ''
+      }`}
     >
+      {dropSide === 'left' && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-2 left-0.5 z-20 w-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />
+      )}
+      {dropSide === 'right' && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-y-2 right-0.5 z-20 w-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />
+      )}
+      {dropSide === 'top' && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 top-0.5 z-20 h-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />
+      )}
+      {dropSide === 'bottom' && (
+        <span aria-hidden="true" className="pointer-events-none absolute inset-x-2 bottom-0.5 z-20 h-1.5 rounded-full bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]" />
+      )}
       <header className="mb-3 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           {editing && (
             <button
               type="button"
-              draggable
-              onDragStart={(event) => {
-                event.dataTransfer.effectAllowed = 'move';
-                event.dataTransfer.setData('text/plain', widget.instanceId);
-                onDragStart(widget.instanceId);
+              onPointerDown={(event) => {
+                if (event.pointerType === 'mouse') return;
+                event.preventDefault();
+                event.stopPropagation();
+                onTouchDragStart(widget.instanceId);
               }}
-              onDragEnd={onDragEnd}
               aria-label={`Déplacer le widget ${title}`}
-              title="Glissez pour déplacer"
+              title="Glissez dans n'importe quelle direction"
               className="cursor-grab touch-none rounded p-1 text-slate-400 hover:bg-slate-100 active:cursor-grabbing dark:hover:bg-slate-800"
             >
               <GripVertical className="h-4 w-4" />
@@ -635,7 +705,56 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
   const [widgets, setWidgets] = useState<HomeWidgetInstance[]>(() => readHomeWidgetLayout(userId, isAdmin));
   const [widgetToAdd, setWidgetToAdd] = useState('');
   const [draggingWidget, setDraggingWidget] = useState<string | null>(null);
+  const [dragOverWidget, setDragOverWidget] = useState<string | null>(null);
+  const [dragOverWidgetSide, setDragOverWidgetSide] = useState<WidgetDropSide | null>(null);
+  const touchWidgetDragRef = useRef<string | null>(null);
+  const touchWidgetDropRef = useRef<{ id: string; position: 'before' | 'after' } | null>(null);
   const [customizing, setCustomizing] = useState(false);
+
+  const clearWidgetDrag = useCallback(() => {
+    setDraggingWidget(null);
+    setDragOverWidget(null);
+    setDragOverWidgetSide(null);
+    touchWidgetDragRef.current = null;
+    touchWidgetDropRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!customizing) return;
+    const handlePointerMove = (event: PointerEvent) => {
+      const sourceId = touchWidgetDragRef.current;
+      if (!sourceId) return;
+      const el = document.elementFromPoint(event.clientX, event.clientY);
+      const card = el?.closest<HTMLElement>('[data-widget-id]');
+      const targetId = card?.dataset.widgetId ?? null;
+      if (!card || !targetId || targetId === sourceId) {
+        touchWidgetDropRef.current = null;
+        setDragOverWidget(null);
+        setDragOverWidgetSide(null);
+        return;
+      }
+      const { side, position } = getWidgetDropPlacement(card.getBoundingClientRect(), event.clientX, event.clientY);
+      touchWidgetDropRef.current = { id: targetId, position };
+      setDragOverWidget(targetId);
+      setDragOverWidgetSide(side);
+    };
+    const handlePointerUp = () => {
+      const sourceId = touchWidgetDragRef.current;
+      const drop = touchWidgetDropRef.current;
+      if (sourceId && drop) {
+        setWidgets((current) => moveHomeWidget(current, sourceId, drop.id, drop.position));
+      }
+      if (sourceId) clearWidgetDrag();
+    };
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [customizing, clearWidgetDrag]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRoom, setSelectedRoom] = useState('Tout');
   const [deviceControlError, setDeviceControlError] = useState('');
@@ -1158,6 +1277,11 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
         </div>
       </section>
       {storageError && <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">{storageError}</p>}
+      {customizing && widgets.length > 0 && (
+        <div className="rounded-2xl bg-sky-500/10 px-4 py-2.5 text-xs text-slate-700 dark:bg-sky-500/15 dark:text-sky-100">
+          Glissez librement vos widgets dans toutes les directions (gauche, droite, haut, bas) pour les réorganiser.
+        </div>
+      )}
       {widgets.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500 dark:border-white/15 dark:bg-white/[0.02]">
           Aucun widget sur l’accueil. Activez le mode personnalisation pour en ajouter.
@@ -1167,7 +1291,19 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
           Aucun widget ne correspond à cette recherche.
         </div>
       ) : (
-        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div
+          className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-4"
+          onDragOver={(event) => {
+            if (!customizing) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+          }}
+          onDrop={(event) => {
+            if (!customizing) return;
+            event.preventDefault();
+            clearWidgetDrag();
+          }}
+        >
           {visibleWidgets.map((widget) => {
             const index = widgets.findIndex((entry) => entry.instanceId === widget.instanceId);
             const definition = HOME_WIDGETS.find((entry) => entry.id === widget.widgetId);
@@ -1659,15 +1795,42 @@ export const HomeDashboardView: React.FC<HomeDashboardViewProps> = ({
                 index={index}
                 count={widgets.length}
                 editing={customizing}
+                isDragging={customizing && draggingWidget === widget.instanceId}
+                dropSide={customizing && dragOverWidget === widget.instanceId && draggingWidget !== widget.instanceId ? dragOverWidgetSide : null}
                 onMove={moveWidget}
                 onUpdate={updateWidget}
                 onDuplicate={duplicateWidget}
                 onRemove={removeWidget}
-                onDragStart={setDraggingWidget}
-                onDragEnd={() => setDraggingWidget(null)}
-                onDrop={(target) => {
-                  if (draggingWidget) setWidgets((current) => moveHomeWidget(current, draggingWidget, target));
-                  setDraggingWidget(null);
+                onDragStart={(id) => {
+                  setDraggingWidget(id);
+                  setDragOverWidget(null);
+                  setDragOverWidgetSide(null);
+                }}
+                onDragOverTarget={(id, side) => {
+                  if (draggingWidget === id) return;
+                  if (dragOverWidget !== id) setDragOverWidget(id);
+                  if (dragOverWidgetSide !== side) setDragOverWidgetSide(side);
+                }}
+                onDragLeaveTarget={(id) => {
+                  if (dragOverWidget === id) {
+                    setDragOverWidget(null);
+                    setDragOverWidgetSide(null);
+                  }
+                }}
+                onDragEnd={clearWidgetDrag}
+                onDrop={(sourceFromTransfer, target, position) => {
+                  const source = draggingWidget || sourceFromTransfer;
+                  if (source && source !== target) {
+                    setWidgets((current) => moveHomeWidget(current, source, target, position));
+                  }
+                  clearWidgetDrag();
+                }}
+                onTouchDragStart={(id) => {
+                  touchWidgetDragRef.current = id;
+                  touchWidgetDropRef.current = null;
+                  setDraggingWidget(id);
+                  setDragOverWidget(null);
+                  setDragOverWidgetSide(null);
                 }}
               >
                 {content}

@@ -108,13 +108,20 @@ export function normalizeHomeWidgetLayout(value: unknown, isAdmin: boolean): Hom
 export function moveHomeWidget(
   widgets: HomeWidgetInstance[],
   movingId: string,
-  targetId: string
+  targetId: string,
+  position?: 'before' | 'after'
 ): HomeWidgetInstance[] {
   const from = widgets.findIndex((widget) => widget.instanceId === movingId);
   const to = widgets.findIndex((widget) => widget.instanceId === targetId);
   if (from < 0 || to < 0 || from === to) return widgets;
   const reordered = [...widgets];
   const [moving] = reordered.splice(from, 1);
+  if (position === 'before' || position === 'after') {
+    const targetIndex = reordered.findIndex((widget) => widget.instanceId === targetId);
+    const insertAt = position === 'after' ? targetIndex + 1 : targetIndex;
+    reordered.splice(insertAt, 0, moving);
+    return reordered;
+  }
   reordered.splice(from < to ? to - 1 : to, 0, moving);
   return reordered;
 }

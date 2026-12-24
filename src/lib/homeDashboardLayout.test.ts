@@ -55,4 +55,16 @@ test('moves a widget instance to the dropped instance position', () => {
     moveHomeWidget(widgets, 'weather', 'tapo').map((widget) => widget.instanceId),
     ['server', 'weather', 'tapo']
   );
+  assert.deepEqual(
+    moveHomeWidget(widgets, 'weather', 'server', 'after').map((widget) => widget.instanceId),
+    ['server', 'weather', 'tapo']
+  );
+  assert.deepEqual(
+    moveHomeWidget(widgets, 'tapo', 'server', 'before').map((widget) => widget.instanceId),
+    ['weather', 'tapo', 'server']
+  );
+  assert.deepEqual(
+    moveHomeWidget(widgets, 'weather', 'tapo', 'after').map((widget) => widget.instanceId),
+    ['server', 'tapo', 'weather']
+  );
 });

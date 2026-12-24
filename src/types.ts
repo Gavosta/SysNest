@@ -240,6 +240,17 @@ export interface AlexaSmarthomeDevice {
   groups: string[];
 }
 
+export interface GroupSyncConfig {
+  brightness: number | null;
+  colorMode: 'none' | 'temp' | 'color';
+  colorTemp: number | null;
+  colorHex: string | null;
+  scheduleEnabled: boolean;
+  onTime: string;
+  offTime: string;
+  days: number[];
+}
+
 export interface DeviceGroupSummary {
   id: string;
   externalId: string;
@@ -251,6 +262,7 @@ export interface DeviceGroupSummary {
   controllableCount: number;
   deviceIds: number[];
   alexaEntityIds: string[];
+  syncConfig?: GroupSyncConfig | null;
   updatedAt: string;
 }
 

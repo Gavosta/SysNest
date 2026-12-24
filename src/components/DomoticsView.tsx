@@ -22,6 +22,8 @@ import {
   Copy,
   Check,
   Wifi,
+  Clock,
+  Search,
 } from 'lucide-react';
 import { SelectionBar } from './SelectionBar';
 import { PasswordInput } from './PasswordInput';
@@ -42,6 +44,7 @@ import type {
   DeviceGroupSummary,
   DeviceSource,
   DiscoveryState,
+  GroupSyncConfig,
   GroupSyncResult,
   HomeDevice,
   IntegrationsStatus,
@@ -144,6 +147,8 @@ interface DomoticsViewProps {
     name: string;
     memberIds: number[];
     syncEcosystems?: boolean;
+    syncConfig?: GroupSyncConfig;
+    applyNow?: boolean;
   }) => Promise<{
     group: DeviceGroupSummary | null;
     groups: DeviceGroupSummary[];
@@ -156,6 +161,8 @@ interface DomoticsViewProps {
       memberIds?: number[];
       addMemberIds?: number[];
       removeMemberIds?: number[];
+      syncConfig?: GroupSyncConfig;
+      applyNow?: boolean;
     }
   ) => Promise<{
     group: DeviceGroupSummary | null;
@@ -187,7 +194,11 @@ interface DomoticsViewProps {
   ) => Promise<HomeDevice>;
   onDismissDiscovered?: (id: number, includeIgnored: boolean) => Promise<DiscoveryState>;
   onRestoreDiscovered?: (id: number) => Promise<DiscoveryState>;
-  onClearDiscovered?: (scope: 'ignored' | 'pending') => Promise<DiscoveryState>;
+  onDeleteDiscovered?: (id: number, includeIgnored: boolean) => Promise<DiscoveryState>;
+  onClearDiscovered?: (
+    scope: 'ignored' | 'pending' | 'all',
+    options?: { category?: CategoryFilter; includeIgnored?: boolean }
+  ) => Promise<DiscoveryState>;
   onToggleAutoScan?: (enabled: boolean) => Promise<DiscoveryState>;
 }
 
@@ -314,6 +325,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   onAddDiscovered,
   onDismissDiscovered,
   onRestoreDiscovered,
+  onDeleteDiscovered,
   onClearDiscovered,
   onToggleAutoScan,
 }) => {
@@ -340,6 +352,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [syncingGroups, setSyncingGroups] = useState(false);
   const [controllingGroupId, setControllingGroupId] = useState<string | null>(null);
   const [groupBrightnessDrafts, setGroupBrightnessDrafts] = useState<Record<string, number>>({});
+  const [groupTempDrafts, setGroupTempDrafts] = useState<Record<string, number>>({});
   const [syncingRoutines, setSyncingRoutines] = useState(false);
   const [tapoEmail, setTapoEmail] = useState(integrations?.tapoEmail || '');
   const [tapoPassword, setTapoPassword] = useState('');
@@ -417,7 +430,18 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const [groupNameInput, setGroupNameInput] = useState('');
   const [groupMemberIds, setGroupMemberIds] = useState<number[]>([]);
   const [groupDeviceSearch, setGroupDeviceSearch] = useState('');
+  const [groupDeviceCatFilter, setGroupDeviceCatFilter] = useState<'all' | 'bulb' | 'plug' | 'sensor' | 'camera'>('all');
   const [groupSyncCloud, setGroupSyncCloud] = useState(true);
+  const [groupSyncBrightnessEnabled, setGroupSyncBrightnessEnabled] = useState(false);
+  const [groupSyncBrightness, setGroupSyncBrightness] = useState(80);
+  const [groupSyncColorMode, setGroupSyncColorMode] = useState<'none' | 'temp' | 'color'>('none');
+  const [groupSyncColorTemp, setGroupSyncColorTemp] = useState(4000);
+  const [groupSyncColorHex, setGroupSyncColorHex] = useState('#3b82f6');
+  const [groupScheduleEnabled, setGroupScheduleEnabled] = useState(false);
+  const [groupOnTime, setGroupOnTime] = useState('18:00');
+  const [groupOffTime, setGroupOffTime] = useState('23:00');
+  const [groupScheduleDays, setGroupScheduleDays] = useState<number[]>([0, 1, 2, 3, 4, 5, 6]);
+  const [groupApplyNow, setGroupApplyNow] = useState(true);
   const [savingGroup, setSavingGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
@@ -537,20 +561,65 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
   const isCategoryFiltered = categoryFilter !== 'all';
 
   const query = search.trim().toLowerCase();
+  const queryTokens = useMemo(() => query.split(/\s+/).filter(Boolean), [query]);
+  const brandSearchLabel = (brand: DeviceBrand): string => {
+    switch (brand) {
+      case 'tapo':
+        return 'tapo tp-link tplink';
+      case 'tplink':
+        return 'tp-link tplink kasa';
+      case 'alexa':
+        return 'alexa amazon echo';
+      case 'camera':
+        return 'caméra camera ip rtsp onvif';
+      default:
+        return 'wi-fi wifi client réseau reseau';
+    }
+  };
+  const categorySearchLabel = (cat: DeviceCategory): string => {
+    switch (cat) {
+      case 'bulb':
+        return 'lumière lumiere ampoule bulb';
+      case 'plug':
+        return 'prise plug';
+      case 'sensor':
+        return 'capteur sensor';
+      case 'camera':
+        return 'caméra camera';
+      case 'echo':
+        return 'echo enceinte speaker alexa';
+      case 'router':
+        return 'routeur router';
+      default:
+        return 'client wi-fi wifi';
+    }
+  };
+
   const matchesSearch = (d: HomeDevice) => {
     if (!isCategoryFiltered && activeGroup && !activeGroup.deviceIds.includes(d.id) && d.room !== activeGroup.name && !d.groups.includes(activeGroup.name)) {
       return false;
     }
-    return (
-      !query ||
-      d.name.toLowerCase().includes(query) ||
-      d.room.toLowerCase().includes(query) ||
-      d.groups.some((g) => g.toLowerCase().includes(query)) ||
-      d.ipAddress.toLowerCase().includes(query) ||
-      d.macAddress.toLowerCase().includes(query) ||
-      (d.description || '').toLowerCase().includes(query) ||
-      d.model.toLowerCase().includes(query)
-    );
+    if (queryTokens.length === 0) return true;
+    const haystack = [
+      d.name,
+      d.brand,
+      brandSearchLabel(d.brand),
+      d.category,
+      categorySearchLabel(d.category),
+      d.room,
+      ...d.groups,
+      d.ipAddress,
+      d.macAddress,
+      d.model,
+      d.description || '',
+      d.wifiBand || '',
+      d.source || '',
+      d.status === 'online' ? 'online en ligne actif' : d.status === 'offline' ? 'offline hors ligne' : 'standby veille',
+      d.isOn ? 'allumé allume on' : 'éteint eteint off',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return queryTokens.every((token) => haystack.includes(token));
   };
 
   const tapoDevices = devices.filter(
@@ -984,18 +1053,41 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setGroupNameInput('');
     setGroupMemberIds(initialMemberIds);
     setGroupDeviceSearch('');
+    setGroupDeviceCatFilter('all');
     setGroupSyncCloud(true);
+    setGroupSyncBrightnessEnabled(false);
+    setGroupSyncBrightness(80);
+    setGroupSyncColorMode('none');
+    setGroupSyncColorTemp(4000);
+    setGroupSyncColorHex('#3b82f6');
+    setGroupScheduleEnabled(false);
+    setGroupOnTime('18:00');
+    setGroupOffTime('23:00');
+    setGroupScheduleDays([0, 1, 2, 3, 4, 5, 6]);
+    setGroupApplyNow(true);
     setConfirmDeleteGroup(false);
     setGroupModalError('');
   }
 
   function openEditGroupModal(group: DeviceGroupSummary) {
+    const sc = group.syncConfig;
     setGroupModalMode('edit');
     setEditingGroup(group);
     setGroupNameInput(group.name);
     setGroupMemberIds([...group.deviceIds]);
     setGroupDeviceSearch('');
+    setGroupDeviceCatFilter('all');
     setGroupSyncCloud(true);
+    setGroupSyncBrightnessEnabled(typeof sc?.brightness === 'number');
+    setGroupSyncBrightness(typeof sc?.brightness === 'number' ? sc.brightness : 80);
+    setGroupSyncColorMode(sc?.colorMode ?? 'none');
+    setGroupSyncColorTemp(typeof sc?.colorTemp === 'number' ? sc.colorTemp : 4000);
+    setGroupSyncColorHex(sc?.colorHex || '#3b82f6');
+    setGroupScheduleEnabled(Boolean(sc?.scheduleEnabled));
+    setGroupOnTime(sc?.onTime || '18:00');
+    setGroupOffTime(sc?.offTime || '23:00');
+    setGroupScheduleDays(sc?.days?.length ? [...sc.days] : [0, 1, 2, 3, 4, 5, 6]);
+    setGroupApplyNow(false);
     setConfirmDeleteGroup(false);
     setGroupModalError('');
   }
@@ -1005,6 +1097,19 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setEditingGroup(null);
     setConfirmDeleteGroup(false);
     setGroupModalError('');
+  }
+
+  function buildModalSyncConfig(): GroupSyncConfig {
+    return {
+      brightness: groupSyncBrightnessEnabled ? groupSyncBrightness : null,
+      colorMode: groupSyncColorMode,
+      colorTemp: groupSyncColorMode === 'temp' ? groupSyncColorTemp : null,
+      colorHex: groupSyncColorMode === 'color' ? groupSyncColorHex : null,
+      scheduleEnabled: groupScheduleEnabled,
+      onTime: groupScheduleEnabled ? groupOnTime : '',
+      offTime: groupScheduleEnabled ? groupOffTime : '',
+      days: groupScheduleDays.length > 0 ? [...groupScheduleDays].sort((a, b) => a - b) : [0, 1, 2, 3, 4, 5, 6],
+    };
   }
 
   async function handleSaveGroupSubmit(e: React.FormEvent) {
@@ -1017,29 +1122,39 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
     setSavingGroup(true);
     setGroupModalError('');
     setSyncMessage(null);
+    const syncConfig = buildModalSyncConfig();
+    const hasLightingSync =
+      typeof syncConfig.brightness === 'number' ||
+      (syncConfig.colorMode === 'temp' && typeof syncConfig.colorTemp === 'number') ||
+      (syncConfig.colorMode === 'color' && Boolean(syncConfig.colorHex));
+    const applyNow = groupApplyNow && hasLightingSync;
     try {
       if (groupModalMode === 'edit' && editingGroup) {
         const res = await onUpdateDeviceGroup(editingGroup.id, {
           name: cleanName,
           memberIds: groupMemberIds,
+          syncConfig,
+          applyNow,
         });
         const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
         const hasUnsynced = res.syncResults.some((r) => !r.synced);
         setSyncMessage({
           type: hasUnsynced ? 'warning' : 'ok',
-          text: `Groupe « ${cleanName} » mis à jour (${groupMemberIds.length} appareil(s))${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
+          text: `Groupe « ${cleanName} » mis à jour (${groupMemberIds.length} appareil(s))${applyNow ? ' et synchronisé' : ''}${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
         });
       } else {
         const res = await onCreateDeviceGroup({
           name: cleanName,
           memberIds: groupMemberIds,
           syncEcosystems: groupSyncCloud,
+          syncConfig,
+          applyNow,
         });
         const notes = res.syncResults.map((r) => r.detail).filter(Boolean);
         const hasUnsynced = res.syncResults.some((r) => !r.synced);
         setSyncMessage({
           type: hasUnsynced ? 'warning' : 'ok',
-          text: `Groupe « ${cleanName} » créé (${groupMemberIds.length} appareil(s))${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
+          text: `Groupe « ${cleanName} » créé (${groupMemberIds.length} appareil(s))${applyNow ? ' et synchronisé' : ''}${notes.length > 0 ? ` — ${notes.join(' · ')}` : ''}`,
         });
       }
       closeGroupModal();
@@ -1328,7 +1443,44 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               <KeyRound className="w-3.5 h-3.5" />
               <span>{integrations?.hasTapoPassword ? 'Compte Tapo connecté' : 'Connecter compte TP-Link Tapo'}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Ajout manuel</span>
+            </button>
           </div>
+        </div>
+
+        {/* Global Search Bar (brand, IP, MAC, name, room, model, category, status) */}
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Rechercher par marque (Tapo, Kasa, Alexa…), IP, MAC, nom, pièce, modèle ou catégorie…"
+            aria-label="Rechercher des appareils par marque, IP, MAC, nom, pièce ou modèle"
+            className="w-full pl-9 pr-24 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-600 focus:border-sky-600 transition-colors"
+          />
+          {query && (
+            <div className="absolute right-2 flex items-center gap-1.5">
+              <span className="rounded bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                {devices.filter(matchesSearch).length} résultat(s)
+              </span>
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Effacer la recherche"
+                className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
         {syncMessage && (
@@ -1357,71 +1509,6 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
           </div>
         )}
       </section>
-
-      {/* Toolbar: Segmented Filter + Search + Add */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-          {(
-            [
-              { id: 'all', label: 'Vue complète' },
-              { id: 'tapo', label: 'Accessoires Tapo' },
-              { id: 'network', label: 'TP-Link & Wi-Fi' },
-              { id: 'ips', label: 'IP Wi-Fi' },
-              { id: 'alexa', label: 'Alexa & Routines' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                setFilter(t.id);
-                setCategoryFilter('all');
-              }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                filter === t.id && !isCategoryFiltered
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filtrer par nom, pièce ou IP..."
-            className="w-full sm:w-56 px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-600"
-          />
-          {visibleSelectableIds.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                const allSelected = visibleSelectableIds.every((id) =>
-                  selectedDeviceIds.includes(id)
-                );
-                setSelectedDeviceIds(allSelected ? [] : visibleSelectableIds);
-              }}
-              className="px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {visibleSelectableIds.every((id) => selectedDeviceIds.includes(id))
-                ? 'Tout désélectionner'
-                : 'Tout sélectionner'}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowAddModal(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Ajout manuel
-          </button>
-        </div>
-      </div>
 
       <SelectionBar
         selectedCount={selectedDeviceIds.length}
@@ -1506,9 +1593,11 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             onAdd={onAddDiscovered}
             onDismiss={onDismissDiscovered}
             onRestore={onRestoreDiscovered}
+            onDelete={onDeleteDiscovered}
             onClear={onClearDiscovered}
             onToggleAutoScan={onToggleAutoScan}
             categoryFilter={categoryFilter}
+            searchQuery={search}
             onCategoryFilterChange={(next) => {
               setCategoryFilter(next);
               if (next !== 'all') setSelectedGroupId(null);
@@ -1559,7 +1648,17 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-              {deviceGroups.map((group) => {
+              {deviceGroups
+                .filter((group) => {
+                  if (queryTokens.length === 0) return true;
+                  const memberText = devices
+                    .filter((dev) => group.deviceIds.includes(dev.id))
+                    .map((dev) => `${dev.name} ${dev.brand} ${brandSearchLabel(dev.brand)} ${dev.ipAddress} ${dev.macAddress} ${dev.model}`)
+                    .join(' ');
+                  const haystack = `${group.name} ${group.ecosystem} ${memberText}`.toLowerCase();
+                  return queryTokens.every((t) => haystack.includes(t));
+                })
+                .map((group) => {
                 const isSelected = selectedGroupId === group.id;
                 const isGroupBusy = controllingGroupId === group.id;
                 const ecosystemLabel =
@@ -1684,39 +1783,91 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                       </div>
                     )}
 
+                    {group.syncConfig?.scheduleEnabled && (group.syncConfig.onTime || group.syncConfig.offTime) && (
+                      <button
+                        type="button"
+                        onClick={() => openEditGroupModal(group)}
+                        className="w-full flex items-center gap-1.5 rounded-lg border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-200 hover:bg-sky-100/70 dark:hover:bg-sky-950/50 transition-colors cursor-pointer"
+                      >
+                        <Clock className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {group.syncConfig.onTime ? `Allumer ${group.syncConfig.onTime}` : ''}
+                          {group.syncConfig.onTime && group.syncConfig.offTime ? ' · ' : ''}
+                          {group.syncConfig.offTime ? `Éteindre ${group.syncConfig.offTime}` : ''}
+                          {group.syncConfig.days.length < 7
+                            ? ` · ${group.syncConfig.days.map((d) => ['Dim', 'Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam'][d]).join(', ')}`
+                            : ' · Tous les jours'}
+                        </span>
+                      </button>
+                    )}
+
                     {group.controllableCount > 0 && (
                       <div className="space-y-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
                         {hasBulbs && (
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="text-slate-500 dark:text-slate-400">Luminosité groupe</span>
-                              <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                                {displayGroupBrightness}%
-                              </span>
+                          <>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-500 dark:text-slate-400">Luminosité groupe</span>
+                                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                  {displayGroupBrightness}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={5}
+                                max={100}
+                                value={displayGroupBrightness}
+                                disabled={isGroupBusy}
+                                aria-label={`Luminosité du groupe ${group.name}`}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setGroupBrightnessDrafts((prev) => ({ ...prev, [group.id]: val }));
+                                }}
+                                onPointerUp={(e) => {
+                                  const val = Number(e.currentTarget.value);
+                                  setGroupBrightnessDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[group.id];
+                                    return next;
+                                  });
+                                  void handleGroupControlClick(group, { brightness: val, isOn: true });
+                                }}
+                                className="w-full accent-sky-700 cursor-pointer disabled:opacity-40"
+                              />
                             </div>
-                            <input
-                              type="range"
-                              min={5}
-                              max={100}
-                              value={displayGroupBrightness}
-                              disabled={isGroupBusy}
-                              aria-label={`Luminosité du groupe ${group.name}`}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setGroupBrightnessDrafts((prev) => ({ ...prev, [group.id]: val }));
-                              }}
-                              onPointerUp={(e) => {
-                                const val = Number(e.currentTarget.value);
-                                setGroupBrightnessDrafts((prev) => {
-                                  const next = { ...prev };
-                                  delete next[group.id];
-                                  return next;
-                                });
-                                void handleGroupControlClick(group, { brightness: val, isOn: true });
-                              }}
-                              className="w-full accent-sky-700 cursor-pointer disabled:opacity-40"
-                            />
-                          </div>
+
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-slate-500 dark:text-slate-400">Température blanc</span>
+                                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                  {groupTempDrafts[group.id] ?? (bulbMembers[0]?.colorTemp || 4000)} K
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={2200}
+                                max={6500}
+                                step={100}
+                                value={groupTempDrafts[group.id] ?? (bulbMembers[0]?.colorTemp || 4000)}
+                                disabled={isGroupBusy}
+                                aria-label={`Température de blanc du groupe ${group.name}`}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setGroupTempDrafts((prev) => ({ ...prev, [group.id]: val }));
+                                }}
+                                onPointerUp={(e) => {
+                                  const val = Number(e.currentTarget.value);
+                                  setGroupTempDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[group.id];
+                                    return next;
+                                  });
+                                  void handleGroupControlClick(group, { colorTemp: val, isOn: true });
+                                }}
+                                className="w-full accent-amber-500 cursor-pointer disabled:opacity-40"
+                              />
+                            </div>
+                          </>
                         )}
 
                         <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1759,6 +1910,29 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                             </label>
                           </div>
                         </div>
+
+                        {group.syncConfig &&
+                          (typeof group.syncConfig.brightness === 'number' ||
+                            (group.syncConfig.colorMode === 'temp' && typeof group.syncConfig.colorTemp === 'number') ||
+                            (group.syncConfig.colorMode === 'color' && group.syncConfig.colorHex)) && (
+                            <button
+                              type="button"
+                              disabled={isGroupBusy}
+                              onClick={() => {
+                                const sc = group.syncConfig!;
+                                void handleGroupControlClick(group, {
+                                  isOn: true,
+                                  brightness: typeof sc.brightness === 'number' ? sc.brightness : undefined,
+                                  colorTemp: sc.colorMode === 'temp' && typeof sc.colorTemp === 'number' ? sc.colorTemp : undefined,
+                                  colorHex: sc.colorMode === 'color' && sc.colorHex ? sc.colorHex : undefined,
+                                });
+                              }}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+                            >
+                              <RefreshCw className={`w-3 h-3 ${isGroupBusy ? 'animate-spin' : ''}`} />
+                              <span>Synchroniser le réglage enregistré</span>
+                            </button>
+                          )}
                       </div>
                     )}
                   </div>
@@ -3636,21 +3810,81 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
               )}
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
                     Appareils du groupe ({groupMemberIds.length})
                   </label>
-                  <input
-                    type="search"
-                    value={groupDeviceSearch}
-                    onChange={(e) => setGroupDeviceSearch(e.target.value)}
-                    placeholder="Filtrer les appareils…"
-                    className="w-44 px-2.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                  />
+                  <div className="flex items-center gap-2">
+                    {(() => {
+                      const visibleModalDevices = devices.filter((d) => {
+                        if (groupDeviceCatFilter !== 'all' && d.category !== groupDeviceCatFilter) return false;
+                        const q = groupDeviceSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          d.name.toLowerCase().includes(q) ||
+                          d.room.toLowerCase().includes(q) ||
+                          d.brand.toLowerCase().includes(q) ||
+                          d.category.toLowerCase().includes(q)
+                        );
+                      });
+                      const allVisibleChecked =
+                        visibleModalDevices.length > 0 &&
+                        visibleModalDevices.every((d) => groupMemberIds.includes(d.id));
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ids = visibleModalDevices.map((d) => d.id);
+                            if (allVisibleChecked) {
+                              const removeSet = new Set(ids);
+                              setGroupMemberIds((prev) => prev.filter((id) => !removeSet.has(id)));
+                            } else {
+                              setGroupMemberIds((prev) => Array.from(new Set([...prev, ...ids])));
+                            }
+                          }}
+                          className="text-[11px] font-medium text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+                        >
+                          {allVisibleChecked ? 'Tout décocher' : 'Tout cocher'}
+                        </button>
+                      );
+                    })()}
+                    <input
+                      type="search"
+                      value={groupDeviceSearch}
+                      onChange={(e) => setGroupDeviceSearch(e.target.value)}
+                      placeholder="Filtrer les appareils…"
+                      className="w-40 px-2.5 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
                 </div>
-                <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: 'Tous' },
+                      { id: 'bulb', label: 'Lumières' },
+                      { id: 'plug', label: 'Prises' },
+                      { id: 'sensor', label: 'Capteurs' },
+                      { id: 'camera', label: 'Caméras' },
+                    ] as const
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setGroupDeviceCatFilter(cat.id)}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        groupDeviceCatFilter === cat.id
+                          ? 'bg-sky-700 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
                   {devices
                     .filter((d) => {
+                      if (groupDeviceCatFilter !== 'all' && d.category !== groupDeviceCatFilter) return false;
                       const q = groupDeviceSearch.trim().toLowerCase();
                       if (!q) return true;
                       return (
@@ -3685,7 +3919,7 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                                 {dev.name}
                               </div>
                               <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
-                                {dev.brand.toUpperCase()} · {dev.category} · {dev.room}
+                                {dev.brand.toUpperCase()} · {dev.category}{dev.room ? ` · ${dev.room}` : ''}
                               </div>
                             </div>
                           </div>
@@ -3702,6 +3936,214 @@ export const DomoticsView: React.FC<DomoticsViewProps> = ({
                       );
                     })}
                 </div>
+              </div>
+
+              {/* Synchronization Settings (Brightness, Color Temperature, Color, Schedule Hours) */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Synchronisation (luminosité, température, couleur, heures)
+                  </span>
+                </div>
+
+                {/* Brightness */}
+                <div className="space-y-1.5">
+                  <label className="flex items-center justify-between text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <span className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={groupSyncBrightnessEnabled}
+                        onChange={(e) => setGroupSyncBrightnessEnabled(e.target.checked)}
+                        className="accent-sky-700"
+                      />
+                      <span>Synchroniser la luminosité</span>
+                    </span>
+                    {groupSyncBrightnessEnabled && (
+                      <span className="font-mono tabular-nums text-[11px]">{groupSyncBrightness}%</span>
+                    )}
+                  </label>
+                  {groupSyncBrightnessEnabled && (
+                    <input
+                      type="range"
+                      min={5}
+                      max={100}
+                      value={groupSyncBrightness}
+                      onChange={(e) => setGroupSyncBrightness(Number(e.target.value))}
+                      className="w-full accent-sky-700 cursor-pointer"
+                    />
+                  )}
+                </div>
+
+                {/* Temperature or Color */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'none', label: 'Aucun' },
+                        { id: 'temp', label: 'Température (K)' },
+                        { id: 'color', label: 'Couleur' },
+                      ] as const
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setGroupSyncColorMode(mode.id)}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-medium border transition-colors cursor-pointer ${
+                          groupSyncColorMode === mode.id
+                            ? 'border-sky-600 bg-sky-700 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {groupSyncColorMode === 'temp' && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-500 dark:text-slate-400">Chaud → Froid</span>
+                        <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                          {groupSyncColorTemp} K
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={2200}
+                        max={6500}
+                        step={100}
+                        value={groupSyncColorTemp}
+                        onChange={(e) => setGroupSyncColorTemp(Number(e.target.value))}
+                        className="w-full accent-amber-500 cursor-pointer"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        {WHITE_TEMP_PRESETS.map((preset) => (
+                          <button
+                            key={preset.temp}
+                            type="button"
+                            onClick={() => setGroupSyncColorTemp(preset.temp)}
+                            className={`rounded border px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                              groupSyncColorTemp === preset.temp
+                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {preset.label} ({preset.temp} K)
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {groupSyncColorMode === 'color' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {COLOR_SWATCHES.map((swatch) => (
+                        <button
+                          key={swatch.hex}
+                          type="button"
+                          title={swatch.label}
+                          onClick={() => setGroupSyncColorHex(swatch.hex)}
+                          className={`h-5 w-5 rounded-full border-2 cursor-pointer transition-transform ${
+                            groupSyncColorHex.toLowerCase() === swatch.hex.toLowerCase()
+                              ? 'border-sky-600 scale-110'
+                              : 'border-white/70'
+                          }`}
+                          style={{ backgroundColor: swatch.hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={groupSyncColorHex}
+                        onChange={(e) => setGroupSyncColorHex(e.target.value)}
+                        aria-label="Couleur personnalisée du groupe"
+                        className="h-6 w-8 rounded border-0 bg-transparent p-0 cursor-pointer"
+                      />
+                      <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        {groupSyncColorHex.toUpperCase()}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Schedule / Hours */}
+                <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={groupScheduleEnabled}
+                      onChange={(e) => setGroupScheduleEnabled(e.target.checked)}
+                      className="accent-sky-700"
+                    />
+                    <Clock className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                    <span>Synchroniser les heures (allumage / extinction auto)</span>
+                  </label>
+
+                  {groupScheduleEnabled && (
+                    <div className="space-y-2.5 pl-5">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                            Allumer à
+                          </label>
+                          <input
+                            type="time"
+                            value={groupOnTime}
+                            onChange={(e) => setGroupOnTime(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                            Éteindre à
+                          </label>
+                          <input
+                            type="time"
+                            value={groupOffTime}
+                            onChange={(e) => setGroupOffTime(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {['Dim', 'Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam'].map((dayLabel, dayIdx) => {
+                          const active = groupScheduleDays.includes(dayIdx);
+                          return (
+                            <button
+                              key={dayLabel}
+                              type="button"
+                              onClick={() =>
+                                setGroupScheduleDays((prev) =>
+                                  prev.includes(dayIdx)
+                                    ? prev.filter((d) => d !== dayIdx)
+                                    : [...prev, dayIdx]
+                                )
+                              }
+                              className={`rounded-md px-2 py-1 text-[10px] font-medium border transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-sky-600 bg-sky-700 text-white'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {dayLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {(groupSyncBrightnessEnabled || groupSyncColorMode !== 'none') && (
+                  <label className="flex items-center gap-2 pt-1 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={groupApplyNow}
+                      onChange={(e) => setGroupApplyNow(e.target.checked)}
+                      className="accent-sky-700"
+                    />
+                    <span>Appliquer immédiatement aux appareils sélectionnés</span>
+                  </label>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
