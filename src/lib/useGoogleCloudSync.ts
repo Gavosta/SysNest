@@ -115,10 +115,30 @@ function parseFriendlySyncError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('popup-closed-by-user')) return 'Connexion Google annulée.';
   if (msg.includes('popup-blocked')) return 'La fenêtre de connexion Google a été bloquée par le navigateur.';
+  if (msg.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    return `Domaine non autorisé par Firebase Auth${host ? ` (${host})` : ''}. Ajoutez ce domaine dans Firebase Console → Authentication → Settings → Authorized domains, ou reconfigurez Firebase dans AI Studio.`;
+  }
   if (msg.includes('network-request-failed')) return 'Erreur réseau lors de la connexion à Google.';
   if (msg.includes('Quota exceeded')) return 'Quota quotidien Firestore dépassé (réinitialisé à minuit Pacifique).';
   if (msg.includes('Missing or insufficient permissions') || msg.includes('PERMISSION_DENIED')) {
-    return 'Accès cloud refusé. Vérifiez que votre adresse Google est vérifiée.';
+    try {
+      const info = JSON.parse(msg) as {
+        operationType?: string;
+        path?: string | null;
+        authInfo?: { emailVerified?: boolean | null; userId?: string | null };
+      };
+      if (info.authInfo?.emailVerified === false) {
+        return 'Accès cloud refusé : votre adresse Google n’est pas vérifiée.';
+      }
+      if (!info.authInfo?.userId) {
+        return 'Accès cloud refusé : session Google expirée ou absente. Reconnectez-vous.';
+      }
+      const target = [info.operationType, info.path].filter(Boolean).join(' ');
+      return `Accès cloud refusé par les règles Firestore${target ? ` (${target})` : ''}. Vérifiez que firestore.rules est déployé sur votre projet Firebase.`;
+    } catch {
+      return 'Accès cloud refusé par les règles Firestore. Vérifiez votre compte Google et le déploiement de firestore.rules.';
+    }
   }
   return msg.length > 180 ? `${msg.slice(0, 180)}…` : msg;
 }
@@ -144,9 +164,16 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
   const seenDeviceSigsRef = useRef<Map<string, string>>(new Map());
   const seenGroupSigsRef = useRef<Map<string, string>>(new Map());
   const initialHydratedUidRef = useRef<string | null>(null);
+  const syncedProfileUidRef = useRef<string | null>(null);
   const prefsDebounceRef = useRef<number | null>(null);
   const lastPushedPrefsSigRef = useRef<string>('');
   const syncInFlightRef = useRef(false);
+
+  const ensureProfileSynced = useCallback(async (user: User) => {
+    if (syncedProfileUidRef.current === user.uid) return;
+    await upsertUserProfile(user);
+    syncedProfileUidRef.current = user.uid;
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -158,6 +185,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
         seenDeviceSigsRef.current.clear();
         seenGroupSigsRef.current.clear();
         initialHydratedUidRef.current = null;
+        syncedProfileUidRef.current = null;
         lastPushedPrefsSigRef.current = '';
       } else {
         setStatus('synced');
@@ -316,7 +344,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
       setStatus('syncing');
       setError(null);
       try {
-        await upsertUserProfile(user);
+        await ensureProfileSynced(user);
         const { devices, deviceGroups, darkMode, minimalTaskbar, tailscaleConfig } = callbacksRef.current;
         const { keyById } = buildLocalDeviceMap(devices);
         const localDeviceKeys = new Set<string>();
@@ -380,7 +408,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
         syncInFlightRef.current = false;
       }
     },
-    [autoSync, buildLocalDeviceMap]
+    [autoSync, buildLocalDeviceMap, ensureProfileSynced]
   );
 
   const pullAllRemote = useCallback(
@@ -480,7 +508,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
     setStatus('syncing');
     setError(null);
     try {
-      await upsertUserProfile(user);
+      await ensureProfileSynced(user);
       const [remoteDevices, remoteGroups, remotePrefs] = await Promise.all([
         fetchAllSyncedDevices(user.uid),
         fetchAllSyncedGroups(user.uid),
@@ -559,7 +587,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
       }, 400);
       syncInFlightRef.current = false;
     }
-  }, [applyRemoteDeviceToLocal, applyRemoteGroupToLocal, applyRemotePrefsToLocal, autoSync, buildLocalDeviceMap]);
+  }, [applyRemoteDeviceToLocal, applyRemoteGroupToLocal, applyRemotePrefsToLocal, autoSync, buildLocalDeviceMap, ensureProfileSynced]);
 
   // Initial automatic hydration when Google user connects and local SQLite data is ready
   useEffect(() => {
@@ -569,7 +597,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
 
     void (async () => {
       try {
-        await upsertUserProfile(googleUser);
+        await ensureProfileSynced(googleUser);
         const [remoteDevices, remoteGroups, remotePrefs] = await Promise.all([
           fetchAllSyncedDevices(uid),
           fetchAllSyncedGroups(uid),
@@ -593,7 +621,7 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
         setStatus('error');
       }
     })();
-  }, [authReady, googleUser, callbacks.localReady, autoSync, pushAllLocal, mergeSync]);
+  }, [authReady, googleUser, callbacks.localReady, autoSync, ensureProfileSynced, pushAllLocal, mergeSync]);
 
   // Real-time Firestore listeners (bounded queries, owner-scoped, live sync when autoSync is ON)
   useEffect(() => {
@@ -812,13 +840,14 @@ export function useGoogleCloudSync(callbacks: GoogleCloudSyncCallbacks) {
     setStatus('connecting');
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      await upsertUserProfile(cred.user);
+      await cred.user.getIdToken(true);
+      await ensureProfileSynced(cred.user);
       setStatus('synced');
     } catch (err) {
       setError(parseFriendlySyncError(err));
       setStatus(auth.currentUser ? 'error' : 'disconnected');
     }
-  }, []);
+  }, [ensureProfileSynced]);
 
   const signOut = useCallback(async () => {
     setError(null);

@@ -6,9 +6,8 @@ import {
   getDocs,
   limit,
   query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   where,
   type FieldValue,
 } from 'firebase/firestore';
@@ -237,28 +236,53 @@ export function extractGroupSyncConfig(docData: SyncedGroupDoc): GroupSyncConfig
   };
 }
 
+const inFlightProfileUpserts = new Map<string, Promise<void>>();
+
 export async function upsertUserProfile(user: User): Promise<void> {
-  const path = `users/${user.uid}/profile/info`;
-  const ref = doc(db, 'users', user.uid, 'profile', 'info');
-  const fields: Record<string, string | FieldValue> = {
-    email: clampStr(user.email, 254),
-    displayName: clampStr(user.displayName || user.email?.split('@')[0] || 'Utilisateur', 120),
-    photoURL: clampStr(user.photoURL, 500),
-    updatedAt: serverTimestamp(),
-  };
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, fields);
-    } else {
-      await setDoc(ref, {
-        ownerId: user.uid,
-        ...fields,
-        createdAt: serverTimestamp(),
-      });
+  const existingPromise = inFlightProfileUpserts.get(user.uid);
+  if (existingPromise) return existingPromise;
+
+  const task = (async () => {
+    const path = `users/${user.uid}/profile/info`;
+    const ref = doc(db, 'users', user.uid, 'profile', 'info');
+    const resolvedEmail = clampStr(
+      user.email || user.providerData?.find((p) => Boolean(p?.email))?.email || '',
+      254
+    );
+    if (resolvedEmail.length < 3) {
+      throw new Error('Adresse e-mail Google introuvable sur ce compte.');
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    const fields: Record<string, string | FieldValue> = {
+      email: resolvedEmail,
+      displayName: clampStr(user.displayName || resolvedEmail.split('@')[0] || 'Utilisateur', 120),
+      photoURL: clampStr(user.photoURL, 500),
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) {
+          tx.update(ref, fields);
+        } else {
+          tx.set(ref, {
+            ownerId: user.uid,
+            ...fields,
+            createdAt: serverTimestamp(),
+          });
+        }
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  })();
+
+  inFlightProfileUpserts.set(user.uid, task);
+  try {
+    await task;
+  } finally {
+    if (inFlightProfileUpserts.get(user.uid) === task) {
+      inFlightProfileUpserts.delete(user.uid);
+    }
   }
 }
 
@@ -267,17 +291,19 @@ export async function upsertSyncedDevice(uid: string, device: HomeDevice): Promi
   const path = `users/${uid}/devices/${payload.deviceKey}`;
   const ref = doc(db, 'users', uid, 'devices', payload.deviceKey);
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      const { ownerId: _ownerId, deviceKey: _deviceKey, ...mutable } = payload;
-      await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
-    } else {
-      await setDoc(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        const { ownerId: _ownerId, deviceKey: _deviceKey, ...mutable } = payload;
+        tx.update(ref, { ...mutable, updatedAt: serverTimestamp() });
+      } else {
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
     return payload.deviceKey;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -303,17 +329,19 @@ export async function upsertSyncedGroup(
   const path = `users/${uid}/deviceGroups/${payload.groupKey}`;
   const ref = doc(db, 'users', uid, 'deviceGroups', payload.groupKey);
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      const { ownerId: _ownerId, groupKey: _groupKey, ...mutable } = payload;
-      await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
-    } else {
-      await setDoc(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        const { ownerId: _ownerId, groupKey: _groupKey, ...mutable } = payload;
+        tx.update(ref, { ...mutable, updatedAt: serverTimestamp() });
+      } else {
+        tx.set(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
     return payload.groupKey;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -351,7 +379,12 @@ export async function upsertSyncedPreferences(
     if (typeof prefs.tailscale.tailnetHostname === 'string') {
       mutable.tailscaleHostname = clampStr(prefs.tailscale.tailnetHostname, 180);
     }
-    if (typeof prefs.tailscale.funnelPort === 'number' && prefs.tailscale.funnelPort >= 1 && prefs.tailscale.funnelPort <= 65535) {
+    if (
+      typeof prefs.tailscale.funnelPort === 'number' &&
+      Number.isFinite(prefs.tailscale.funnelPort) &&
+      prefs.tailscale.funnelPort >= 1 &&
+      prefs.tailscale.funnelPort <= 65535
+    ) {
       mutable.funnelPort = Math.round(prefs.tailscale.funnelPort);
     }
     if (typeof prefs.tailscale.exposeStreaming === 'boolean') mutable.exposeStreaming = prefs.tailscale.exposeStreaming;
@@ -360,16 +393,18 @@ export async function upsertSyncedPreferences(
     if (typeof prefs.tailscale.exposeDomotics === 'boolean') mutable.exposeDomotics = prefs.tailscale.exposeDomotics;
   }
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, mutable);
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        ...mutable,
-        createdAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        tx.update(ref, mutable);
+      } else {
+        tx.set(ref, {
+          ownerId: uid,
+          ...mutable,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
