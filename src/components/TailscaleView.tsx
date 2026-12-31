@@ -93,7 +93,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const desktopBridge = typeof window !== 'undefined' ? window.sysnestDesktop : undefined;
   const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>({
-    openAtLogin: false,
+    openAtLogin: true,
     minimizeToTray: true,
     startMinimized: true,
   });
@@ -858,7 +858,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
 
             <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
               <label className={`flex items-center justify-between py-1 text-xs ${desktopBridge ? 'text-slate-700 dark:text-slate-300 cursor-pointer' : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'}`}>
-                <span>Ouvrir SysNest automatiquement avec Windows</span>
+                <span>Lancer SysNest automatiquement au démarrage de Windows</span>
                 <input
                   type="checkbox"
                   checked={desktopSettings.openAtLogin}
@@ -869,7 +869,7 @@ export const TailscaleView: React.FC<TailscaleViewProps> = ({
               </label>
 
               <label className={`flex items-center justify-between py-1 text-xs ${desktopBridge ? 'text-slate-700 dark:text-slate-300 cursor-pointer' : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'}`}>
-                <span>Minimiser dans la barre des tâches (zone de notification)</span>
+                <span>Minimiser dans la zone de notification à la fermeture (X)</span>
                 <input
                   type="checkbox"
                   checked={desktopSettings.minimizeToTray}

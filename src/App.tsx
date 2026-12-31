@@ -19,6 +19,7 @@ import {
   PanelLeftOpen,
   Sparkles,
   ArrowDownToLine,
+  Cloud,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -33,8 +34,11 @@ import { TailscaleView } from './components/TailscaleView';
 import { UsersView } from './components/UsersView';
 import { PhoneView } from './components/PhoneView';
 import { FirmwareUpdatesView } from './components/FirmwareUpdatesView';
+import { GoogleSyncView } from './components/GoogleSyncView';
 import { ApiError, apiFetch, detectBrowserPlatform, formatBytes } from './lib/api';
 import { useRealtimeHub, type RealtimeEvent } from './lib/useRealtimeHub';
+import { useGoogleCloudSync } from './lib/useGoogleCloudSync';
+import { buildGroupKey } from './lib/googleSync';
 import type {
   ActivityLog,
   AlexaRemoteCommand,
@@ -138,6 +142,7 @@ type TabId =
   | 'streaming'
   | 'containers'
   | 'tailscale'
+  | 'google'
   | 'users'
   | 'phone';
 
@@ -157,6 +162,7 @@ const NAV_ITEMS: Array<{
   { id: 'analytics', label: 'État du système', shortLabel: 'Système', section: 'Serveur', icon: LayoutDashboard },
   { id: 'containers', label: 'Services HTTPS', shortLabel: 'Services', section: 'Serveur', icon: Box },
   { id: 'tailscale', label: 'Tailscale & intégrations', shortLabel: 'Tailscale', section: 'Serveur', icon: Globe },
+  { id: 'google', label: 'Synchro Google', shortLabel: 'Google', section: 'Serveur', icon: Cloud },
   { id: 'streaming', label: 'Serveur streaming', shortLabel: 'Streaming', section: 'Applications', icon: Film },
   { id: 'users', label: 'Comptes utilisateurs', shortLabel: 'Comptes', section: 'Applications', icon: Users },
 ];
@@ -199,6 +205,8 @@ export default function App() {
   const [integrations, setIntegrations] = useState<IntegrationsStatus | null>(null);
   const [containers, setContainers] = useState<ContainerMonitor[]>([]);
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
+  const [tailscaleConfig, setTailscaleConfig] = useState<TailscaleConfig | null>(null);
+  const [localReady, setLocalReady] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [recordingToast, setRecordingToast] = useState('');
   const [phoneMessages, setPhoneMessages] = useState<PhoneSmsMessage[]>([]);
@@ -288,8 +296,10 @@ export default function App() {
         setPlayback(pb);
         setIntegrations(integ);
         setContainers(conts);
+        setTailscaleConfig(ts.config);
         const cfgUrl = `https://${ts.config.tailnetHostname}${ts.config.funnelPort === 443 ? '' : `:${ts.config.funnelPort}`}`;
         setTailscaleUrl(ts.connection.detectedUrl || cfgUrl);
+        setLocalReady(true);
       } finally {
         setRefreshing(false);
       }
@@ -530,6 +540,7 @@ export default function App() {
         }
         case 'tailscale:updated': {
           const cfg = evt.payload as TailscaleConfig;
+          setTailscaleConfig(cfg);
           setTailscaleUrl(`https://${cfg.tailnetHostname}${cfg.funnelPort === 443 ? '' : `:${cfg.funnelPort}`}`);
           break;
         }
@@ -567,6 +578,7 @@ export default function App() {
       timeoutMs: 35_000,
     });
     setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+    googleSync.notifyDeviceSaved(updated);
     return updated;
   };
 
@@ -597,11 +609,13 @@ export default function App() {
         ? prev.map((d) => (d.id === created.id ? created : d))
         : [...prev, created]
     );
+    googleSync.notifyDeviceSaved(created);
     return created;
   };
 
   const handleDeleteDevice = async (id: number) => {
     if (!token) return;
+    const target = devices.find((d) => d.id === id);
     const res = await apiFetch<{ ok: boolean; groups?: DeviceGroupSummary[] }>(`/api/devices/${id}`, token, {
       method: 'DELETE',
       timeoutMs: 20_000,
@@ -610,20 +624,25 @@ export default function App() {
     if (Array.isArray(res.groups)) {
       setDeviceGroups(res.groups);
     }
+    if (target) googleSync.notifyDeviceDeleted(target);
   };
 
   const handleBulkDeleteDevices = async (ids: number[]) => {
     if (!token || ids.length === 0) return;
     const targetIds = Array.from(new Set(ids));
+    const removedSet = new Set(targetIds);
+    const removedDevices = devices.filter((d) => removedSet.has(d.id));
     const res = await apiFetch<{ ok: boolean; groups?: DeviceGroupSummary[] }>('/api/devices/bulk-delete', token, {
       method: 'POST',
       body: JSON.stringify({ ids: targetIds }),
       timeoutMs: 20_000,
     });
-    const removed = new Set(targetIds);
-    setDevices((prev) => prev.filter((d) => !removed.has(d.id)));
+    setDevices((prev) => prev.filter((d) => !removedSet.has(d.id)));
     if (Array.isArray(res.groups)) {
       setDeviceGroups(res.groups);
+    }
+    for (const dev of removedDevices) {
+      googleSync.notifyDeviceDeleted(dev);
     }
     loadOverview(token).catch(() => {});
   };
@@ -837,6 +856,7 @@ export default function App() {
       body: JSON.stringify(payload),
     });
     setDevices((prev) => (prev.some((d) => d.id === created.id) ? prev.map((d) => (d.id === created.id ? created : d)) : [created, ...prev]));
+    googleSync.notifyDeviceSaved(created);
     loadOverview(token).catch(() => {});
     return created;
   }, [token, loadOverview]);
@@ -947,9 +967,12 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    if (res.group) {
+      googleSync.notifyGroupSaved(res.group, devices);
+    }
     apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
-  }, [token]);
+  }, [token, devices]);
 
   const handleUpdateDeviceGroup = useCallback(async (
     groupId: string,
@@ -963,6 +986,7 @@ export default function App() {
     }
   ) => {
     if (!token) throw new Error('Non authentifié');
+    const previousGroup = deviceGroups.find((g) => g.id === groupId);
     const res = await apiFetch<{
       group: DeviceGroupSummary | null;
       groups: DeviceGroupSummary[];
@@ -973,12 +997,19 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    if (res.group) {
+      if (previousGroup && buildGroupKey(previousGroup) !== buildGroupKey(res.group)) {
+        googleSync.notifyGroupDeleted(previousGroup);
+      }
+      googleSync.notifyGroupSaved(res.group, devices);
+    }
     apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
-  }, [token]);
+  }, [token, deviceGroups, devices]);
 
   const handleDeleteDeviceGroup = useCallback(async (groupId: string) => {
     if (!token) throw new Error('Non authentifié');
+    const previousGroup = deviceGroups.find((g) => g.id === groupId);
     const res = await apiFetch<{
       ok: boolean;
       groups: DeviceGroupSummary[];
@@ -988,9 +1019,101 @@ export default function App() {
       timeoutMs: 25_000,
     });
     setDeviceGroups(res.groups);
+    if (previousGroup) {
+      googleSync.notifyGroupDeleted(previousGroup);
+    }
     apiFetch<HomeDevice[]>('/api/devices', token).then(setDevices).catch(() => {});
     return res;
-  }, [token]);
+  }, [token, deviceGroups]);
+
+  const googleSync = useGoogleCloudSync({
+    devices,
+    deviceGroups,
+    darkMode,
+    minimalTaskbar,
+    tailscaleConfig,
+    localReady: Boolean(token && localReady),
+    onApplyDeviceCreate: async (payload) => {
+      if (!token) return undefined;
+      const created = await apiFetch<HomeDevice>('/api/devices', token, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setDevices((prev) =>
+        prev.some((d) => d.id === created.id)
+          ? prev.map((d) => (d.id === created.id ? created : d))
+          : [...prev, created]
+      );
+      return created;
+    },
+    onApplyDeviceUpdate: async (id, patch) => {
+      if (!token) return undefined;
+      const updated = await apiFetch<HomeDevice>(`/api/devices/${id}`, token, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+        timeoutMs: 35_000,
+      });
+      setDevices((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      return updated;
+    },
+    onApplyDeviceDelete: async (id) => {
+      if (!token) return;
+      const res = await apiFetch<{ ok: boolean; groups?: DeviceGroupSummary[] }>(`/api/devices/${id}`, token, {
+        method: 'DELETE',
+        timeoutMs: 20_000,
+      });
+      setDevices((prev) => prev.filter((d) => d.id !== id));
+      if (Array.isArray(res.groups)) setDeviceGroups(res.groups);
+    },
+    onApplyGroupCreate: async (payload) => {
+      if (!token) return;
+      const res = await apiFetch<{ group: DeviceGroupSummary | null; groups: DeviceGroupSummary[] }>('/api/device-groups', token, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 25_000,
+      });
+      setDeviceGroups(res.groups);
+    },
+    onApplyGroupUpdate: async (groupId, payload) => {
+      if (!token) return;
+      const res = await apiFetch<{ group: DeviceGroupSummary | null; groups: DeviceGroupSummary[] }>(
+        `/api/device-groups/${encodeURIComponent(groupId)}`,
+        token,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+          timeoutMs: 25_000,
+        }
+      );
+      setDeviceGroups(res.groups);
+    },
+    onApplyGroupDelete: async (groupId) => {
+      if (!token) return;
+      const res = await apiFetch<{ ok: boolean; groups: DeviceGroupSummary[] }>(
+        `/api/device-groups/${encodeURIComponent(groupId)}`,
+        token,
+        {
+          method: 'DELETE',
+          timeoutMs: 25_000,
+        }
+      );
+      setDeviceGroups(res.groups);
+    },
+    onApplyPreferences: (prefs) => {
+      setDarkMode(prefs.darkMode);
+      setMinimalTaskbar(prefs.minimalTaskbar);
+    },
+    onApplyTailscaleConfig: async (patch) => {
+      if (!token || !tailscaleConfig) return;
+      const merged = { ...tailscaleConfig, ...patch };
+      const saved = await apiFetch<TailscaleConfig>('/api/tailscale', token, {
+        method: 'PUT',
+        body: JSON.stringify(merged),
+      });
+      setTailscaleConfig(saved);
+      setTailscaleUrl(`https://${saved.tailnetHostname}${saved.funnelPort === 443 ? '' : `:${saved.funnelPort}`}`);
+    },
+  });
 
   const handleSyncRoutines = useCallback(async () => {
     if (!token) throw new Error('Non authentifié');
@@ -1113,6 +1236,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     clearStoredSession();
     setSkipAutoResume(true);
+    setLocalReady(false);
     setToken(null);
     setUser(null);
     setMobileMenuOpen(false);
@@ -1236,6 +1360,30 @@ export default function App() {
                 <span>Session : {user.username}</span>
                 <span className="font-mono text-slate-500 dark:text-slate-400">{platform}</span>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('google')}
+                className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-200 dark:hover:bg-white/[0.07]"
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  <Cloud className={`h-3.5 w-3.5 shrink-0 ${googleSync.googleUser ? 'text-emerald-500' : 'text-slate-400'}`} />
+                  <span className="truncate">
+                    {googleSync.googleUser
+                      ? googleSync.googleUser.email || 'Google connecté'
+                      : 'Connecter Google'}
+                  </span>
+                </span>
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    googleSync.status === 'error'
+                      ? 'bg-red-500'
+                      : googleSync.googleUser
+                        ? 'bg-emerald-400'
+                        : 'bg-slate-400'
+                  }`}
+                />
+              </button>
             </>
           )}
 
@@ -1476,9 +1624,30 @@ export default function App() {
               token={token}
               currentUser={user}
               onOpenUsers={() => setActiveTab('users')}
-              onConfigUpdated={(cfg) =>
-                setTailscaleUrl(`https://${cfg.tailnetHostname}${cfg.funnelPort === 443 ? '' : `:${cfg.funnelPort}`}`)
-              }
+              onConfigUpdated={(cfg) => {
+                setTailscaleConfig(cfg);
+                setTailscaleUrl(`https://${cfg.tailnetHostname}${cfg.funnelPort === 443 ? '' : `:${cfg.funnelPort}`}`);
+              }}
+            />
+          )}
+          {activeTab === 'google' && (
+            <GoogleSyncView
+              authReady={googleSync.authReady}
+              googleUser={googleSync.googleUser}
+              status={googleSync.status}
+              autoSync={googleSync.autoSync}
+              lastSyncedAt={googleSync.lastSyncedAt}
+              lastActionSummary={googleSync.lastActionSummary}
+              error={googleSync.error}
+              counts={googleSync.counts}
+              localDeviceCount={devices.length}
+              localGroupCount={deviceGroups.filter((g) => !g.id.startsWith('room:')).length}
+              onSignIn={googleSync.signIn}
+              onSignOut={googleSync.signOut}
+              onToggleAutoSync={googleSync.toggleAutoSync}
+              onPushAll={googleSync.pushAllLocal}
+              onPullAll={googleSync.pullAllRemote}
+              onMerge={googleSync.mergeSync}
             />
           )}
           {activeTab === 'users' && (

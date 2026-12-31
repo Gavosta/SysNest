@@ -25,7 +25,7 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; GroupDescription: "Raccourcis :"
-Name: "autostart"; Description: "Ouvrir SysNest automatiquement avec Windows (réduit dans la barre des tâches)"; GroupDescription: "Démarrage :"; Flags: unchecked
+Name: "autostart"; Description: "Lancer SysNest automatiquement au démarrage de Windows (réduit dans la zone de notification)"; GroupDescription: "Démarrage :"
 
 [Files]
 Source: "dist-win\SysNest-win32-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

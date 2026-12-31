@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStringRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isValidOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidStringRange(data.email, 3, 254)
+        && isValidStringRange(data.displayName, 0, 120)
+        && isValidOptionalString(data, 'photoURL', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedDevice(data, userId, deviceKey) {
+      return data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.deviceKey == deviceKey
+        && isValidId(data.deviceKey)
+        && isValidStringRange(data.name, 1, 100)
+        && (data.brand in ['tapo', 'tplink', 'alexa', 'camera', 'wifi_client'])
+        && (data.category in ['plug', 'bulb', 'sensor', 'router', 'echo', 'camera', 'client'])
+        && isValidStringRange(data.room, 0, 80)
+        && isValidStringRange(data.ipAddress, 0, 64)
+        && isValidStringRange(data.macAddress, 0, 32)
+        && isValidStringRange(data.wifiBand, 0, 32)
+        && isValidStringRange(data.model, 0, 80)
+        && (data.source in ['lan_scan', 'tapo_cloud', 'kasa_lan', 'onvif', 'manual'])
+        && isValidStringRange(data.externalId, 0, 180)
+        && data.groups is list
+        && data.groups.size() <= 20
+        && (data.groups.size() == 0 || (data.groups[0] is string && data.groups[0].size() <= 60))
+        && (data.qosPriority in ['normal', 'high', 'blocked'])
+        && isValidOptionalString(data, 'streamUrl', 500)
+        && isValidOptionalString(data, 'snapshotUrl', 500)
+        && isValidOptionalString(data, 'description', 300)
+        && isValidOptionalBool(data, 'motionEnabled')
+        && isValidOptionalBool(data, 'privacyMode')
+        && isValidOptionalBool(data, 'nightMode')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedGroup(data, userId, groupKey) {
+      return data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.groupKey == groupKey
+        && isValidId(data.groupKey)
+        && isValidStringRange(data.externalId, 0, 180)
+        && isValidStringRange(data.name, 1, 80)
+        && (data.ecosystem in ['tapo', 'alexa', 'home_assistant', 'local'])
+        && data.memberKeys is list
+        && data.memberKeys.size() <= 50
+        && (data.memberKeys.size() == 0 || (data.memberKeys[0] is string && data.memberKeys[0].size() <= 128))
+        && data.hasSyncConfig is bool
+        && isValidOptionalNumber(data, 'syncBrightness', 1, 100)
+        && (!('syncColorMode' in data) || (data.syncColorMode in ['none', 'temp', 'color']))
+        && isValidOptionalNumber(data, 'syncColorTemp', 2200, 6500)
+        && isValidOptionalString(data, 'syncColorHex', 16)
+        && isValidOptionalBool(data, 'syncScheduleEnabled')
+        && isValidOptionalString(data, 'syncOnTime', 8)
+        && isValidOptionalString(data, 'syncOffTime', 8)
+        && (!('syncDays' in data) || (data.syncDays is list && data.syncDays.size() <= 7 && (data.syncDays.size() == 0 || (data.syncDays[0] is number && data.syncDays[0] >= 0 && data.syncDays[0] <= 6))))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedPreferences(data, userId) {
+      return data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.darkMode is bool
+        && data.minimalTaskbar is bool
+        && data.autoSync is bool
+        && isValidOptionalString(data, 'tailscaleHostname', 180)
+        && isValidOptionalNumber(data, 'funnelPort', 1, 65535)
+        && isValidOptionalBool(data, 'exposeCloud')
+        && isValidOptionalBool(data, 'exposeStreaming')
+        && isValidOptionalBool(data, 'exposeMusic')
+        && isValidOptionalBool(data, 'exposeCameras')
+        && isValidOptionalBool(data, 'exposeDomotics')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/profile/info {
+      allow get: if isValidId(userId) && isOwner(userId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && incoming().keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/devices/{deviceKey} {
+      allow get: if isValidId(userId) && isValidId(deviceKey) && isOwner(userId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(deviceKey)
+        && isVerifiedOwner(userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'deviceKey', 'name', 'brand', 'category', 'room',
+          'ipAddress', 'macAddress', 'wifiBand', 'model', 'source',
+          'externalId', 'groups', 'qosPriority', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'deviceKey', 'name', 'brand', 'category', 'room',
+          'ipAddress', 'macAddress', 'wifiBand', 'model', 'source',
+          'externalId', 'groups', 'qosPriority', 'streamUrl', 'snapshotUrl',
+          'description', 'motionEnabled', 'privacyMode', 'nightMode',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidSyncedDevice(incoming(), userId, deviceKey)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(deviceKey)
+        && isVerifiedOwner(userId)
+        && isValidSyncedDevice(incoming(), userId, deviceKey)
+        && incoming().ownerId == existing().ownerId
+        && incoming().deviceKey == existing().deviceKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'brand', 'category', 'room', 'ipAddress', 'macAddress',
+            'wifiBand', 'model', 'source', 'externalId', 'groups', 'qosPriority',
+            'streamUrl', 'snapshotUrl', 'description', 'motionEnabled',
+            'privacyMode', 'nightMode', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isValidId(deviceKey) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/deviceGroups/{groupKey} {
+      allow get: if isValidId(userId) && isValidId(groupKey) && isOwner(userId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(groupKey)
+        && isVerifiedOwner(userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'groupKey', 'externalId', 'name', 'ecosystem',
+          'memberKeys', 'hasSyncConfig', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'groupKey', 'externalId', 'name', 'ecosystem',
+          'memberKeys', 'hasSyncConfig', 'syncBrightness', 'syncColorMode',
+          'syncColorTemp', 'syncColorHex', 'syncScheduleEnabled',
+          'syncOnTime', 'syncOffTime', 'syncDays', 'createdAt', 'updatedAt'
+        ])
+        && isValidSyncedGroup(incoming(), userId, groupKey)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(groupKey)
+        && isVerifiedOwner(userId)
+        && isValidSyncedGroup(incoming(), userId, groupKey)
+        && incoming().ownerId == existing().ownerId
+        && incoming().groupKey == existing().groupKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'externalId', 'name', 'ecosystem', 'memberKeys', 'hasSyncConfig',
+            'syncBrightness', 'syncColorMode', 'syncColorTemp', 'syncColorHex',
+            'syncScheduleEnabled', 'syncOnTime', 'syncOffTime', 'syncDays',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isValidId(groupKey) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/settings/preferences {
+      allow get: if isValidId(userId) && isOwner(userId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && incoming().keys().hasAll([
+          'ownerId', 'darkMode', 'minimalTaskbar', 'autoSync', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'darkMode', 'minimalTaskbar', 'autoSync',
+          'tailscaleHostname', 'funnelPort', 'exposeCloud', 'exposeStreaming',
+          'exposeMusic', 'exposeCameras', 'exposeDomotics', 'createdAt', 'updatedAt'
+        ])
+        && isValidSyncedPreferences(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidSyncedPreferences(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'darkMode', 'minimalTaskbar', 'autoSync',
+            'tailscaleHostname', 'funnelPort', 'exposeCloud', 'exposeStreaming',
+            'exposeMusic', 'exposeCameras', 'exposeDomotics', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

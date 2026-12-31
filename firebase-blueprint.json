@@ -1,0 +1,325 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private Google account profile for SysNest cloud synchronization (PII isolated to owner).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address.",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google account.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional HTTPS avatar URL.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "SyncedDevice": {
+      "title": "SyncedDevice",
+      "description": "Synchronized smart home device metadata (name, room, brand, category, groups, network hints) keyed stably across installations.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "brand": {
+          "type": "string",
+          "enum": ["tapo", "tplink", "alexa", "camera", "wifi_client"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["plug", "bulb", "sensor", "router", "echo", "camera", "client"]
+        },
+        "room": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "ipAddress": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "macAddress": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "wifiBand": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "enum": ["lan_scan", "tapo_cloud", "kasa_lan", "onvif", "manual"]
+        },
+        "externalId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "groups": {
+          "type": "array",
+          "description": "Bounded list of group names (max 20)."
+        },
+        "qosPriority": {
+          "type": "string",
+          "enum": ["normal", "high", "blocked"]
+        },
+        "streamUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "snapshotUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "motionEnabled": {
+          "type": "boolean"
+        },
+        "privacyMode": {
+          "type": "boolean"
+        },
+        "nightMode": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "deviceKey",
+        "name",
+        "brand",
+        "category",
+        "room",
+        "ipAddress",
+        "macAddress",
+        "wifiBand",
+        "model",
+        "source",
+        "externalId",
+        "groups",
+        "qosPriority",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedDeviceGroup": {
+      "title": "SyncedDeviceGroup",
+      "description": "Synchronized device group definition with member device keys and optional sync schedule configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "groupKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "externalId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "ecosystem": {
+          "type": "string",
+          "enum": ["tapo", "alexa", "home_assistant", "local"]
+        },
+        "memberKeys": {
+          "type": "array",
+          "description": "Bounded list of synced device keys (max 50)."
+        },
+        "hasSyncConfig": {
+          "type": "boolean"
+        },
+        "syncBrightness": {
+          "type": "number"
+        },
+        "syncColorMode": {
+          "type": "string",
+          "enum": ["none", "temp", "color"]
+        },
+        "syncColorTemp": {
+          "type": "number"
+        },
+        "syncColorHex": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "syncScheduleEnabled": {
+          "type": "boolean"
+        },
+        "syncOnTime": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "syncOffTime": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "syncDays": {
+          "type": "array",
+          "description": "Bounded list of day numbers 0-6 (max 7)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "groupKey",
+        "externalId",
+        "name",
+        "ecosystem",
+        "memberKeys",
+        "hasSyncConfig",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedPreferences": {
+      "title": "SyncedPreferences",
+      "description": "Synchronized UI and hub configuration preferences for the Google account owner (no credentials stored).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "darkMode": {
+          "type": "boolean"
+        },
+        "minimalTaskbar": {
+          "type": "boolean"
+        },
+        "autoSync": {
+          "type": "boolean"
+        },
+        "tailscaleHostname": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "funnelPort": {
+          "type": "number"
+        },
+        "exposeCloud": {
+          "type": "boolean"
+        },
+        "exposeStreaming": {
+          "type": "boolean"
+        },
+        "exposeMusic": {
+          "type": "boolean"
+        },
+        "exposeCameras": {
+          "type": "boolean"
+        },
+        "exposeDomotics": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "darkMode",
+        "minimalTaskbar",
+        "autoSync",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/info": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private Google profile metadata isolated strictly to the account owner."
+    },
+    "/users/{userId}/devices/{deviceKey}": {
+      "schema": { "$ref": "#/entities/SyncedDevice" },
+      "description": "Synchronized smart home devices owned by the Google user."
+    },
+    "/users/{userId}/deviceGroups/{groupKey}": {
+      "schema": { "$ref": "#/entities/SyncedDeviceGroup" },
+      "description": "Synchronized smart home device groups owned by the Google user."
+    },
+    "/users/{userId}/settings/preferences": {
+      "schema": { "$ref": "#/entities/SyncedPreferences" },
+      "description": "Synchronized UI and Tailscale display preferences owned by the Google user."
+    }
+  }
+}
